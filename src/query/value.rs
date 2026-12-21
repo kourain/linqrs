@@ -1,0 +1,97 @@
+/// A value bound to a query parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// SQL `NULL`, from `None`.
+    Null,
+    /// A boolean, from `bool`. MySQL and SQLite store it as the integer `1` or `0`.
+    Bool(bool),
+    /// An integer, from any Rust integer type up to 64 bits. A `u64` or `usize` above
+    /// `i64::MAX` panics when it is converted.
+    Int(i64),
+    /// A floating-point number, from `f32` or `f64`.
+    Float(f64),
+    /// A string, from `String` or `&str`.
+    Text(String),
+}
+
+/// Rust values that can be bound as a parameter of SQL type `T`.
+///
+/// Values captured by a query closure are converted with this trait, so they reach the
+/// database as parameters and never as SQL text.
+pub trait SqlValue<T> {
+    /// Converts `self` into the value bound to the parameter.
+    fn to_value(&self) -> Value;
+}
+
+macro_rules! impl_int {
+    ($($ty:ty),*) => {
+        $(
+            impl SqlValue<$ty> for $ty {
+                fn to_value(&self) -> Value {
+                    Value::Int(i64::from(*self))
+                }
+            }
+        )*
+    };
+}
+
+impl_int!(i8, i16, i32, i64, u8, u16, u32);
+
+macro_rules! impl_wide_int {
+    ($($ty:ty),*) => {
+        $(
+            impl SqlValue<$ty> for $ty {
+                fn to_value(&self) -> Value {
+                    Value::Int(i64::try_from(*self).expect(concat!(stringify!($ty), " parameter exceeds i64::MAX")))
+                }
+            }
+        )*
+    };
+}
+
+impl_wide_int!(u64, usize);
+
+impl SqlValue<f32> for f32 {
+    fn to_value(&self) -> Value {
+        Value::Float(f64::from(*self))
+    }
+}
+
+impl SqlValue<f64> for f64 {
+    fn to_value(&self) -> Value {
+        Value::Float(*self)
+    }
+}
+
+impl SqlValue<bool> for bool {
+    fn to_value(&self) -> Value {
+        Value::Bool(*self)
+    }
+}
+
+impl SqlValue<String> for String {
+    fn to_value(&self) -> Value {
+        Value::Text(self.clone())
+    }
+}
+
+impl SqlValue<String> for str {
+    fn to_value(&self) -> Value {
+        Value::Text(self.to_owned())
+    }
+}
+
+impl<T, V: SqlValue<T>> SqlValue<Option<T>> for Option<V> {
+    fn to_value(&self) -> Value {
+        match self {
+            Some(value) => value.to_value(),
+            None => Value::Null,
+        }
+    }
+}
+
+impl<T, V: SqlValue<T> + ?Sized> SqlValue<T> for &V {
+    fn to_value(&self) -> Value {
+        (**self).to_value()
+    }
+}

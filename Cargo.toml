@@ -1,0 +1,43 @@
+[package]
+name = "linqrs"
+version = "0.1.0"
+edition = "2024"
+authors = ["kourain <maiquyen16503@gmail.com>"]
+license = "MPL-2.0"
+description = "LINQ-style query operators for Rust iterators"
+readme = "README.md"
+
+[lib]
+doctest = false
+
+[features]
+default = []
+# `Queryable`, `#[derive(Entity)]` and the `query!` and `expr!` macros, without a translator.
+query = ["dep:linqrs_macros"]
+# The built-in translator: SQL text for PostgreSQL, SQLite and MySQL.
+sql = ["query"]
+# Translation into `sea_query::SelectStatement`, for SeaORM and sea-query users.
+sea-query = ["query", "dep:sea-query"]
+
+[dependencies]
+linqrs_macros = { version = "0.1.0", path = "macros", optional = true }
+sea-query = { version = "1.0.2", optional = true, default-features = false, features = ["backend-postgres", "backend-mysql", "backend-sqlite"] }
+
+[[test]]
+name = "query_translate"
+required-features = ["sql"]
+
+[[test]]
+name = "query_shape"
+required-features = ["sql"]
+
+[[test]]
+name = "query_sea_query"
+required-features = ["sea-query"]
+
+[[test]]
+name = "query_sqlite"
+required-features = ["sql"]
+
+[dev-dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }
