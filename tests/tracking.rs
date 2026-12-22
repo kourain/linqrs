@@ -476,6 +476,59 @@ fn a_committed_transaction_keeps_what_is_tracked() {
     assert_eq!(stored_document(&db).version, 3);
 }
 
+#[test]
+fn other_values_loaded_in_a_transaction_are_not_forgotten_by_a_rollback() {
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
+    first.user.find(2).execute().unwrap().unwrap();
+    raw(&second, "UPDATE users SET age = 99 WHERE id = 2");
+    let transaction = first.begin_transaction().unwrap();
+    let mut bob = first.user.find(2).execute().unwrap().unwrap();
+    transaction.rollback().unwrap();
+    // Back to the age it was first loaded with, which is not what the row has.
+    bob.age = 25;
+    first.user.update(&bob);
+    first.save_changes().unwrap();
+    assert_eq!(stored_user(&second, 2).age, 25);
+}
+
+#[test]
+fn a_row_version_loaded_in_a_transaction_stays_valid_after_a_rollback() {
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
+    first.document.find(1).execute().unwrap().unwrap();
+    let mut theirs = second.document.find(1).execute().unwrap().unwrap();
+    theirs.title = "Theirs".into();
+    second.document.update(&theirs);
+    second.save_changes().unwrap();
+    let transaction = first.begin_transaction().unwrap();
+    let mut document = first.document.find(1).execute().unwrap().unwrap();
+    transaction.rollback().unwrap();
+    // The title the context knew first is a change of the row that the transaction loaded.
+    document.title = "Draft".into();
+    first.document.update(&document);
+    assert_eq!(first.save_changes().unwrap(), 1);
+    assert_eq!(stored_document(&second), Document { id: 1, title: "Draft".into(), version: 3 });
+}
+
+#[test]
+fn a_rollback_takes_back_an_update_and_the_delete_after_it() {
+    let db = open();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    let transaction = db.begin_transaction().unwrap();
+    document.title = "Review".into();
+    let updated = db.document.update(&document);
+    db.save_changes().unwrap();
+    updated.assign_row_version(&mut document);
+    db.document.remove(&document);
+    db.save_changes().unwrap();
+    transaction.rollback().unwrap();
+    // The entity has the version 2, which was rolled back with the delete.
+    db.document.update(&document);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!(stored_document(&db), Document { id: 1, title: "Review".into(), version: 2 });
+}
+
 // Saves that fail
 
 #[test]

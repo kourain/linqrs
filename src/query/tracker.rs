@@ -102,6 +102,24 @@ impl KnownRow {
         })
     }
 
+    /// Adds to this row, which the rollback of a transaction puts back, what the transaction
+    /// learned about it: the context knows the row as `known` in the transaction. A column found
+    /// with another value stays uncertain, since another writer may have committed that value. The
+    /// caller's copy may have a row version that the transaction wrote, but one that it loaded is
+    /// from another writer, and is not a copy of this row.
+    fn learn(&mut self, known: &KnownRow) {
+        for &position in &known.uncertain {
+            if !self.uncertain.contains(&position) {
+                self.uncertain.push(position);
+            }
+        }
+        if let (Some((first, last)), Some((known_first, reached))) = (&mut self.versions, known.versions)
+            && *first == known_first
+        {
+            *last = reached.max(*last);
+        }
+    }
+
     /// Whether an entity with `values` may be a copy of this row. One with a row version that
     /// the context neither loaded nor replaced was read at another time, so its own version
     /// must be checked, not the one of this row.
@@ -192,17 +210,18 @@ impl Tracker {
 
     // Rows
 
-    /// Sets what is known of `row`, and returns what was known. A rollback puts back what was
-    /// known before the transaction.
-    fn set(&mut self, row: RowId, known: Option<KnownRow>) -> Option<KnownRow> {
-        let previous = match known {
-            Some(known) => self.rows.insert(row.clone(), known),
-            None => self.rows.remove(&row),
-        };
+    /// Sets what is known of `row`. A rollback puts back what was known before the transaction.
+    fn set(&mut self, row: RowId, known: Option<KnownRow>) {
+        let previous = self.rows.remove(&row);
         if let Some(before) = &mut self.before {
-            before.entry(row).or_insert_with(|| previous.clone());
+            let before = before.entry(row.clone()).or_insert(previous);
+            if let (Some(before), Some(known)) = (before, &known) {
+                before.learn(known);
+            }
         }
-        previous
+        if let Some(known) = known {
+            self.rows.insert(row, known);
+        }
     }
 
     /// Records the rows that a query loaded.
@@ -463,14 +482,10 @@ impl Tracker {
         // A save that was cancelled while it committed is rolled back with the transaction.
         self.end_commit(false);
         for (row, known) in before {
-            let current = self.rows.remove(&row);
-            if let Some(mut known) = known.filter(|_| end == TransactionEnd::RolledBack) {
-                // The caller's copy may have a row version that was rolled back.
-                if let (Some((_, last)), Some((_, reached))) = (&mut known.versions, current.and_then(|current| current.versions)) {
-                    *last = reached.max(*last);
-                }
-                self.rows.insert(row, known);
-            }
+            match known.filter(|_| end == TransactionEnd::RolledBack) {
+                Some(known) => self.rows.insert(row, known),
+                None => self.rows.remove(&row),
+            };
         }
         self.failed = self.changes.len();
         self.refresh_pending();
