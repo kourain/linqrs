@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::row::read_rows;
-use super::{Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, Ordered, QueryError, QuerySource, Queryable, Scalar, SqlQuery, SqlValue, Unordered};
+use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, Ordered, QueryError, QuerySource, Queryable, Scalar, SqlQuery, SqlValue, Unordered};
 
 /// A query over the whole table of `E` that runs on `S`, like `DbSet<E>`. It is a
 /// [`Queryable`], so every operator applies to it, and operators take `&self`, so a table
@@ -391,28 +391,33 @@ where
     S: ChangeQueue,
 {
     /// Queues an insert of `entity` for `save_changes`, like `DbSet.Add`. A generated key
-    /// that is `0` is left out, so that the database chooses it.
+    /// that is `0` is left out, so that the database chooses it, and the returned [`Added`]
+    /// receives that key once `save_changes` commits.
     ///
     /// ```ignore
-    /// db.user.add(&User { id: 0, name: "Eve".into(), age: 25, email: None });
+    /// let mut eve = User { id: 0, name: "Eve".into(), age: 25, email: None };
+    /// let added = db.user.add(&eve);
     /// conn.save_changes_async().await?;
+    /// added.assign_key(&mut eve);
     /// ```
-    pub fn add(&self, entity: &E) {
-        self.source().queue(Change::insert(entity));
+    pub fn add(&self, entity: &E) -> Added<E> {
+        let change = Change::insert(entity);
+        let added = Added::new(&change);
+        self.source().queue(change);
+        added
     }
 
-    /// Queues an insert of every entity, like `DbSet.AddRange`.
+    /// Queues an insert of every entity, like `DbSet.AddRange`, and returns their [`Added`]
+    /// in order.
     ///
     /// ```ignore
-    /// db.user.add_range(&new_users);
+    /// let added = db.user.add_range(&new_users);
     /// ```
-    pub fn add_range<'a>(&self, entities: impl IntoIterator<Item = &'a E>)
+    pub fn add_range<'a>(&self, entities: impl IntoIterator<Item = &'a E>) -> Vec<Added<E>>
     where
         E: 'a,
     {
-        for entity in entities {
-            self.add(entity);
-        }
+        entities.into_iter().map(|entity| self.add(entity)).collect()
     }
 
     /// Queues an update of every column of the row with `entity`'s key, like `DbSet.Update`.

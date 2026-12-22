@@ -19,6 +19,7 @@
 - Async operations on a `SharedConnection` are safe to cancel: the next use of the connection rolls back the transaction or savepoint a cancelled operation started, or finishes a save that was committing, and a pooled connection that may still be in a transaction is closed instead of going back to the pool. A `commit` or a savepoint release that fails rolls back. Two saves on one connection no longer write the same change twice.
 - `floor`, `ceil`, `sqrt`, `powi` and `powf` run on the SQLite bundled with `rusqlite` and `sqlx`, which lacks math functions: the executors define them on the connection. `db-sqlite-async` uses `rusqlite` for this.
 - `SharedConnection::connect` creates a missing database unless the URL sets `mode`, as `open` and Microsoft.Data.Sqlite do. A `bool` reads any integer but 0 as `true`. `to_list_async` and `Scalar::execute_async` return futures that borrow nothing, like the other async operators. A setter builder that sets nothing makes `execute_update` return `QueryError::NothingToUpdate` instead of panicking, and `s.set(...)` needs no semicolon at the end of a block.
+- `add` returns an `Added<E>` that receives the key the database generated once `save_changes` commits, read with `key()` or written into the entity with `assign_key`, as Entity Framework sets the key of an added entity. The insert reads it with `RETURNING`, which `Dialect::supports_returning` reports; `EntityValues` gains `set_generated_key`.
 
 ## 0.1.0
 

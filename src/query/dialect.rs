@@ -68,6 +68,19 @@ pub trait Dialect {
         "RANDOM"
     }
 
+    /// Whether `INSERT ... RETURNING` reads back the columns of the inserted row, as
+    /// PostgreSQL and SQLite 3.35 and later do. `save_changes` reads a generated key with it.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert!(Sqlite.supports_returning());
+    /// assert!(!MySql.supports_returning());
+    /// ```
+    fn supports_returning(&self) -> bool {
+        true
+    }
+
     /// The `LIMIT` and `OFFSET` clauses, with a leading space, or an empty string.
     ///
     /// ```no_run
@@ -154,6 +167,10 @@ impl Dialect for MySql {
 
     fn random_function(&self) -> &'static str {
         "RAND"
+    }
+
+    fn supports_returning(&self) -> bool {
+        false
     }
 
     fn limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> String {

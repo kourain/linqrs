@@ -62,7 +62,7 @@ pub use dialect::{Dialect, MySql, Postgres, Sqlite};
 #[cfg(feature = "sql")]
 pub use batch::{Batch, BatchItem};
 #[cfg(feature = "dbctx")]
-pub use change::Change;
+pub use change::{Added, Change};
 #[cfg(feature = "dbctx")]
 pub use dbctx::{ChangeQueue, DataSource, Table};
 #[cfg(feature = "dbctx")]

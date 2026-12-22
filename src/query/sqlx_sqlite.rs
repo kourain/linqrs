@@ -96,6 +96,7 @@ fn value(row: &SqliteRow, column: usize) -> Result<Value, sqlx::Error> {
 mod shared {
     use std::ops::{Deref, DerefMut};
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use sqlx::pool::PoolConnection;
     use sqlx::sqlite::SqliteConnectOptions;
@@ -286,8 +287,20 @@ mod shared {
             run(&mut connection, "SAVEPOINT linqrs_save_changes").await?;
             let mut written = 0;
             let mut failure = None;
+            // The keys the database generated reach their `Added` only once the save commits.
+            let mut keys = Vec::new();
             for change in &snapshot.changes {
-                match execute_on(&mut connection, change.to_sql(&Sqlite)).await {
+                let query = change.to_sql(&Sqlite);
+                let result = match change.key_slot() {
+                    Some(slot) => fetch_on(&mut connection, query).await.map(|rows| {
+                        if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
+                            keys.push((Arc::clone(slot), *key));
+                        }
+                        rows.len() as u64
+                    }),
+                    None => execute_on(&mut connection, query).await,
+                };
+                match result {
                     Ok(0) if change.needs_row() => {
                         failure = Some(QueryError::RowNotFound { sql: change.to_sql(&Sqlite).sql });
                         break;
@@ -320,6 +333,9 @@ mod shared {
                 return Err(error);
             }
             cleanup.disarm();
+            for (slot, key) in keys {
+                let _ = slot.set(key);
+            }
             Ok(written)
         }
 

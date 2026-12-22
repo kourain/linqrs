@@ -58,6 +58,21 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         _ => Vec::new(),
     };
 
+    // Only an integer key that the database generates can be set from the generated value.
+    let set_generated_key = match generated.as_slice() {
+        [key] => {
+            let name = field_names[*key];
+            quote! {
+                fn set_generated_key(&mut self, key: i64) {
+                    if let ::core::result::Result::Ok(key) = ::core::convert::TryFrom::try_from(key) {
+                        self.#name = key;
+                    }
+                }
+            }
+        }
+        _ => quote!(),
+    };
+
     let doc = format!("Column handles of [`{ident}`] for query closures.");
     Ok(quote! {
         #[doc = #doc]
@@ -96,6 +111,8 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             fn values(&self) -> ::std::vec::Vec<::linqrs::query::Value> {
                 ::std::vec![#(<#field_types as ::linqrs::query::SqlValue<#field_types>>::to_value(&self.#field_names)),*]
             }
+
+            #set_generated_key
         }
     })
 }

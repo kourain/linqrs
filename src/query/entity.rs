@@ -139,4 +139,24 @@ pub trait EntityValues: Entity {
     /// assert_eq!(User::KEY, [0]);
     /// ```
     fn values(&self) -> Vec<super::Value>;
+
+    /// Sets the generated key to `key`, the value the database chose for it. It does nothing
+    /// for an entity without a [`GENERATED`](Self::GENERATED) key, or when `key` does not fit
+    /// the key's type.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// use linqrs::query::EntityValues;
+    ///
+    /// let mut user = User { id: 0, name: "Eve".into(), age: 25, email: None };
+    /// user.set_generated_key(6);
+    /// assert_eq!(user.id, 6);
+    /// ```
+    fn set_generated_key(&mut self, key: i64) {
+        let _ = key;
+    }
 }

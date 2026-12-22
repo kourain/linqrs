@@ -99,7 +99,7 @@ impl ToSql for Param<'_> {
 #[cfg(feature = "dbctx")]
 mod shared {
     use std::path::Path;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex, MutexGuard};
 
     use rusqlite::Connection;
 
@@ -190,17 +190,31 @@ mod shared {
                 return Ok(0);
             }
             connection.execute_batch("SAVEPOINT linqrs_save_changes").map_err(QueryError::database)?;
+            // The keys the database generated reach their `Added` only once the save commits.
+            let mut keys = Vec::new();
             let written = snapshot.changes.iter().try_fold(0, |written, change| {
                 let query = change.to_sql(&Sqlite);
-                let changed = execute(&connection, &query)?;
+                let changed = match change.key_slot() {
+                    Some(slot) => {
+                        let rows = fetch(&connection, &query)?;
+                        if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
+                            keys.push((Arc::clone(slot), *key));
+                        }
+                        rows.len()
+                    }
+                    None => execute(&connection, &query)? as usize,
+                };
                 if changed == 0 && change.needs_row() {
                     return Err(QueryError::RowNotFound { sql: query.sql });
                 }
-                Ok(written + changed as usize)
+                Ok(written + changed)
             });
             end_savepoint(&connection, "linqrs_save_changes", written.is_ok())?;
             let written = written?;
             self.take_saved(&snapshot);
+            for (slot, key) in keys {
+                let _ = slot.set(key);
+            }
             Ok(written)
         }
 

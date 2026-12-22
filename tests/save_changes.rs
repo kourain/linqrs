@@ -5,7 +5,7 @@ use db_common::{SCHEMA, Setting};
 use linqrs::query;
 use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
 use linqrs::query::sqlx::{Executor as _, SqliteConnection};
-use linqrs::query::{Change, EntityValues, Postgres, QueryError, SharedConnection, Sqlite, Table, Value};
+use linqrs::query::{Change, EntityValues, MySql, Postgres, QueryError, SharedConnection, Sqlite, Table, Value};
 use query_common::{Order, OrderLine, User};
 
 fn user(id: i64, name: &str, age: i32) -> User {
@@ -23,10 +23,13 @@ fn user(id: i64, name: &str, age: i32) -> User {
 fn changes_render_as_sql() {
     // A generated key that is 0 is left out of the insert, so the database chooses it.
     let insert = Change::insert(&user(0, "Finn", 30)).to_sql(&Sqlite);
-    assert_eq!(insert.sql, r#"INSERT INTO "users" ("name", "age", "email") VALUES (?, ?, ?)"#);
+    // The generated key is read back with RETURNING, as Entity Framework does on SQLite.
+    assert_eq!(insert.sql, r#"INSERT INTO "users" ("name", "age", "email") VALUES (?, ?, ?) RETURNING "id""#);
     assert_eq!(insert.params, [Value::Text("Finn".into()), Value::Int(30), Value::Null]);
     let explicit = Change::insert(&user(10, "Finn", 30)).to_sql(&Sqlite);
-    assert_eq!(explicit.sql, r#"INSERT INTO "users" ("id", "name", "age", "email") VALUES (?, ?, ?, ?)"#);
+    assert_eq!(explicit.sql, r#"INSERT INTO "users" ("id", "name", "age", "email") VALUES (?, ?, ?, ?) RETURNING "id""#);
+    // MySQL has no RETURNING.
+    assert_eq!(Change::insert(&user(0, "Finn", 30)).to_sql(&MySql).sql, "INSERT INTO `users` (`name`, `age`, `email`) VALUES (?, ?, ?)");
 
     let update = Change::update(&user(2, "Bob", 26)).to_sql(&Postgres);
     assert_eq!(update.sql, r#"UPDATE "users" SET "name" = $1, "age" = $2, "email" = $3 WHERE "id" = $4"#);
@@ -247,4 +250,59 @@ async fn concurrent_queries_share_the_connection() {
     for task in tasks {
         assert_eq!(task.await.unwrap().unwrap(), 4);
     }
+}
+
+// Generated keys
+
+#[test]
+fn saved_entities_receive_their_generated_keys() {
+    let db = Db::open();
+    let mut finn = user(0, "Finn", 30);
+    let added = db.user.add(&finn);
+    let more = db.user.add_range(&[user(0, "Gwen", 40), user(20, "Hugo", 50)]);
+    // A key that is not generated is never read back.
+    let setting = db.setting.add(&Setting { name: "lang".into(), value: "vi".into() });
+    assert_eq!(added.key(), None, "no key before save_changes");
+    assert!(!added.assign_key(&mut finn));
+
+    db.conn.save_changes().unwrap();
+    assert_eq!(added.key(), Some(6));
+    assert!(added.assign_key(&mut finn));
+    assert_eq!(finn.id, 6);
+    assert_eq!(more.iter().map(|added| added.key()).collect::<Vec<_>>(), [Some(7), Some(20)]);
+    assert_eq!(setting.key(), None);
+
+    // The key is the row's: updating the entity with it changes that row.
+    finn.age = 31;
+    db.user.update(&finn);
+    db.conn.save_changes().unwrap();
+    assert_eq!(query!(db.user.where_(|u| u.id == 6).select(|u| u.age)).first().execute().unwrap(), 31);
+}
+
+#[test]
+fn a_failed_save_assigns_no_key_until_it_succeeds() {
+    let db = Db::open();
+    let added = db.user.add(&user(0, "Finn", 30));
+    db.user.update(&user(99, "Nobody", 1));
+    assert!(db.conn.save_changes().is_err());
+    assert_eq!(added.key(), None, "the insert was rolled back");
+
+    db.conn.discard_changes();
+    let retried = db.user.add(&user(0, "Finn", 30));
+    db.conn.save_changes().unwrap();
+    assert_eq!(retried.key(), Some(6));
+    assert_eq!(added.key(), None);
+}
+
+#[tokio::test]
+async fn async_saves_assign_generated_keys() {
+    let db = AsyncDb::open().await;
+    let mut finn = user(0, "Finn", 30);
+    let added = db.user.add(&finn);
+    let order = db.order.add(&Order { id: 0, user_id: 1, total: 9.5 });
+    db.conn.save_changes_async().await.unwrap();
+    assert!(added.assign_key(&mut finn));
+    assert_eq!((finn.id, order.key()), (6, Some(5)));
+    let saved = query!(db.user.where_(|u| u.id == 6)).first_async().await.unwrap();
+    assert_eq!(saved.name, "Finn");
 }
