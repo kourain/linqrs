@@ -1,10 +1,13 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::expr::{BinaryOp, Node};
+use super::expr::{AggregateFunction, BinaryOp, Function, Node};
 #[cfg(feature = "sql")]
 use super::{Dialect, SqlQuery};
-use super::{Direction, Entity, Expr, Projection, QueryModel, Source, Statement, Translator};
+use super::{
+    Direction, Entity, Expr, GroupedQueryable, JoinKind, Projection, QueryModel, QuerySource, SetOperator, Source, SqlValue, Statement, Translator,
+    Value,
+};
 
 type Marker<E, R, O> = PhantomData<fn() -> (E, R, O)>;
 
@@ -14,22 +17,45 @@ pub struct Ordered;
 /// Marks a [`Queryable`] that has no ordering to extend.
 pub struct Unordered;
 
-/// A query over the table of entity `E` that returns rows of type `R`, like `IQueryable<R>`.
+/// A query that reads `E` and returns rows of type `R`, like `IQueryable<R>`. `E` is an
+/// entity, or a tuple of entities after a join.
 ///
-/// Query closures receive `E::Columns` and must be translated by the [`query!`](macro@crate::query)
-/// or [`expr!`](macro@crate::expr) macro, which turns their body into an expression tree:
+/// Query closures receive `E`'s column handles and must be translated by the
+/// [`query!`](macro@crate::query) or [`expr!`](macro@crate::expr) macro, which turns their
+/// body into an expression tree:
 ///
 /// ```ignore
 /// let adults = query!(User::query().where_(|u| u.age >= 18).order_by(|u| u.name));
 /// ```
+///
+/// A query only builds a statement: render it with [`to_sql`](Self::to_sql) or
+/// [`translate`](Self::translate) and run it with a database library of your choice.
 pub struct Queryable<E, R = E, O = Unordered> {
     state: QueryModel,
     _marker: Marker<E, R, O>,
 }
 
 impl<E: Entity> Queryable<E> {
+    /// Starts a query over the table of `E`, the same as `E::query()`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = Queryable::<User>::new().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users""#);
+    /// ```
     pub fn new() -> Self {
-        Self::from_state(QueryModel::new(Source::Table { name: E::TABLE, columns: E::COLUMNS }))
+        Self::from_state(QueryModel::new(Source::Table {
+            name: E::TABLE,
+            columns: E::COLUMNS,
+            alias: None,
+        }))
     }
 }
 
@@ -40,7 +66,7 @@ impl<E: Entity> Default for Queryable<E> {
 }
 
 impl<E, R, O> Queryable<E, R, O> {
-    fn from_state(state: QueryModel) -> Self {
+    pub(crate) fn from_state(state: QueryModel) -> Self {
         Self { state, _marker: PhantomData }
     }
 }
@@ -57,79 +83,249 @@ impl<E, R, O> fmt::Debug for Queryable<E, R, O> {
     }
 }
 
-impl<E: Entity, R, O> Queryable<E, R, O> {
+/// Wraps `state` in a subquery when `nest` is set.
+///
+/// # Panics
+///
+/// Panics when a joined query must be nested: its columns are qualified with the join's
+/// table aliases, which a subquery hides.
+pub(crate) fn nested<E: QuerySource>(state: QueryModel, nest: bool) -> QueryModel {
+    if !nest {
+        return state;
+    }
+    assert!(
+        E::TABLES == 1,
+        "a joined query cannot be wrapped in a subquery: call where_, order_by, distinct, select and group_by before skip, take or a group's select"
+    );
+    QueryModel::new(Source::Subquery {
+        query: Box::new(state),
+        alias: None,
+    })
+}
+
+fn and(left: Option<Node>, right: Option<Node>) -> Option<Node> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(Node::Binary(BinaryOp::And, Box::new(left), Box::new(right))),
+        (left, right) => left.or(right),
+    }
+}
+
+fn is_bare(state: &QueryModel) -> bool {
+    matches!(state.source, Source::Table { alias: None, .. })
+        && state.filter.is_none()
+        && state.group_by.is_empty()
+        && state.projection.is_none()
+        && state.ordering.is_empty()
+        && !state.distinct
+        && !state.is_paged()
+}
+
+/// One side of a join: the table itself when the query adds nothing to it, otherwise the
+/// query as a subquery. Either way it takes the alias of `position`.
+fn join_operand(state: QueryModel, position: u8) -> Source {
+    match state.source {
+        Source::Table { name, columns, .. } if is_bare(&state) => Source::Table {
+            name,
+            columns,
+            alias: Some(position),
+        },
+        _ => Source::Subquery {
+            query: Box::new(state),
+            alias: Some(position),
+        },
+    }
+}
+
+impl<E: QuerySource, R, O> Queryable<E, R, O> {
+    fn columns() -> E::Columns {
+        E::columns_at(None)
+    }
+
     fn retype<R2, O2>(self) -> Queryable<E, R2, O2> {
         Queryable::from_state(self.state)
     }
 
     fn nested_if(self, nest: bool) -> QueryModel {
-        if nest { QueryModel::new(Source::Subquery(Box::new(self.state))) } else { self.state }
+        nested::<E>(self.state, nest)
     }
 
-    fn is_paged(&self) -> bool {
-        self.state.skip.is_some() || self.state.take.is_some()
+    fn is_grouped(&self) -> bool {
+        !self.state.group_by.is_empty()
     }
+
+    fn filtered(self, condition: Node) -> Queryable<E, R> {
+        let nest = self.state.is_paged() || self.is_grouped();
+        let mut state = self.nested_if(nest);
+        state.filter = and(state.filter.take(), Some(condition));
+        Queryable::from_state(state)
+    }
+
+    fn scalar<T>(self, kind: ScalarKind) -> Scalar<T> {
+        Scalar::new(self.state, kind)
+    }
+
+    // Filtering and projection
 
     /// Keeps the rows that satisfy `predicate`. Repeated calls are combined with `AND`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let min_age = 18;
+    /// let sql = query!(User::query().where_(|u| u.age >= min_age && u.email.is_some())).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "age" >= $1 AND "email" IS NOT NULL"#);
+    /// assert_eq!(sql.params, [Value::Int(18)]);
+    /// ```
     pub fn where_<F>(self, predicate: F) -> Queryable<E, R>
     where
         F: FnOnce(&E::Columns) -> Expr<bool>,
     {
-        let condition = predicate(&E::columns()).into_node();
-        let nest = self.is_paged();
-        let mut state = self.nested_if(nest);
-        state.filter = Some(match state.filter.take() {
-            Some(existing) => Node::Binary(BinaryOp::And, Box::new(existing), Box::new(condition)),
-            None => condition,
-        });
-        Queryable::from_state(state)
+        let condition = predicate(&Self::columns()).into_node();
+        self.filtered(condition)
     }
 
     /// Returns `selector`'s columns or expressions instead of the whole entity.
-    pub fn select<P, F>(self, selector: F) -> Queryable<E, P::Output>
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let names: Queryable<User, (i64, String)> = query!(User::query().select(|u| (u.id, u.name.to_uppercase())));
+    /// assert_eq!(names.to_sql(&Postgres).sql, r#"SELECT "id", UPPER("name") FROM "users""#);
+    /// ```
+    pub fn select<P, F>(self, selector: F) -> Queryable<E, P::Output, O>
     where
         P: Projection,
         F: FnOnce(&E::Columns) -> P,
     {
-        let projection = selector(&E::columns()).into_nodes();
-        let nest = self.state.distinct;
+        let projection = selector(&Self::columns()).into_nodes();
+        let nest = self.state.distinct || self.is_grouped();
         let mut state = self.nested_if(nest);
         state.projection = Some(projection);
         Queryable::from_state(state)
     }
 
+    // Ordering
+
     /// Sorts the rows by `key_selector`, ascending, replacing any earlier ordering.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.name)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "name""#);
+    /// ```
     pub fn order_by<K, F>(self, key_selector: F) -> Queryable<E, R, Ordered>
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.ordered(key_selector(&E::columns()).into_node(), Direction::Ascending)
+        let key = key_selector(&Self::columns()).into_node();
+        self.ordered(key, Direction::Ascending)
     }
 
     /// Sorts the rows by `key_selector`, descending, replacing any earlier ordering.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by_descending(|u| u.age)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" DESC"#);
+    /// ```
     pub fn order_by_descending<K, F>(self, key_selector: F) -> Queryable<E, R, Ordered>
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.ordered(key_selector(&E::columns()).into_node(), Direction::Descending)
+        let key = key_selector(&Self::columns()).into_node();
+        self.ordered(key, Direction::Descending)
     }
 
     fn ordered(self, key: Node, direction: Direction) -> Queryable<E, R, Ordered> {
-        let nest = self.is_paged();
+        let nest = self.state.is_paged();
         let mut state = self.nested_if(nest);
         state.ordering = vec![(key, direction)];
         Queryable::from_state(state)
     }
 
+    /// Returns the rows in a random order, with `ORDER BY RANDOM()`, like `Shuffle` in
+    /// .NET 10. It replaces any earlier ordering.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = User::query().shuffle().take(3).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY RANDOM() LIMIT 3"#);
+    /// ```
+    pub fn shuffle(self) -> Queryable<E, R> {
+        let random = Node::Function(Function::Random, Vec::new());
+        self.ordered(random, Direction::Ascending).retype()
+    }
+
+    // Partitioning and set operations
+
     /// Removes duplicate rows.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().select(|u| u.age).distinct()).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT DISTINCT "age" FROM "users""#);
+    /// ```
     pub fn distinct(self) -> Queryable<E, R> {
-        let nest = self.is_paged();
+        let nest = self.state.is_paged();
         let mut state = self.nested_if(nest);
         state.distinct = true;
         Queryable::from_state(state)
     }
 
     /// Skips the first `count` rows.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.id).skip(20)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "id" OFFSET 20"#);
+    /// ```
     pub fn skip(mut self, count: u64) -> Queryable<E, R> {
         self.state.skip = Some(self.state.skip.unwrap_or(0).saturating_add(count));
         self.state.take = self.state.take.map(|take| take.saturating_sub(count));
@@ -137,69 +333,904 @@ impl<E: Entity, R, O> Queryable<E, R, O> {
     }
 
     /// Returns at most `count` rows.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.id).skip(20).take(10)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "id" LIMIT 10 OFFSET 20"#);
+    /// ```
     pub fn take(mut self, count: u64) -> Queryable<E, R> {
         self.state.take = Some(self.state.take.map_or(count, |take| take.min(count)));
         self.retype()
     }
 
-    /// Counts the rows instead of returning them.
-    pub fn count(self) -> Scalar<usize> {
-        Scalar::new(self.state, ScalarKind::Count)
+    fn compound<E2, O2>(self, operator: SetOperator, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
+        Queryable::from_state(QueryModel::new(Source::Compound {
+            operator,
+            left: Box::new(self.state),
+            right: Box::new(other.state),
+        }))
     }
 
-    /// Checks whether any row exists instead of returning them.
-    pub fn any(self) -> Scalar<bool> {
-        Scalar::new(self.state, ScalarKind::Exists)
+    /// The distinct rows of both queries, with `UNION`. Later clauses read the combined
+    /// rows through a subquery.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let young = query!(User::query().where_(|u| u.age < 18).select(|u| u.id));
+    /// let old = query!(User::query().where_(|u| u.age > 65).select(|u| u.id));
+    /// let sql = young.union(old).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT * FROM (SELECT "id" FROM "users" WHERE "age" < $1 UNION SELECT "id" FROM "users" WHERE "age" > $2) AS "t0""#);
+    /// ```
+    pub fn union<E2, O2>(self, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
+        self.compound(SetOperator::Union, other)
     }
+
+    /// The rows of both queries, duplicates included, with `UNION ALL`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let names = query!(User::query().select(|u| u.name));
+    /// let sql = names.clone().concat(names).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT * FROM (SELECT "name" FROM "users" UNION ALL SELECT "name" FROM "users") AS "t0""#);
+    /// ```
+    pub fn concat<E2, O2>(self, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
+        self.compound(SetOperator::UnionAll, other)
+    }
+
+    /// The distinct rows that both queries return, with `INTERSECT`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let ages = query!(User::query().select(|u| u.age));
+    /// let with_email = query!(User::query().where_(|u| u.email.is_some()).select(|u| u.age));
+    /// let sql = ages.intersect(with_email).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT * FROM (SELECT "age" FROM "users" INTERSECT SELECT "age" FROM "users" WHERE "email" IS NOT NULL) AS "t0""#);
+    /// ```
+    pub fn intersect<E2, O2>(self, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
+        self.compound(SetOperator::Intersect, other)
+    }
+
+    /// The distinct rows of this query that `other` does not return, with `EXCEPT`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let ages = query!(User::query().select(|u| u.age));
+    /// let without_email = query!(User::query().where_(|u| u.email.is_none()).select(|u| u.age));
+    /// let sql = ages.except(without_email).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT * FROM (SELECT "age" FROM "users" EXCEPT SELECT "age" FROM "users" WHERE "email" IS NULL) AS "t0""#);
+    /// ```
+    pub fn except<E2, O2>(self, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
+        self.compound(SetOperator::Except, other)
+    }
+
+    // Joins
+
+    fn joined<I, R2>(self, kind: JoinKind, inner: QueryModel, on: Option<Node>) -> Queryable<(E, I), R2> {
+        let (left, filter, ordering) = if E::TABLES == 1 {
+            (join_operand(self.state, 0), None, Vec::new())
+        } else {
+            let state = self.state;
+            assert!(
+                state.projection.is_none() && !state.distinct && !state.is_paged() && state.group_by.is_empty(),
+                "a joined query can be joined again only before select, distinct, skip, take or group_by"
+            );
+            (state.source, state.filter, state.ordering)
+        };
+        let right = join_operand(inner, E::TABLES);
+        // A right join keeps every inner row, so a filter on the outer rows moves into the
+        // join condition instead of the `WHERE` clause.
+        let (on, filter) = match kind {
+            JoinKind::Right => (and(on, filter), None),
+            _ => (on, filter),
+        };
+        let mut state = QueryModel::new(Source::Join {
+            kind,
+            left: Box::new(left),
+            right: Box::new(right),
+            on,
+        });
+        state.filter = filter;
+        state.ordering = ordering;
+        Queryable::from_state(state)
+    }
+
+    fn join_condition<I, K, OK, IK>(outer_key: OK, inner_key: IK) -> Node
+    where
+        I: Entity,
+        OK: FnOnce(&E::Columns) -> Expr<K>,
+        IK: FnOnce(&I::Columns) -> Expr<K>,
+    {
+        let outer = outer_key(&E::columns_at(Some(0))).into_node();
+        let inner = inner_key(&I::columns_in(Some(E::TABLES))).into_node();
+        Node::Binary(BinaryOp::Eq, Box::new(outer), Box::new(inner))
+    }
+
+    /// Pairs each row with every row of `inner` that has an equal key, with `INNER JOIN`.
+    /// Later closures receive both tables' columns, as in `|(u, o)| u.id == o.user_id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this query is already a join and has a `select`, `distinct`, `skip`,
+    /// `take` or `group_by`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query()
+    ///     .join(Order::query(), |u| u.id, |o| o.user_id)
+    ///     .where_(|(_, o)| o.total > 100.0)
+    ///     .select(|(u, o)| (u.name, o.total)))
+    /// .to_sql(&Postgres);
+    /// assert_eq!(
+    ///     sql.sql,
+    ///     r#"SELECT "j0"."name", "j1"."total" FROM "users" AS "j0" INNER JOIN "orders" AS "j1" ON "j0"."id" = "j1"."user_id" WHERE "j1"."total" > $1"#
+    /// );
+    /// ```
+    pub fn join<I, K, O2, OK, IK>(self, inner: Queryable<I, I, O2>, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, I)>
+    where
+        I: Entity,
+        OK: FnOnce(&E::Columns) -> Expr<K>,
+        IK: FnOnce(&I::Columns) -> Expr<K>,
+    {
+        let on = Self::join_condition::<I, K, OK, IK>(outer_key, inner_key);
+        self.joined(JoinKind::Inner, inner.state, Some(on))
+    }
+
+    /// Pairs each row with every row of `inner` that has an equal key, or with `None`,
+    /// with `LEFT JOIN`.
+    ///
+    /// The columns of `inner` keep their Rust types in later closures, so a `select` of an
+    /// inner column such as `o.id` has the type `i64` even though rows without a match
+    /// return `NULL` there. Read such a column as an `Option` when you load the rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics in the same cases as [`join`](Self::join).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let rows = query!(User::query().left_join(Order::query(), |u| u.id, |o| o.user_id).select(|(u, o)| (u.name, o.id)));
+    /// assert_eq!(
+    ///     rows.to_sql(&Postgres).sql,
+    ///     r#"SELECT "j0"."name", "j1"."id" FROM "users" AS "j0" LEFT JOIN "orders" AS "j1" ON "j0"."id" = "j1"."user_id""#
+    /// );
+    /// ```
+    pub fn left_join<I, K, O2, OK, IK>(self, inner: Queryable<I, I, O2>, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, Option<I>)>
+    where
+        I: Entity,
+        OK: FnOnce(&E::Columns) -> Expr<K>,
+        IK: FnOnce(&I::Columns) -> Expr<K>,
+    {
+        let on = Self::join_condition::<I, K, OK, IK>(outer_key, inner_key);
+        self.joined(JoinKind::Left, inner.state, Some(on))
+    }
+
+    /// Pairs each row of `inner` with every row that has an equal key, or with `None`,
+    /// with `RIGHT JOIN`. SQLite supports it from version 3.39.
+    ///
+    /// As with [`left_join`](Self::left_join), the columns of this query keep their Rust
+    /// types although they are `NULL` in rows without a match.
+    ///
+    /// # Panics
+    ///
+    /// Panics in the same cases as [`join`](Self::join).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().right_join(Order::query(), |u| u.id, |o| o.user_id).select(|(u, o)| (u.name, o.id))).to_sql(&Postgres);
+    /// assert_eq!(
+    ///     sql.sql,
+    ///     r#"SELECT "j0"."name", "j1"."id" FROM "users" AS "j0" RIGHT JOIN "orders" AS "j1" ON "j0"."id" = "j1"."user_id""#
+    /// );
+    /// ```
+    pub fn right_join<I, K, O2, OK, IK>(self, inner: Queryable<I, I, O2>, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (Option<R>, I)>
+    where
+        I: Entity,
+        OK: FnOnce(&E::Columns) -> Expr<K>,
+        IK: FnOnce(&I::Columns) -> Expr<K>,
+    {
+        let on = Self::join_condition::<I, K, OK, IK>(outer_key, inner_key);
+        self.joined(JoinKind::Right, inner.state, Some(on))
+    }
+
+    /// Pairs each row with every row of `inner`, with `CROSS JOIN`, like a `SelectMany`
+    /// over a second table. Filter the pairs with `where_`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in the same cases as [`join`](Self::join).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query()
+    ///     .select_many(Order::query())
+    ///     .where_(|(u, o)| u.id == o.user_id)
+    ///     .select(|(u, o)| (u.name, o.total)))
+    /// .to_sql(&Postgres);
+    /// assert_eq!(
+    ///     sql.sql,
+    ///     r#"SELECT "j0"."name", "j1"."total" FROM "users" AS "j0" CROSS JOIN "orders" AS "j1" WHERE "j0"."id" = "j1"."user_id""#
+    /// );
+    /// ```
+    pub fn select_many<I, O2>(self, inner: Queryable<I, I, O2>) -> Queryable<(E, I), (R, I)>
+    where
+        I: Entity,
+    {
+        self.joined(JoinKind::Cross, inner.state, None)
+    }
+
+    // Grouping
+
+    /// Groups the rows by `key_selector`, one column or a tuple of them, with `GROUP BY`.
+    /// Closures on the result receive a [`Group`](super::Group) with the key and aggregates
+    /// such as `g.count()`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().group_by(|u| u.age).where_(|g| g.count() > 1).select(|g| (g.key(), g.count()))).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "age", COUNT(*) FROM "users" GROUP BY "age" HAVING COUNT(*) > $1"#);
+    /// ```
+    pub fn group_by<P, F>(self, key_selector: F) -> GroupedQueryable<E, P>
+    where
+        P: Projection + Clone,
+        F: FnOnce(&E::Columns) -> P,
+    {
+        let key = key_selector(&Self::columns());
+        let nest = self.state.is_paged() || self.state.distinct || self.is_grouped();
+        let mut state = self.nested_if(nest);
+        let nodes = key.clone().into_nodes();
+        state.ordering.clear();
+        state.group_by = nodes.clone();
+        state.projection = Some(nodes);
+        GroupedQueryable::new(state, key)
+    }
+
+    /// Counts the rows of each key, like `CountBy`: `group_by` with a `select` of the key
+    /// and `COUNT(*)`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let counts: Queryable<User, (i32, usize)> = query!(User::query().count_by(|u| u.age));
+    /// assert_eq!(counts.to_sql(&Postgres).sql, r#"SELECT "age", COUNT(*) FROM "users" GROUP BY "age""#);
+    /// ```
+    pub fn count_by<K, F>(self, key_selector: F) -> Queryable<E, (K, usize)>
+    where
+        F: FnOnce(&E::Columns) -> Expr<K>,
+    {
+        self.group_by(key_selector).select(|group| (group.key(), group.count()))
+    }
+
+    // Element operators
+
+    /// The first row, with `LIMIT 1`. The database returns no row when there is none.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.age)).first().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" LIMIT 1"#);
+    /// ```
+    pub fn first(self) -> Scalar<R> {
+        self.take(1).scalar(ScalarKind::Rows)
+    }
+
+    /// The first row or nothing, with `LIMIT 1`. Same SQL as [`first`](Self::first).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().where_(|u| u.name == "Eve")).first_or_default().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "name" = $1 LIMIT 1"#);
+    /// ```
+    pub fn first_or_default(self) -> Scalar<Option<R>> {
+        self.take(1).scalar(ScalarKind::Rows)
+    }
+
+    /// The only row, with `LIMIT 2` so that a second row can be detected.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().where_(|u| u.id == 7)).single().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "id" = $1 LIMIT 2"#);
+    /// ```
+    pub fn single(self) -> Scalar<R> {
+        self.take(2).scalar(ScalarKind::Rows)
+    }
+
+    /// The only row or nothing, with `LIMIT 2`. Same SQL as [`single`](Self::single).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().select(|u| u.name).where_(|u| u.id == 7)).single_or_default().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" WHERE "id" = $1 LIMIT 2"#);
+    /// ```
+    pub fn single_or_default(self) -> Scalar<Option<R>> {
+        self.take(2).scalar(ScalarKind::Rows)
+    }
+
+    /// The row at `index`, with `LIMIT 1 OFFSET index`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.id)).element_at(2).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "id" LIMIT 1 OFFSET 2"#);
+    /// ```
+    pub fn element_at(self, index: u64) -> Scalar<R> {
+        self.skip(index).take(1).scalar(ScalarKind::Rows)
+    }
+
+    /// The row at `index` or nothing. Same SQL as [`element_at`](Self::element_at).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.id).select(|u| u.name)).element_at_or_default(5).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" ORDER BY "id" LIMIT 1 OFFSET 5"#);
+    /// ```
+    pub fn element_at_or_default(self, index: u64) -> Scalar<Option<R>> {
+        self.skip(index).take(1).scalar(ScalarKind::Rows)
+    }
+
+    /// The row with the smallest key, with `ORDER BY key LIMIT 1`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().select(|u| u.name).min_by(|u| u.age)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" ORDER BY "age" LIMIT 1"#);
+    /// ```
+    pub fn min_by<K, F>(self, key_selector: F) -> Scalar<Option<R>>
+    where
+        F: FnOnce(&E::Columns) -> Expr<K>,
+    {
+        self.order_by(key_selector).take(1).scalar(ScalarKind::Rows)
+    }
+
+    /// The row with the largest key, with `ORDER BY key DESC LIMIT 1`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().select(|u| u.name).max_by(|u| u.age)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" ORDER BY "age" DESC LIMIT 1"#);
+    /// ```
+    pub fn max_by<K, F>(self, key_selector: F) -> Scalar<Option<R>>
+    where
+        F: FnOnce(&E::Columns) -> Expr<K>,
+    {
+        self.order_by_descending(key_selector).take(1).scalar(ScalarKind::Rows)
+    }
+
+    // Quantifiers
+
+    /// Counts the rows instead of returning them.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().where_(|u| u.age >= 18)).count().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT COUNT(*) FROM "users" WHERE "age" >= $1"#);
+    /// ```
+    pub fn count(self) -> Scalar<usize> {
+        self.scalar(ScalarKind::Count)
+    }
+
+    /// Counts the rows as an `i64`, like `LongCount`. Same SQL as [`count`](Self::count).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = User::query().take(100).long_count().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT COUNT(*) FROM (SELECT "id", "name", "age", "email" FROM "users" LIMIT 100) AS "t0""#);
+    /// ```
+    pub fn long_count(self) -> Scalar<i64> {
+        self.scalar(ScalarKind::Count)
+    }
+
+    /// Checks whether any row exists instead of returning them. For `Any(predicate)`, call
+    /// `where_` first.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().where_(|u| u.age > 60)).any().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT EXISTS (SELECT "id", "name", "age", "email" FROM "users" WHERE "age" > $1)"#);
+    /// ```
+    pub fn any(self) -> Scalar<bool> {
+        self.scalar(ScalarKind::Exists)
+    }
+
+    /// Checks whether every row satisfies `predicate`, as `NOT EXISTS` of a row that does
+    /// not. A row where `predicate` is `NULL` does not count against it.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().all(|u| u.age >= 18)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT NOT EXISTS (SELECT "id", "name", "age", "email" FROM "users" WHERE NOT "age" >= $1)"#);
+    /// ```
+    pub fn all<F>(self, predicate: F) -> Scalar<bool>
+    where
+        F: FnOnce(&E::Columns) -> Expr<bool>,
+    {
+        let condition = predicate(&Self::columns()).into_node();
+        self.filtered(Node::Not(Box::new(condition))).scalar(ScalarKind::NotExists)
+    }
+
+    /// Checks whether the query's only column contains `value`, as `value IN (...)`. It
+    /// needs a `select` of one column, so that `value` has the row type.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().select(|u| u.name)).contains("Eve").to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT $1 IN (SELECT "name" FROM "users")"#);
+    /// assert_eq!(sql.params, [Value::Text("Eve".into())]);
+    /// ```
+    pub fn contains<V>(self, value: &V) -> Scalar<bool>
+    where
+        V: SqlValue<R> + ?Sized,
+    {
+        let value = value.to_value();
+        self.scalar(ScalarKind::Contains(value))
+    }
+
+    // Aggregation
+
+    fn aggregate<T>(self, function: AggregateFunction, argument: Node) -> Scalar<T> {
+        self.scalar(ScalarKind::Aggregate(Node::Aggregate(function, Some(Box::new(argument)))))
+    }
+
+    /// The sum of `selector` over the rows, with `COALESCE(SUM(...), 0)` so that no rows
+    /// sum to zero as in .NET.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().sum(|u| u.age)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT COALESCE(SUM("age"), $1) FROM "users""#);
+    /// assert_eq!(sql.params, [Value::Int(0)]);
+    /// ```
+    pub fn sum<T, F>(self, selector: F) -> Scalar<T>
+    where
+        T: Default + SqlValue<T>,
+        F: FnOnce(&E::Columns) -> Expr<T>,
+    {
+        let argument = selector(&Self::columns()).into_node();
+        let sum = Node::Aggregate(AggregateFunction::Sum, Some(Box::new(argument)));
+        let zero = Node::Value(T::default().to_value());
+        self.scalar(ScalarKind::Aggregate(Node::Coalesce(Box::new(sum), Box::new(zero))))
+    }
+
+    /// The smallest value of `selector`, `None` when there are no rows.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().min(|u| u.age)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT MIN("age") FROM "users""#);
+    /// ```
+    pub fn min<T, F>(self, selector: F) -> Scalar<Option<T>>
+    where
+        F: FnOnce(&E::Columns) -> Expr<T>,
+    {
+        let argument = selector(&Self::columns()).into_node();
+        self.aggregate(AggregateFunction::Min, argument)
+    }
+
+    /// The largest value of `selector`, `None` when there are no rows.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(Order::query().where_(|o| o.user_id == 1).max(|o| o.total)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT MAX("total") FROM "orders" WHERE "user_id" = $1"#);
+    /// ```
+    pub fn max<T, F>(self, selector: F) -> Scalar<Option<T>>
+    where
+        F: FnOnce(&E::Columns) -> Expr<T>,
+    {
+        let argument = selector(&Self::columns()).into_node();
+        self.aggregate(AggregateFunction::Max, argument)
+    }
+
+    /// The mean of `selector`, `None` when there are no rows.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().average(|u| u.age)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT AVG("age") FROM "users""#);
+    /// ```
+    pub fn average<T, F>(self, selector: F) -> Scalar<Option<f64>>
+    where
+        F: FnOnce(&E::Columns) -> Expr<T>,
+    {
+        let argument = selector(&Self::columns()).into_node();
+        self.aggregate(AggregateFunction::Average, argument)
+    }
+
+    // Translation
 
     /// The translator-independent form of the query.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let query = query!(User::query().where_(|u| u.age > 1).take(5));
+    /// assert_eq!(query.model().take, Some(5));
+    /// assert!(query.model().filter.is_some());
+    /// ```
     pub fn model(&self) -> &QueryModel {
         &self.state
     }
 
     /// Translates the query with `translator`, such as a SQL dialect or `SeaQuery`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = User::query().take(1).translate(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" LIMIT 1"#);
+    /// ```
     pub fn translate<T: Translator + ?Sized>(&self, translator: &T) -> T::Output {
         translator.translate(Statement::Select(&self.state))
     }
 
     /// Renders the query as SQL for `dialect` with the built-in translator.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// use linqrs::query::MySql;
+    ///
+    /// let sql = query!(User::query().where_(|u| u.name.starts_with("A"))).to_sql(&MySql);
+    /// assert_eq!(sql.sql, r"SELECT `id`, `name`, `age`, `email` FROM `users` WHERE `name` LIKE ? ESCAPE '\\'");
+    /// assert_eq!(sql.params, [Value::Text("A%".into())]);
+    /// ```
     #[cfg(feature = "sql")]
     pub fn to_sql<D: Dialect + ?Sized>(&self, dialect: &D) -> SqlQuery {
         self.translate(dialect)
     }
 }
 
-impl<E: Entity, R> Queryable<E, R, Ordered> {
+impl<E: QuerySource, R> Queryable<E, R, Ordered> {
     /// Sorts rows with equal keys by `key_selector`, ascending.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by_descending(|u| u.age).then_by(|u| u.name)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" DESC, "name""#);
+    /// ```
     pub fn then_by<K, F>(mut self, key_selector: F) -> Self
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.state.ordering.push((key_selector(&E::columns()).into_node(), Direction::Ascending));
+        self.state.ordering.push((key_selector(&Self::columns()).into_node(), Direction::Ascending));
         self
     }
 
     /// Sorts rows with equal keys by `key_selector`, descending.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.age).then_by_descending(|u| u.id)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age", "id" DESC"#);
+    /// ```
     pub fn then_by_descending<K, F>(mut self, key_selector: F) -> Self
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.state.ordering.push((key_selector(&E::columns()).into_node(), Direction::Descending));
+        self.state.ordering.push((key_selector(&Self::columns()).into_node(), Direction::Descending));
         self
+    }
+
+    fn reversed(self) -> Queryable<E, R> {
+        let ordering = self.state.ordering.clone();
+        let nest = self.state.is_paged();
+        let mut state = self.nested_if(nest);
+        state.ordering = ordering.into_iter().map(|(key, direction)| (key, direction.reversed())).collect();
+        Queryable::from_state(state)
+    }
+
+    /// Returns the rows in the opposite order, like `Reverse` after `OrderBy`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.age).then_by_descending(|u| u.id)).reverse().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" DESC, "id""#);
+    /// ```
+    pub fn reverse(self) -> Queryable<E, R, Ordered> {
+        self.reversed().retype()
+    }
+
+    /// The last row in the query's order, read as the first row of the reversed order.
+    /// Like Entity Framework Core, it needs an ordering.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.age)).last().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" DESC LIMIT 1"#);
+    /// ```
+    pub fn last(self) -> Scalar<R> {
+        self.reversed().take(1).scalar(ScalarKind::Rows)
+    }
+
+    /// The last row or nothing. Same SQL as [`last`](Self::last).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().order_by(|u| u.id).select(|u| u.name)).last_or_default().to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" ORDER BY "id" DESC LIMIT 1"#);
+    /// ```
+    pub fn last_or_default(self) -> Scalar<Option<R>> {
+        self.reversed().take(1).scalar(ScalarKind::Rows)
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone)]
 enum ScalarKind {
+    Rows,
     Count,
     Exists,
+    NotExists,
+    Aggregate(Node),
+    Contains(Value),
 }
 
-/// A query that returns one value of type `T`, such as a count.
+/// A query that returns one value of type `T`, such as a count, an aggregate or a single
+/// row.
 pub struct Scalar<T> {
     state: QueryModel,
     kind: ScalarKind,
     _type: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for Scalar<T> {
+    fn clone(&self) -> Self {
+        Self::new(self.state.clone(), self.kind.clone())
+    }
+}
+
+impl<T> fmt::Debug for Scalar<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scalar").field("state", &self.state).field("kind", &self.kind).finish()
+    }
 }
 
 impl<T> Scalar<T> {
@@ -207,20 +1238,94 @@ impl<T> Scalar<T> {
         Self { state, kind, _type: PhantomData }
     }
 
+    pub(crate) fn count(state: QueryModel) -> Self {
+        Self::new(state, ScalarKind::Count)
+    }
+
+    pub(crate) fn exists(state: QueryModel) -> Self {
+        Self::new(state, ScalarKind::Exists)
+    }
+
     /// The translator-independent form of the underlying query.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let first = User::query().first();
+    /// assert_eq!(first.model().take, Some(1));
+    /// ```
     pub fn model(&self) -> &QueryModel {
         &self.state
     }
 
-    /// Translates the query with `translator`, such as a SQL dialect or `SeaQuery`.
-    pub fn translate<U: Translator + ?Sized>(&self, translator: &U) -> U::Output {
-        translator.translate(match self.kind {
+    /// The statement that a translator renders.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// use linqrs::query::Statement;
+    ///
+    /// assert!(matches!(User::query().count().statement(), Statement::Count(_)));
+    /// assert!(matches!(User::query().first().statement(), Statement::Select(_)));
+    /// ```
+    pub fn statement(&self) -> Statement<'_> {
+        match &self.kind {
+            ScalarKind::Rows => Statement::Select(&self.state),
             ScalarKind::Count => Statement::Count(&self.state),
             ScalarKind::Exists => Statement::Exists(&self.state),
-        })
+            ScalarKind::NotExists => Statement::NotExists(&self.state),
+            ScalarKind::Aggregate(expression) => Statement::Aggregate {
+                model: &self.state,
+                expression,
+            },
+            ScalarKind::Contains(value) => Statement::Contains { model: &self.state, value },
+        }
+    }
+
+    /// Translates the query with `translator`, such as a SQL dialect or `SeaQuery`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = User::query().count().translate(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT COUNT(*) FROM "users""#);
+    /// ```
+    pub fn translate<U: Translator + ?Sized>(&self, translator: &U) -> U::Output {
+        translator.translate(self.statement())
     }
 
     /// Renders the query as SQL for `dialect` with the built-in translator.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// let sql = query!(User::query().where_(|u| u.email.is_none()).max(|u| u.age)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT MAX("age") FROM "users" WHERE "email" IS NULL"#);
+    /// ```
     #[cfg(feature = "sql")]
     pub fn to_sql<D: Dialect + ?Sized>(&self, dialect: &D) -> SqlQuery {
         self.translate(dialect)

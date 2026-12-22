@@ -36,6 +36,10 @@ name = "query_sea_query"
 required-features = ["sea-query"]
 
 [[test]]
+name = "query_operators"
+required-features = ["sql"]
+
+[[test]]
 name = "query_sqlite"
 required-features = ["sql"]
 

@@ -20,6 +20,14 @@ pub enum Value {
 /// database as parameters and never as SQL text.
 pub trait SqlValue<T> {
     /// Converts `self` into the value bound to the parameter.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{SqlValue, Value};
+    ///
+    /// assert_eq!(7i32.to_value(), Value::Int(7));
+    /// assert_eq!(Some("a").to_value(), Value::Text("a".into()));
+    /// assert_eq!(None::<f64>.to_value(), Value::Null);
+    /// ```
     fn to_value(&self) -> Value;
 }
 

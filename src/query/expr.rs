@@ -7,8 +7,14 @@ use super::Value;
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Node {
-    /// A column of the queried table, by its SQL name. Rendered as a quoted identifier.
-    Column(&'static str),
+    /// A column, by its SQL name. Rendered as a quoted identifier.
+    Column {
+        /// The position of the column's table in a join, rendered as the alias `j0`, `j1`
+        /// and so on. `None` outside joins, where the column is not qualified.
+        table: Option<u8>,
+        /// The column's name in SQL.
+        name: &'static str,
+    },
     /// A value captured from Rust, bound as a query parameter. A literal `None` becomes
     /// [`Value::Null`], and `==` or `!=` against it renders as `IS NULL` or `IS NOT NULL`.
     Value(Value),
@@ -42,8 +48,20 @@ pub enum Node {
         /// The candidates, each bound as a parameter.
         values: Vec<Value>,
     },
-    /// A call to a scalar SQL function with one argument.
-    Function(Function, Box<Node>),
+    /// A call to a scalar SQL function.
+    Function(Function, Vec<Node>),
+    /// A call to an aggregate function over the rows of a query or a group. `None` as the
+    /// argument means `*`, as in `COUNT(*)`.
+    Aggregate(AggregateFunction, Option<Box<Node>>),
+    /// `COALESCE(value, fallback)`, from `unwrap_or(fallback)` on an `Option` column.
+    Coalesce(Box<Node>, Box<Node>),
+    /// `CASE WHEN condition THEN value ... ELSE otherwise END`, from `if` and `else if`.
+    Case {
+        /// The conditions and their values, tested in order.
+        branches: Vec<(Node, Node)>,
+        /// The value when no condition holds, from the final `else`.
+        otherwise: Box<Node>,
+    },
 }
 
 /// The operator of a [`Node::Binary`], and the Rust operator it comes from.
@@ -87,10 +105,15 @@ pub enum LikeKind {
     EndsWith,
     /// `%text%`, from `contains`.
     Contains,
+    /// The pattern as written, with its own `%` and `_`, from
+    /// [`functions::like`](super::functions::like). Nothing is escaped.
+    Pattern,
 }
 
-/// The scalar SQL function of a [`Node::Function`].
+/// The scalar SQL function of a [`Node::Function`], with its arguments in the order the
+/// function takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Function {
     /// `LOWER(text)`, from `to_lowercase()`.
     Lower,
@@ -99,6 +122,47 @@ pub enum Function {
     /// The number of characters in a string, from `len()`: `LENGTH` on PostgreSQL and
     /// SQLite, `CHAR_LENGTH` on MySQL. Rust's `len()` counts bytes instead.
     Length,
+    /// `TRIM(text)`, from `trim()`.
+    Trim,
+    /// `LTRIM(text)`, from `trim_start()`.
+    TrimStart,
+    /// `RTRIM(text)`, from `trim_end()`.
+    TrimEnd,
+    /// `REPLACE(text, from, to)`, from `replace(from, to)`.
+    Replace,
+    /// `SUBSTR(text, start, length)` with `start` counted from 1, from
+    /// [`functions::substring`](super::functions::substring).
+    Substring,
+    /// `ABS(number)`, from `abs()`.
+    Abs,
+    /// `ROUND(number)`, from `round()`.
+    Round,
+    /// `FLOOR(number)`, from `floor()`.
+    Floor,
+    /// `CEILING(number)`, from `ceil()`.
+    Ceiling,
+    /// `SQRT(number)`, from `sqrt()`.
+    Sqrt,
+    /// `POWER(base, exponent)`, from `powi(exponent)` or `powf(exponent)`.
+    Power,
+    /// A random number without arguments, from `shuffle`: `RANDOM()` on PostgreSQL and
+    /// SQLite, `RAND()` on MySQL.
+    Random,
+}
+
+/// The aggregate function of a [`Node::Aggregate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateFunction {
+    /// `COUNT`, from `count()` and `long_count()`.
+    Count,
+    /// `SUM`, from `sum(selector)`.
+    Sum,
+    /// `MIN`, from `min(selector)`.
+    Min,
+    /// `MAX`, from `max(selector)`.
+    Max,
+    /// `AVG`, from `average(selector)`.
+    Average,
 }
 
 /// An expression of SQL type `T`, built by the [`expr!`](macro@crate::expr) and
@@ -114,11 +178,43 @@ impl<T> Expr<T> {
     }
 
     /// The untyped tree of this expression.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// use linqrs::expr;
+    /// use linqrs::query::{BinaryOp, Node};
+    ///
+    /// let adult = expr!(|u: User| u.age >= 18)(&User::columns());
+    /// assert!(matches!(adult.node(), Node::Binary(BinaryOp::Ge, ..)));
+    /// ```
     pub fn node(&self) -> &Node {
         &self.node
     }
 
     /// Drops the SQL type and returns the untyped tree.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// use linqrs::expr;
+    /// use linqrs::query::Node;
+    ///
+    /// let node = expr!(|u: User| u.name)(&User::columns()).into_node();
+    /// assert_eq!(node, Node::Column { table: None, name: "name" });
+    /// ```
     pub fn into_node(self) -> Node {
         self.node
     }
@@ -138,7 +234,27 @@ impl<T> fmt::Debug for Expr<T> {
 
 impl LikeKind {
     /// Builds the `LIKE` pattern for `text`, escaping `\`, `%` and `_` with `\`.
+    /// [`LikeKind::Pattern`] returns `text` unchanged.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// use linqrs::query::LikeKind;
+    ///
+    /// assert_eq!(LikeKind::Contains.pattern("50%"), r"%50\%%");
+    /// assert_eq!(LikeKind::StartsWith.pattern("a_b"), r"a\_b%");
+    /// assert_eq!(LikeKind::Pattern.pattern("a_%"), "a_%");
+    /// ```
     pub fn pattern(self, text: &str) -> String {
+        if self == LikeKind::Pattern {
+            return text.to_owned();
+        }
         let mut escaped = String::with_capacity(text.len() + 2);
         if matches!(self, LikeKind::EndsWith | LikeKind::Contains) {
             escaped.push('%');
@@ -159,19 +275,86 @@ impl LikeKind {
 /// A column of SQL type `T`. `#[derive(Entity)]` generates one per field.
 pub struct Column<T> {
     name: &'static str,
+    table: Option<u8>,
     _type: PhantomData<fn() -> T>,
 }
 
 impl<T> Column<T> {
     /// The column named `name` in SQL. `#[derive(Entity)]` calls this. The name is not
     /// checked against the table.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// use linqrs::query::Column;
+    ///
+    /// let age: Column<i32> = Column::new("age");
+    /// assert_eq!((age.name(), age.table()), ("age", None));
+    /// ```
     pub const fn new(name: &'static str) -> Self {
-        Self { name, _type: PhantomData }
+        Self { name, table: None, _type: PhantomData }
+    }
+
+    /// The same column in the table at position `table` of a join, or unqualified for
+    /// `None`. `#[derive(Entity)]` calls this.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// use linqrs::query::Column;
+    ///
+    /// let age = Column::<i32>::new("age").in_table(Some(1));
+    /// assert_eq!(age.table(), Some(1));
+    /// ```
+    pub const fn in_table(self, table: Option<u8>) -> Self {
+        Self { table, ..self }
     }
 
     /// The column's name in SQL, unquoted.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// assert_eq!(User::columns().email.name(), "email");
+    /// ```
     pub fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// The position of the column's table in a join, or `None` outside joins.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// assert_eq!(User::columns().email.table(), None);
+    /// assert_eq!(User::columns_in(Some(2)).email.table(), Some(2));
+    /// ```
+    pub fn table(&self) -> Option<u8> {
+        self.table
     }
 }
 
@@ -185,7 +368,7 @@ impl<T> Copy for Column<T> {}
 
 impl<T> fmt::Debug for Column<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Column").field(&self.name).finish()
+        f.debug_struct("Column").field("table", &self.table).field("name", &self.name).finish()
     }
 }
 
@@ -195,6 +378,21 @@ pub trait IntoExpr {
     type Type;
 
     /// Converts `self` into an expression of its SQL type.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "orders")]
+    /// # struct Order { id: i64, user_id: i64, total: f64 }
+    /// use linqrs::query::{Column, IntoExpr, Node};
+    ///
+    /// let node = Column::<i32>::new("age").into_expr().into_node();
+    /// assert_eq!(node, Node::Column { table: None, name: "age" });
+    /// ```
     fn into_expr(self) -> Expr<Self::Type>;
 }
 
@@ -202,7 +400,7 @@ impl<T> IntoExpr for Column<T> {
     type Type = T;
 
     fn into_expr(self) -> Expr<T> {
-        Expr::new(Node::Column(self.name))
+        Expr::new(Node::Column { table: self.table, name: self.name })
     }
 }
 

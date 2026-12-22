@@ -1,24 +1,82 @@
 /// SQL syntax that differs between databases.
 pub trait Dialect {
+    /// Quotes a table or column name, doubling any quote character inside it.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Postgres.quote_identifier("order"), r#""order""#);
+    /// assert_eq!(MySql.quote_identifier("a`b"), "`a``b`");
+    /// ```
     fn quote_identifier(&self, name: &str) -> String;
 
     /// The placeholder for the parameter at `index`, counted from 1.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Postgres.placeholder(2), "$2");
+    /// assert_eq!(Sqlite.placeholder(2), "?");
+    /// ```
     fn placeholder(&self, index: usize) -> String;
 
+    /// Concatenates two SQL string expressions: `||` by default, `CONCAT` on MySQL.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.concat("a", "b"), "a || b");
+    /// assert_eq!(MySql.concat("a", "b"), "CONCAT(a, b)");
+    /// ```
     fn concat(&self, left: &str, right: &str) -> String {
         format!("{left} || {right}")
     }
 
     /// The clause that makes `\` escape `%` and `_` in a `LIKE` pattern.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Postgres.like_escape(), r" ESCAPE '\'");
+    /// assert_eq!(MySql.like_escape(), r" ESCAPE '\\'");
+    /// ```
     fn like_escape(&self) -> &'static str {
         " ESCAPE '\\'"
     }
 
     /// The function that counts the characters of a string.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Postgres.length_function(), "LENGTH");
+    /// assert_eq!(MySql.length_function(), "CHAR_LENGTH");
+    /// ```
     fn length_function(&self) -> &'static str {
         "LENGTH"
     }
 
+    /// The function that returns a random number.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.random_function(), "RANDOM");
+    /// assert_eq!(MySql.random_function(), "RAND");
+    /// ```
+    fn random_function(&self) -> &'static str {
+        "RANDOM"
+    }
+
+    /// The `LIMIT` and `OFFSET` clauses, with a leading space, or an empty string.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Postgres.limit_offset(Some(10), Some(5)), " LIMIT 10 OFFSET 5");
+    /// assert_eq!(Sqlite.limit_offset(None, Some(5)), " LIMIT -1 OFFSET 5");
+    /// assert_eq!(Postgres.limit_offset(None, None), "");
+    /// ```
     fn limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> String {
         match (limit, offset) {
             (Some(limit), Some(offset)) => format!(" LIMIT {limit} OFFSET {offset}"),
@@ -92,6 +150,10 @@ impl Dialect for MySql {
 
     fn length_function(&self) -> &'static str {
         "CHAR_LENGTH"
+    }
+
+    fn random_function(&self) -> &'static str {
+        "RAND"
     }
 
     fn limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> String {

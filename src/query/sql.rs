@@ -1,5 +1,5 @@
-use super::expr::{BinaryOp, Function, LikeKind, Node};
-use super::{Dialect, Direction, QueryModel, Source, Statement, Translator, Value};
+use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, Node};
+use super::{Dialect, Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,7 +43,7 @@ fn precedence(node: &Node) -> u8 {
         Node::Not(_) => NOT,
         Node::Like { .. } | Node::IsNull { .. } | Node::In { .. } => COMPARISON,
         Node::Neg(_) => UNARY,
-        Node::Column(_) | Node::Value(_) | Node::Function(..) => ATOM,
+        Node::Column { .. } | Node::Value(_) | Node::Function(..) | Node::Aggregate(..) | Node::Coalesce(..) | Node::Case { .. } => ATOM,
     }
 }
 
@@ -62,6 +62,34 @@ fn operator(op: BinaryOp) -> &'static str {
         BinaryOp::Mul => "*",
         BinaryOp::Div => "/",
         BinaryOp::Rem => "%",
+    }
+}
+
+fn aggregate_name(function: AggregateFunction) -> &'static str {
+    match function {
+        AggregateFunction::Count => "COUNT",
+        AggregateFunction::Sum => "SUM",
+        AggregateFunction::Min => "MIN",
+        AggregateFunction::Max => "MAX",
+        AggregateFunction::Average => "AVG",
+    }
+}
+
+fn join_keyword(kind: JoinKind) -> &'static str {
+    match kind {
+        JoinKind::Inner => " INNER JOIN ",
+        JoinKind::Left => " LEFT JOIN ",
+        JoinKind::Right => " RIGHT JOIN ",
+        JoinKind::Cross => " CROSS JOIN ",
+    }
+}
+
+fn set_keyword(operator: SetOperator) -> &'static str {
+    match operator {
+        SetOperator::Union => " UNION ",
+        SetOperator::UnionAll => " UNION ALL ",
+        SetOperator::Intersect => " INTERSECT ",
+        SetOperator::Except => " EXCEPT ",
     }
 }
 
@@ -86,10 +114,21 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         SqlQuery { sql: self.sql, params: self.params }
     }
 
+    fn identifier(&mut self, name: &str) {
+        let quoted = self.dialect.quote_identifier(name);
+        self.sql.push_str(&quoted);
+    }
+
+    /// A generated name for a subquery outside joins: `t0`, `t1` and so on.
     fn alias(&mut self) {
-        let alias = self.dialect.quote_identifier(&format!("t{}", self.aliases));
+        let alias = format!("t{}", self.aliases);
         self.aliases += 1;
-        self.sql.push_str(&alias);
+        self.identifier(&alias);
+    }
+
+    /// The alias of the table at `position` in a join: `j0`, `j1` and so on.
+    fn join_alias(&mut self, position: u8) {
+        self.identifier(&format!("j{position}"));
     }
 
     fn param(&mut self, value: Value) {
@@ -98,25 +137,59 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         self.sql.push_str(&placeholder);
     }
 
+    fn list<T>(&mut self, items: &[T], mut write: impl FnMut(&mut Self, &T)) {
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                self.sql.push_str(", ");
+            }
+            write(self, item);
+        }
+    }
+
     fn statement(&mut self, statement: Statement<'_>) {
         match statement {
             Statement::Select(model) => self.select(model),
-            Statement::Count(model) if model.is_plain() => {
-                self.sql.push_str("SELECT COUNT(*) FROM ");
-                self.source(&model.source);
-                self.filter(model);
-            }
             Statement::Count(model) => {
-                self.sql.push_str("SELECT COUNT(*) FROM (");
-                self.select(model);
-                self.sql.push_str(") AS ");
-                self.alias();
+                self.sql.push_str("SELECT COUNT(*)");
+                self.over(model);
             }
             Statement::Exists(model) => {
                 self.sql.push_str("SELECT EXISTS (");
                 self.select(model);
                 self.sql.push(')');
             }
+            Statement::NotExists(model) => {
+                self.sql.push_str("SELECT NOT EXISTS (");
+                self.select(model);
+                self.sql.push(')');
+            }
+            Statement::Aggregate { model, expression } => {
+                self.sql.push_str("SELECT ");
+                self.node(expression);
+                self.over(model);
+            }
+            Statement::Contains { model, value } => {
+                self.sql.push_str("SELECT ");
+                self.param(value.clone());
+                self.sql.push_str(" IN (");
+                self.select(model);
+                self.sql.push(')');
+            }
+        }
+    }
+
+    /// The `FROM` clause of a count or an aggregate: the query's own source and filter when
+    /// it is plain, otherwise the whole query as a subquery.
+    fn over(&mut self, model: &QueryModel) {
+        self.sql.push_str(" FROM ");
+        if model.is_plain() {
+            self.source(&model.source);
+            self.filter(model);
+        } else {
+            self.sql.push('(');
+            self.select(model);
+            self.sql.push_str(") AS ");
+            self.alias();
         }
     }
 
@@ -125,52 +198,104 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         if state.distinct {
             self.sql.push_str("DISTINCT ");
         }
-        match (&state.projection, &state.source) {
-            (Some(nodes), _) => {
-                for (index, node) in nodes.iter().enumerate() {
-                    if index > 0 {
-                        self.sql.push_str(", ");
-                    }
-                    self.node(node);
-                }
-            }
-            (None, Source::Table { columns, .. }) => {
-                let quoted: Vec<String> = columns.iter().map(|column| self.dialect.quote_identifier(column)).collect();
-                self.sql.push_str(&quoted.join(", "));
-            }
-            (None, Source::Subquery(_)) => self.sql.push('*'),
+        match &state.projection {
+            Some(nodes) => self.list(nodes, |writer, node| writer.node(node)),
+            None => self.all_columns(&state.source),
         }
         self.sql.push_str(" FROM ");
         self.source(&state.source);
         self.filter(state);
+        if !state.group_by.is_empty() {
+            self.sql.push_str(" GROUP BY ");
+            self.list(&state.group_by, |writer, node| writer.node(node));
+        }
+        if let Some(having) = &state.having {
+            self.sql.push_str(" HAVING ");
+            self.node(having);
+        }
         if !state.ordering.is_empty() {
             self.sql.push_str(" ORDER BY ");
-            for (index, (node, direction)) in state.ordering.iter().enumerate() {
-                if index > 0 {
-                    self.sql.push_str(", ");
-                }
-                self.node(node);
+            self.list(&state.ordering, |writer, (node, direction)| {
+                writer.node(node);
                 if *direction == Direction::Descending {
-                    self.sql.push_str(" DESC");
+                    writer.sql.push_str(" DESC");
                 }
-            }
+            });
         }
         let paging = self.dialect.limit_offset(state.take, state.skip);
         self.sql.push_str(&paging);
     }
 
+    fn all_columns(&mut self, source: &Source) {
+        match source {
+            Source::Table { columns, alias, .. } => self.list(columns, |writer, column| {
+                if let Some(alias) = alias {
+                    writer.join_alias(*alias);
+                    writer.sql.push('.');
+                }
+                writer.identifier(column);
+            }),
+            Source::Subquery { alias: Some(alias), .. } => {
+                self.join_alias(*alias);
+                self.sql.push_str(".*");
+            }
+            Source::Join { left, right, .. } => {
+                self.all_columns(left);
+                self.sql.push_str(", ");
+                self.all_columns(right);
+            }
+            _ => self.sql.push('*'),
+        }
+    }
+
     fn source(&mut self, source: &Source) {
         match source {
-            Source::Table { name, .. } => {
-                let table = self.dialect.quote_identifier(name);
-                self.sql.push_str(&table);
+            Source::Table { name, alias, .. } => {
+                self.identifier(name);
+                if let Some(alias) = alias {
+                    self.sql.push_str(" AS ");
+                    self.join_alias(*alias);
+                }
             }
-            Source::Subquery(inner) => {
+            Source::Subquery { query, alias } => {
                 self.sql.push('(');
-                self.select(inner);
+                self.select(query);
+                self.sql.push_str(") AS ");
+                match alias {
+                    Some(alias) => self.join_alias(*alias),
+                    None => self.alias(),
+                }
+            }
+            Source::Join { kind, left, right, on } => {
+                self.source(left);
+                self.sql.push_str(join_keyword(*kind));
+                self.source(right);
+                if let Some(on) = on {
+                    self.sql.push_str(" ON ");
+                    self.node(on);
+                }
+            }
+            Source::Compound { operator, left, right } => {
+                self.sql.push('(');
+                self.operand(left);
+                self.sql.push_str(set_keyword(*operator));
+                self.operand(right);
                 self.sql.push_str(") AS ");
                 self.alias();
             }
+        }
+    }
+
+    /// One side of a set operator. SQLite allows no `ORDER BY` or `LIMIT` there, so a query
+    /// with them becomes a subquery.
+    fn operand(&mut self, model: &QueryModel) {
+        if model.ordering.is_empty() && !model.is_paged() {
+            self.select(model);
+        } else {
+            self.sql.push_str("SELECT * FROM (");
+            self.select(model);
+            self.sql.push_str(") AS ");
+            self.alias();
         }
     }
 
@@ -193,11 +318,34 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         }
     }
 
+    fn function_name(&self, function: Function) -> &'static str {
+        match function {
+            Function::Lower => "LOWER",
+            Function::Upper => "UPPER",
+            Function::Length => self.dialect.length_function(),
+            Function::Trim => "TRIM",
+            Function::TrimStart => "LTRIM",
+            Function::TrimEnd => "RTRIM",
+            Function::Replace => "REPLACE",
+            Function::Substring => "SUBSTR",
+            Function::Abs => "ABS",
+            Function::Round => "ROUND",
+            Function::Floor => "FLOOR",
+            Function::Ceiling => "CEILING",
+            Function::Sqrt => "SQRT",
+            Function::Power => "POWER",
+            Function::Random => self.dialect.random_function(),
+        }
+    }
+
     fn node(&mut self, node: &Node) {
         match node {
-            Node::Column(name) => {
-                let name = self.dialect.quote_identifier(name);
-                self.sql.push_str(&name);
+            Node::Column { table, name } => {
+                if let Some(table) = table {
+                    self.join_alias(*table);
+                    self.sql.push('.');
+                }
+                self.identifier(name);
             }
             Node::Value(value) => self.param(value.clone()),
             Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if **null == Node::Value(Value::Null) => {
@@ -225,23 +373,28 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Node::Like { target, pattern, kind } => {
                 self.child(target, COMPARISON, true);
                 self.sql.push_str(" LIKE ");
-                if let Node::Value(Value::Text(text)) = &**pattern {
-                    self.param(Value::Text(kind.pattern(text)));
-                    self.sql.push_str(self.dialect.like_escape());
-                } else {
-                    let mut inner = Writer::new(self.dialect);
-                    inner.params = std::mem::take(&mut self.params);
-                    inner.node(pattern);
-                    self.params = inner.params;
-                    let operand = format!("({})", inner.sql);
-                    let pattern = match kind {
-                        LikeKind::StartsWith => self.dialect.concat(&operand, "'%'"),
-                        LikeKind::EndsWith => self.dialect.concat("'%'", &operand),
-                        LikeKind::Contains => self.dialect.concat(&self.dialect.concat("'%'", &operand), "'%'"),
-                    };
-                    self.sql.push('(');
-                    self.sql.push_str(&pattern);
-                    self.sql.push(')');
+                match (&**pattern, kind) {
+                    (Node::Value(Value::Text(text)), LikeKind::Pattern) => self.param(Value::Text(text.clone())),
+                    (Node::Value(Value::Text(text)), _) => {
+                        self.param(Value::Text(kind.pattern(text)));
+                        self.sql.push_str(self.dialect.like_escape());
+                    }
+                    (pattern, LikeKind::Pattern) => self.child(pattern, COMPARISON, true),
+                    (pattern, _) => {
+                        let mut inner = Writer::new(self.dialect);
+                        inner.params = std::mem::take(&mut self.params);
+                        inner.node(pattern);
+                        self.params = inner.params;
+                        let operand = format!("({})", inner.sql);
+                        let pattern = match kind {
+                            LikeKind::StartsWith => self.dialect.concat(&operand, "'%'"),
+                            LikeKind::EndsWith => self.dialect.concat("'%'", &operand),
+                            _ => self.dialect.concat(&self.dialect.concat("'%'", &operand), "'%'"),
+                        };
+                        self.sql.push('(');
+                        self.sql.push_str(&pattern);
+                        self.sql.push(')');
+                    }
                 }
             }
             Node::IsNull { target, negated } => {
@@ -252,23 +405,42 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Node::In { target, values } => {
                 self.child(target, COMPARISON, true);
                 self.sql.push_str(" IN (");
-                for (index, value) in values.iter().enumerate() {
-                    if index > 0 {
-                        self.sql.push_str(", ");
-                    }
-                    self.param(value.clone());
+                self.list(values, |writer, value| writer.param(value.clone()));
+                self.sql.push(')');
+            }
+            Node::Function(function, args) => {
+                self.sql.push_str(self.function_name(*function));
+                self.sql.push('(');
+                self.list(args, |writer, arg| writer.node(arg));
+                self.sql.push(')');
+            }
+            Node::Aggregate(function, argument) => {
+                self.sql.push_str(aggregate_name(*function));
+                self.sql.push('(');
+                match argument {
+                    Some(argument) => self.node(argument),
+                    None => self.sql.push('*'),
                 }
                 self.sql.push(')');
             }
-            Node::Function(function, operand) => {
-                self.sql.push_str(match function {
-                    Function::Lower => "LOWER",
-                    Function::Upper => "UPPER",
-                    Function::Length => self.dialect.length_function(),
-                });
-                self.sql.push('(');
-                self.node(operand);
+            Node::Coalesce(value, fallback) => {
+                self.sql.push_str("COALESCE(");
+                self.node(value);
+                self.sql.push_str(", ");
+                self.node(fallback);
                 self.sql.push(')');
+            }
+            Node::Case { branches, otherwise } => {
+                self.sql.push_str("CASE");
+                for (condition, value) in branches {
+                    self.sql.push_str(" WHEN ");
+                    self.node(condition);
+                    self.sql.push_str(" THEN ");
+                    self.node(value);
+                }
+                self.sql.push_str(" ELSE ");
+                self.node(otherwise);
+                self.sql.push_str(" END");
             }
         }
     }

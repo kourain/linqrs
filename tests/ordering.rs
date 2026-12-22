@@ -76,3 +76,13 @@ fn reverse_works_on_forward_only_iterators() {
     let forward_only = std::iter::successors(Some(1), |value| (*value < 4).then_some(value + 1));
     assert_eq!(forward_only.reverse().to_vec(), [4, 3, 2, 1]);
 }
+
+#[test]
+fn shuffle_returns_a_permutation() {
+    let shuffled = (0..100).shuffle().to_vec();
+    assert_eq!(shuffled.len(), 100);
+    assert_eq!(shuffled.iter().copied().order().to_vec(), (0..100).to_vec());
+    let orders: std::collections::HashSet<Vec<i32>> = (0..20).map(|_| (0..10).shuffle().to_vec()).collect();
+    assert!(orders.len() > 1, "twenty shuffles of ten elements were all equal");
+    assert!(linqrs::empty::<i32>().shuffle().to_vec().is_empty());
+}

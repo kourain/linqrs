@@ -55,3 +55,30 @@ fn conversions() {
 fn to_list_is_an_alias_of_to_vec() {
     assert_eq!((1..4).to_list(), (1..4).to_vec());
 }
+
+#[test]
+fn defaults_given_explicitly() {
+    assert_eq!(linqrs::empty::<i32>().first_or_default_with(7), 7);
+    assert_eq!([1, 2].into_iter().first_or_default_with(7), 1);
+    assert_eq!(linqrs::empty::<i32>().last_or_default_with(7), 7);
+    assert_eq!([1, 2].into_iter().last_or_default_with(7), 2);
+    assert_eq!(linqrs::empty::<i32>().single_or_default_with(7), Ok(7));
+    assert_eq!([1, 2].into_iter().single_or_default_with(7), Err(LinqError::MoreThanOneElement));
+}
+
+#[test]
+fn element_at_from_end_counts_like_a_hat_index() {
+    let values = [10, 20, 30];
+    assert_eq!(values.into_iter().element_at_from_end(1), Some(30));
+    assert_eq!(values.into_iter().element_at_from_end(3), Some(10));
+    assert_eq!(values.into_iter().element_at_from_end(4), None);
+    assert_eq!(values.into_iter().element_at_from_end(0), None);
+}
+
+#[test]
+fn has_any_and_aggregate_with() {
+    assert!([1].into_iter().has_any());
+    assert!(!linqrs::empty::<i32>().has_any());
+    let text = [1, 2, 3].into_iter().aggregate_with(0, |sum, value| sum + value, |sum| format!("sum={sum}"));
+    assert_eq!(text, "sum=6");
+}
