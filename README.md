@@ -44,27 +44,27 @@ Operators that throw in .NET return a value instead. `first`, `element_at` and `
 
 ## Queries over tables
 
-`linqrs::query` is the counterpart of `IQueryable<T>`. Its expression tree is an intermediate form: a translator turns it into SQL text or into another library's query builder. Pick translators with Cargo features:
+`linqrs::query` is the counterpart of `IQueryable<T>`. Its expression tree is an intermediate form: a translator turns it into SQL text or into another library's query builder. No Cargo feature is on by default, so the crate has only the iterator operators above until you pick a translator or a database:
 
-| Feature | Default | Provides |
-| --- | --- | --- |
-| `sql` | yes | The built-in translator: `to_sql` with `Postgres`, `Sqlite` or `MySql` returns SQL text and its parameters. |
-| `sea-query` | no | `translate(&SeaQuery)` returns a `sea_query::SelectStatement` for SeaORM, `sea-query-binder` or any sea-query backend. |
-| `query` | with either | `Queryable`, `#[derive(Entity)]`, `#[derive(DbEnum)]`, `query!` and `expr!`, without a translator. |
-| `db-sqlite` | no | Runs queries on SQLite with `rusqlite`: `to_list_on(&connection)` and `execute_on(&connection)`. Includes `sql`. |
-| `db-sqlite-async` | no | Runs queries on SQLite with `sqlx` and Tokio: `to_list_on_async(&pool)` and `execute_on_async(&pool)`. Includes `sql`. |
-| `dbctx` | no | Binds a query to a connection or pool, like `DbSet<T>`: `Table<E, S>`, `to_list()`, `first_async()`. Combine it with `db-sqlite` or `db-sqlite-async`. |
-| `chrono` | no | Date and time columns: `NaiveDateTime`, `DateTime<Utc>`, `DateTime<FixedOffset>`, `NaiveDate`, `NaiveTime`. |
-| `uuid` | no | GUID columns: `Uuid`. |
-| `rust_decimal` | no | Decimal columns: `Decimal`. |
+| Feature | Provides |
+| --- | --- |
+| `sql` | The built-in translator: `to_sql` with `Postgres`, `Sqlite` or `MySql` returns SQL text and its parameters. |
+| `sea-query` | `translate(&SeaQuery)` returns a `sea_query::SelectStatement` for SeaORM, `sea-query-binder` or any sea-query backend. |
+| `query` | `Queryable`, `#[derive(Entity)]`, `#[derive(DbEnum)]`, `query!` and `expr!`, without a translator. Every other feature includes it. |
+| `db-sqlite` | Runs queries on SQLite with `rusqlite`: `to_list_on(&connection)` and `execute_on(&connection)`. Includes `sql`. |
+| `db-sqlite-async` | Runs queries on SQLite with `sqlx` and Tokio: `to_list_on_async(&pool)` and `execute_on_async(&pool)`. Includes `sql`. |
+| `dbctx` | Binds a query to a connection or pool, like `DbSet<T>`: `Table<E, S>`, `to_list()`, `first_async()`. Combine it with `db-sqlite` or `db-sqlite-async`. |
+| `chrono` | Date and time columns: `NaiveDateTime`, `DateTime<Utc>`, `DateTime<FixedOffset>`, `NaiveDate`, `NaiveTime`. |
+| `uuid` | GUID columns: `Uuid`. |
+| `rust_decimal` | Decimal columns: `Decimal`. |
 
-With `default-features = false` and no feature, only the iterator operators remain. Every translator implements `linqrs::query::Translator`, and `Queryable::model()` exposes the query as a `QueryModel`, so another backend can be added outside this crate.
+Every translator implements `linqrs::query::Translator`, and `Queryable::model()` exposes the query as a `QueryModel`, so another backend can be added outside this crate.
 
 ```toml
 # Built-in SQL only
-linqrs = { path = "../linqrs" }
+linqrs = { path = "../linqrs", features = ["sql"] }
 # sea-query only
-linqrs = { path = "../linqrs", default-features = false, features = ["sea-query"] }
+linqrs = { path = "../linqrs", features = ["sea-query"] }
 # Run queries on SQLite, blocking and async, on tables bound to the database
 linqrs = { path = "../linqrs", features = ["db-sqlite", "db-sqlite-async", "dbctx"] }
 ```
