@@ -3,12 +3,9 @@
 mod db_common;
 mod query_common;
 
-use std::future::Future;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
-use db_common::{File, SCHEMA};
+use db_common::{File, SCHEMA, TempFile, cancel_after};
 use linqrs::query;
 use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
 use linqrs::query::sqlx::{Executor as _, SqliteConnection};
@@ -24,59 +21,9 @@ fn user(name: &str, age: i32) -> User {
     }
 }
 
-/// A SQLite file in the temp directory, deleted on drop, so that a second connection can
-/// check what was committed.
-struct TempFile(PathBuf);
-
-impl TempFile {
-    fn new(name: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let file = format!("linqrs_{name}_{}_{}.db", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let file = TempFile(std::env::temp_dir().join(file));
-        file.remove();
-        file
-    }
-
-    /// Creates the file with the shared schema.
-    fn seeded(name: &str) -> Self {
-        let file = Self::new(name);
-        rusqlite::Connection::open(&file.0).unwrap().execute_batch(SCHEMA).unwrap();
-        file
-    }
-
-    fn url(&self) -> String {
-        format!("sqlite:{}", self.0.display().to_string().replace('\\', "/"))
-    }
-
-    /// The names of the users another connection sees, so only committed rows.
-    fn committed_names(&self) -> Vec<String> {
-        let other = rusqlite::Connection::open(&self.0).unwrap();
-        query!(User::query().order_by(|u| u.id).select(|u| u.name)).to_list_on(&other).unwrap()
-    }
-
-    fn remove(&self) {
-        for suffix in ["", "-journal", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
-        }
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        self.remove();
-    }
-}
-
-/// Polls `future` once and drops it, as a timeout or a closed request does. The first poll
-/// sends the first statement to the database, so the operation is usually cut short after
-/// it; when the database answers fast enough for the whole operation to end in that poll,
-/// what it returned is dropped instead. The tests hold in both cases.
-fn cancel_after_first_poll<F: Future>(future: F) {
-    let mut future = std::pin::pin!(future);
-    let mut context = Context::from_waker(Waker::noop());
-    if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-        drop(output);
-    }
+/// The names of the users in `file` that another connection sees, so only committed rows.
+fn committed_names(file: &TempFile) -> Vec<String> {
+    query!(User::query().order_by(|u| u.id).select(|u| u.name)).to_list_on(&file.open()).unwrap()
 }
 
 const SEEDED: [&str; 5] = ["Anna", "Bob", "Alice", "Chris", "Eve"];
@@ -133,50 +80,234 @@ fn concurrent_blocking_saves_write_each_change_once() {
 
 // Cancellation
 
+// Each test cancels an operation after its first poll, its second and so on until it ends in
+// time, so it stops at every place where the operation waits for the database.
+
 #[tokio::test]
 async fn a_cancelled_save_leaves_no_savepoint_open() {
-    let file = TempFile::seeded("cancelled_save");
-    let conn = SharedConnection::connect(&file.url()).await.unwrap();
-    let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
-    users.add(&user("Finn", 30));
-    cancel_after_first_poll(conn.save_changes_async());
-    users.add(&user("Gwen", 40));
-    conn.save_changes_async().await.unwrap();
-    assert_eq!(file.committed_names(), seeded_and(&["Finn", "Gwen"]));
+    let mut polls = 1;
+    loop {
+        let file = TempFile::seeded("cancelled_save");
+        let conn = SharedConnection::connect(&file.url()).await.unwrap();
+        let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        users.add(&user("Finn", 30));
+        users.add(&user("Gwen", 40));
+        let ended = cancel_after(polls, conn.save_changes_async()).await;
+        users.add(&user("Hugo", 50));
+        conn.save_changes_async().await.unwrap();
+        assert_eq!(committed_names(&file), seeded_and(&["Finn", "Gwen", "Hugo"]), "after {polls} polls");
+        assert!(!conn.has_changes());
+        if ended {
+            break;
+        }
+        polls += 1;
+    }
+    assert!(polls > 1, "the save was never cancelled");
 }
 
 #[tokio::test]
 async fn a_cancelled_begin_leaves_no_transaction_open() {
-    let file = TempFile::seeded("cancelled_begin");
-    let conn = SharedConnection::connect(&file.url()).await.unwrap();
-    let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
-    cancel_after_first_poll(conn.begin_transaction_async());
-    users.add(&user("Finn", 30));
-    conn.save_changes_async().await.unwrap();
-    assert_eq!(file.committed_names(), seeded_and(&["Finn"]));
+    let mut polls = 1;
+    loop {
+        let file = TempFile::seeded("cancelled_begin");
+        let conn = SharedConnection::connect(&file.url()).await.unwrap();
+        let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        // One that ends in time is dropped without a commit.
+        let ended = cancel_after(polls, conn.begin_transaction_async()).await;
+        users.add(&user("Finn", 30));
+        conn.save_changes_async().await.unwrap();
+        assert_eq!(committed_names(&file), seeded_and(&["Finn"]), "after {polls} polls");
+        if ended {
+            break;
+        }
+        polls += 1;
+    }
+    assert!(polls > 1, "the transaction was never cancelled");
+}
+
+#[tokio::test]
+async fn a_cancelled_commit_keeps_everything_or_nothing() {
+    let mut polls = 1;
+    loop {
+        let file = TempFile::seeded("cancelled_commit");
+        let conn = SharedConnection::connect(&file.url()).await.unwrap();
+        let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        let transaction = conn.begin_transaction_async().await.unwrap();
+        for name in ["Finn", "Gwen"] {
+            users.add(&user(name, 30));
+            conn.save_changes_async().await.unwrap();
+        }
+        let ended = cancel_after(polls, transaction.commit_async()).await;
+        users.add(&user("Hugo", 50));
+        conn.save_changes_async().await.unwrap();
+        let names = committed_names(&file);
+        assert!(
+            names == seeded_and(&["Finn", "Gwen", "Hugo"]) || (!ended && names == seeded_and(&["Hugo"])),
+            "after {polls} polls: {names:?}"
+        );
+        if ended {
+            break;
+        }
+        polls += 1;
+    }
+    assert!(polls > 1, "the commit was never cancelled");
 }
 
 #[tokio::test]
 async fn a_cancelled_batch_leaves_no_savepoint_open() {
-    let file = TempFile::seeded("cancelled_batch");
-    let conn = SharedConnection::connect(&file.url()).await.unwrap();
-    let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
-    cancel_after_first_poll(conn.batch_async((users.count(), users.count())));
-    users.add(&user("Finn", 30));
-    conn.save_changes_async().await.unwrap();
-    assert_eq!(file.committed_names(), seeded_and(&["Finn"]));
+    let mut polls = 1;
+    loop {
+        let file = TempFile::seeded("cancelled_batch");
+        let conn = SharedConnection::connect(&file.url()).await.unwrap();
+        let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        let ended = cancel_after(polls, conn.batch_async((users.count(), users.count()))).await;
+        users.add(&user("Finn", 30));
+        conn.save_changes_async().await.unwrap();
+        assert_eq!(committed_names(&file), seeded_and(&["Finn"]), "after {polls} polls");
+        if ended {
+            break;
+        }
+        polls += 1;
+    }
+    assert!(polls > 1, "the batch was never cancelled");
 }
 
 #[tokio::test]
 async fn a_pooled_connection_left_in_a_transaction_is_not_reused() {
-    let file = TempFile::seeded("pooled_transaction");
-    let pool = SqlitePoolOptions::new().max_connections(1).connect(&file.url()).await.unwrap();
-    {
+    let mut polls = 1;
+    loop {
+        let file = TempFile::seeded("pooled_transaction");
+        let pool = SqlitePoolOptions::new().max_connections(1).connect(&file.url()).await.unwrap();
         let conn = SharedConnection::acquire(&pool).await.unwrap();
-        cancel_after_first_poll(conn.begin_transaction_async());
+        let ended = cancel_after(polls, conn.begin_transaction_async()).await;
+        drop(conn);
+        pool.execute("INSERT INTO users (name, age) VALUES ('Finn', 30)").await.unwrap();
+        assert_eq!(committed_names(&file), seeded_and(&["Finn"]), "after {polls} polls");
+        if ended {
+            break;
+        }
+        polls += 1;
     }
-    pool.execute("INSERT INTO users (name, age) VALUES ('Finn', 30)").await.unwrap();
-    assert_eq!(file.committed_names(), seeded_and(&["Finn"]));
+}
+
+// Transactions of several connections
+
+/// Adds a year to the age of Bob, who is 25: reads it, waits, and writes it.
+fn celebrate(file: &TempFile) -> Result<(), QueryError> {
+    let conn = SharedConnection::new(file.open());
+    let users: Table<User, SharedConnection<rusqlite::Connection>> = Table::from_source(conn.clone());
+    let transaction = conn.begin_transaction()?;
+    let mut bob = users.find(2).execute()?.unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    bob.age += 1;
+    users.update(&bob);
+    conn.save_changes()?;
+    transaction.commit()
+}
+
+#[test]
+fn transactions_that_read_and_write_wait_for_each_other() {
+    for journal in ["WAL", "DELETE"] {
+        let file = TempFile::seeded("waiting");
+        file.open().execute_batch(&format!("PRAGMA journal_mode = {journal}")).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| celebrate(&file).unwrap());
+            }
+        });
+        assert_eq!(query!(User::query().where_(|u| u.id == 2).select(|u| u.age)).to_list_on(&file.open()).unwrap(), [28], "{journal}");
+    }
+}
+
+#[tokio::test]
+async fn async_transactions_that_read_and_write_wait_for_each_other() {
+    async fn celebrate(file: &TempFile) -> Result<(), QueryError> {
+        let conn = SharedConnection::connect(&file.url()).await?;
+        let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        let transaction = conn.begin_transaction_async().await?;
+        let mut bob = users.find(2).execute_async().await?.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        bob.age += 1;
+        users.update(&bob);
+        conn.save_changes_async().await?;
+        transaction.commit_async().await
+    }
+    let file = TempFile::seeded("waiting_async");
+    file.open().execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    let (first, second) = tokio::join!(celebrate(&file), celebrate(&file));
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(query!(User::query().where_(|u| u.id == 2).select(|u| u.age)).to_list_on(&file.open()).unwrap(), [27]);
+}
+
+#[test]
+fn a_deferred_transaction_reads_one_state_and_blocks_no_writer() {
+    let file = TempFile::seeded("deferred");
+    file.open().execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    let conn = SharedConnection::new(file.open());
+    let users: Table<User, SharedConnection<rusqlite::Connection>> = Table::from_source(conn.clone());
+    let snapshot = conn.begin_deferred_transaction().unwrap();
+    assert_eq!(users.count().execute().unwrap(), 5);
+    file.open().execute_batch("INSERT INTO users (name, age) VALUES ('Finn', 30)").unwrap();
+    assert_eq!(users.count().execute().unwrap(), 5, "as when the transaction began");
+    snapshot.commit().unwrap();
+    assert_eq!(users.count().execute().unwrap(), 6);
+}
+
+#[tokio::test]
+async fn an_async_deferred_transaction_reads_one_state_and_blocks_no_writer() {
+    let file = TempFile::seeded("deferred_async");
+    file.open().execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    let conn = SharedConnection::connect(&file.url()).await.unwrap();
+    let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+    let snapshot = conn.begin_deferred_transaction_async().await.unwrap();
+    assert_eq!(users.count_async().await.unwrap(), 5);
+    file.open().execute_batch("INSERT INTO users (name, age) VALUES ('Finn', 30)").unwrap();
+    assert_eq!(users.count_async().await.unwrap(), 5, "as when the transaction began");
+    snapshot.commit_async().await.unwrap();
+    assert_eq!(users.count_async().await.unwrap(), 6);
+}
+
+#[test]
+fn a_transaction_on_a_read_only_database_reads() {
+    let file = TempFile::seeded("read_only");
+    let connection = rusqlite::Connection::open_with_flags(&file.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let conn = SharedConnection::new(connection);
+    let users: Table<User, SharedConnection<rusqlite::Connection>> = Table::from_source(conn.clone());
+    let transaction = conn.begin_transaction().unwrap();
+    assert_eq!(users.count().execute().unwrap(), 5);
+    transaction.commit().unwrap();
+}
+
+#[test]
+fn a_nested_transaction_fails_and_leaves_the_outer_one_alone() {
+    let file = TempFile::seeded("nested");
+    let conn = SharedConnection::new(file.open());
+    let users: Table<User, SharedConnection<rusqlite::Connection>> = Table::from_source(conn.clone());
+    let transaction = conn.begin_transaction().unwrap();
+    users.add(&user("Finn", 30));
+    conn.save_changes().unwrap();
+    assert!(conn.begin_transaction().is_err());
+    transaction.commit().unwrap();
+    assert_eq!(committed_names(&file), seeded_and(&["Finn"]));
+}
+
+#[tokio::test]
+async fn a_nested_async_transaction_fails_and_leaves_the_outer_one_alone() {
+    let file = TempFile::seeded("nested_async");
+    let conn = SharedConnection::connect(&file.url()).await.unwrap();
+    let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+    let transaction = conn.begin_transaction_async().await.unwrap();
+    users.add(&user("Finn", 30));
+    conn.save_changes_async().await.unwrap();
+    assert!(conn.begin_transaction_async().await.is_err());
+    transaction.commit_async().await.unwrap();
+    assert_eq!(committed_names(&file), seeded_and(&["Finn"]));
+    // One that was started by hand counts too.
+    conn.lock().await.unwrap().execute("BEGIN").await.unwrap();
+    assert!(conn.begin_transaction_async().await.is_err());
+    conn.lock().await.unwrap().execute("ROLLBACK").await.unwrap();
+    conn.begin_transaction_async().await.unwrap().rollback_async().await.unwrap();
 }
 
 // Failures at commit

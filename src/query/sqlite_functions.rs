@@ -48,18 +48,30 @@ fn rounded(context: &Context<'_>, round: fn(f64) -> f64) -> rusqlite::Result<Val
     })
 }
 
-/// Defines the functions on a `sqlx` connection, through its SQLite handle.
+/// Runs `run` on the SQLite handle of a `sqlx` connection, for what `sqlx` has no function for.
 #[cfg(feature = "db-sqlite-async")]
-pub(crate) async fn define_math_async(connection: &mut sqlx::SqliteConnection) -> Result<(), super::QueryError> {
+async fn on_handle<T>(connection: &mut sqlx::SqliteConnection, run: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, super::QueryError> {
     use super::QueryError;
 
     let mut handle = connection.lock_handle().await.map_err(QueryError::database)?;
     // SAFETY: `lock_handle` keeps sqlx's worker thread off the handle until `handle` is
     // dropped, which is after `borrowed`. `from_handle` does not take ownership: dropping
-    // `borrowed` leaves the connection open, and the functions it defines belong to the
+    // `borrowed` leaves the connection open, and the functions `run` defines belong to the
     // connection.
     let borrowed = unsafe { Connection::from_handle(handle.as_raw_handle().as_ptr()) }.map_err(QueryError::database)?;
-    let defined = define_math(&borrowed).map_err(QueryError::database);
+    let result = run(&borrowed).map_err(QueryError::database);
     drop(borrowed);
-    defined
+    result
+}
+
+/// Defines the functions on a `sqlx` connection.
+#[cfg(feature = "db-sqlite-async")]
+pub(crate) async fn define_math_async(connection: &mut sqlx::SqliteConnection) -> Result<(), super::QueryError> {
+    on_handle(connection, define_math).await
+}
+
+/// Whether a `sqlx` connection is in a transaction, also in one that it did not start itself.
+#[cfg(all(feature = "db-sqlite-async", feature = "dbctx"))]
+pub(crate) async fn in_transaction(connection: &mut sqlx::SqliteConnection) -> Result<bool, super::QueryError> {
+    on_handle(connection, |connection| Ok(!connection.is_autocommit())).await
 }

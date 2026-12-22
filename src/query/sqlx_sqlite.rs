@@ -136,10 +136,12 @@ mod shared {
 
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::execute::rows;
-    use crate::query::schema::{APPLIED, HISTORY, RECORD};
-    use crate::query::shared::Sealed;
+    use crate::query::row::read_rows;
+    use crate::query::schema::{self, APPLIED, CREATE_HISTORY, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, HISTORY_TABLE, find_table, plain};
+    use crate::query::shared::{Scope, Sealed};
+    use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{AsyncContext, AsyncExecutor, AsyncStreamExecutor, Batch, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
+    use crate::query::{AsyncContext, AsyncExecutor, AsyncStreamExecutor, Batch, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
 
     /// A connection of its own, or one borrowed from a pool and given back when the last
     /// clone of the [`SharedConnection`] is dropped.
@@ -195,6 +197,22 @@ mod shared {
 
     async fn run(connection: &mut SqliteConnection, sql: &'static str) -> Result<(), QueryError> {
         sqlx::query(sql).execute(connection).await.map(drop).map_err(QueryError::database)
+    }
+
+    /// Commits the group of statements of `scope` when `result` is `Ok`, and undoes it when it is
+    /// not or when the commit fails, as it does for a deferred foreign key that is not satisfied.
+    async fn end_scope<T>(connection: &mut SqliteConnection, scope: &Scope, mut result: Result<T, QueryError>) -> Result<T, QueryError> {
+        if result.is_ok()
+            && let Err(error) = run(connection, scope.commit).await
+        {
+            result = Err(error);
+        }
+        if result.is_err() {
+            for statement in scope.rollback {
+                let _ = run(connection, statement).await;
+            }
+        }
+        result
     }
 
     /// Statements that undo an operation when its future is dropped before it ends: they run
@@ -278,7 +296,8 @@ mod shared {
         }
 
         /// Starts a transaction that covers every query and `save_changes_async` on the
-        /// connection until it ends, like `Database.BeginTransactionAsync()`.
+        /// connection until it ends, like `Database.BeginTransactionAsync()`. It takes the write
+        /// lock at once, as Microsoft.Data.Sqlite does, and waits for another writer to finish.
         ///
         /// ```ignore
         /// let transaction = conn.begin_transaction_async().await?;
@@ -287,14 +306,32 @@ mod shared {
         /// transaction.commit_async().await?;
         /// ```
         pub async fn begin_transaction_async(&self) -> Result<SharedTransaction<SqliteConnection>, QueryError> {
+            self.begin(Scope::TRANSACTION.begin).await
+        }
+
+        /// Starts a transaction that takes the write lock only at its first write, like
+        /// `BeginTransaction(deferred: true)` of Microsoft.Data.Sqlite. Use it to read several
+        /// times from one state of the database without blocking writers. A write in it fails
+        /// with "database is locked" when another connection wrote after its first read.
+        ///
+        /// ```ignore
+        /// let snapshot = conn.begin_deferred_transaction_async().await?;
+        /// let (users, orders) = (db.user.to_list_async().await?, db.order.to_list_async().await?);
+        /// snapshot.commit_async().await?;
+        /// ```
+        pub async fn begin_deferred_transaction_async(&self) -> Result<SharedTransaction<SqliteConnection>, QueryError> {
+            self.begin("BEGIN DEFERRED").await
+        }
+
+        async fn begin(&self, begin: &'static str) -> Result<SharedTransaction<SqliteConnection>, QueryError> {
             let mut connection = self.lock().await?;
-            if self.is_transaction_open() {
+            if in_transaction(&mut connection).await? {
                 return Err(QueryError::database("cannot start a transaction within a transaction"));
             }
             // The transaction exists before `BEGIN` runs, so that cancelling here rolls back.
             let mut transaction = SharedTransaction::new(self.clone());
             self.set_transaction_open(true);
-            if let Err(error) = run(&mut connection, "BEGIN").await {
+            if let Err(error) = run(&mut connection, begin).await {
                 // No transaction started, so there is nothing to roll back.
                 transaction.finish(TransactionEnd::RolledBack);
                 self.set_transaction_open(false);
@@ -319,8 +356,8 @@ mod shared {
                 return Ok(0);
             }
             // Cancelled while it writes, the save is rolled back and its changes stay queued.
-            let cleanup = Cleanup::new(self, &["ROLLBACK TO linqrs_save_changes", "RELEASE linqrs_save_changes"]);
-            run(&mut connection, "SAVEPOINT linqrs_save_changes").await?;
+            let cleanup = Cleanup::new(self, Scope::SAVE.rollback);
+            run(&mut connection, Scope::SAVE.begin).await?;
             let mut written = 0;
             let mut failure = None;
             // The keys the database generated reach their `Added` only once the save commits.
@@ -332,16 +369,16 @@ mod shared {
                         if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
                             keys.push((Arc::clone(slot), *key));
                         }
-                        rows.len() as u64
+                        rows.len()
                     }),
-                    None => execute_on(&mut connection, query).await,
+                    None => execute_on(&mut connection, query).await.map(rows),
                 };
                 match result {
                     Ok(0) if change.needs_row() => {
                         failure = Some((QueryError::RowNotFound { sql: change.to_sql(&Sqlite).sql }, Some(position)));
                         break;
                     }
-                    Ok(changed) => written += rows(changed),
+                    Ok(changed) => written += changed,
                     Err(error) => {
                         failure = Some((error, None));
                         break;
@@ -349,11 +386,10 @@ mod shared {
                 }
             }
             if let Some((error, conflict)) = failure {
-                run(&mut connection, "ROLLBACK TO linqrs_save_changes").await?;
-                run(&mut connection, "RELEASE linqrs_save_changes").await?;
+                let failed = end_scope(&mut connection, &Scope::SAVE, Err(error)).await;
                 cleanup.disarm();
                 self.tracker().fail_save(save, conflict);
-                return Err(error);
+                return failed;
             }
             // The changes leave the queue before the release, which commits them. Cancelled
             // during the release, the save is completed on the next use of the connection,
@@ -361,15 +397,13 @@ mod shared {
             cleanup.disarm();
             self.tracker().take_changes(&mut save);
             let cleanup = Cleanup::new(self, &["RELEASE linqrs_save_changes", "ROLLBACK TO linqrs_save_changes", "RELEASE linqrs_save_changes"]);
-            if let Err(error) = run(&mut connection, "RELEASE linqrs_save_changes").await {
-                // A deferred constraint failed: undo the save and queue its changes again.
-                let _ = run(&mut connection, "ROLLBACK TO linqrs_save_changes").await;
-                let _ = run(&mut connection, "RELEASE linqrs_save_changes").await;
-                self.tracker().restore_changes(save);
-                cleanup.disarm();
-                return Err(error);
-            }
+            let released = end_scope(&mut connection, &Scope::SAVE, Ok(written)).await;
             cleanup.disarm();
+            if released.is_err() {
+                // A deferred constraint failed: the changes wait for the next save again.
+                self.tracker().restore_changes(save);
+                return released;
+            }
             for (slot, key) in keys {
                 let _ = slot.set(key);
             }
@@ -391,33 +425,75 @@ mod shared {
         pub async fn batch_async<B: Batch>(&self, batch: B) -> Result<B::Output, QueryError> {
             let queries = batch.batch_queries(&Sqlite);
             let mut connection = self.lock().await?;
-            let cleanup = Cleanup::new(self, &["RELEASE linqrs_batch"]);
-            run(&mut connection, "SAVEPOINT linqrs_batch").await?;
-            let mut results = Vec::with_capacity(queries.len());
-            let mut failure = None;
-            for query in queries {
-                match fetch_on(&mut connection, query).await {
-                    Ok(rows) => results.push(rows),
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-            }
-            run(&mut connection, "RELEASE linqrs_batch").await?;
+            let cleanup = Cleanup::new(self, Scope::BATCH.rollback);
+            run(&mut connection, Scope::BATCH.begin).await?;
+            let results = fetch_each(&mut connection, queries).await;
+            let results = end_scope(&mut connection, &Scope::BATCH, results).await;
             cleanup.disarm();
             drop(connection);
-            if let Some(error) = failure {
-                return Err(error);
-            }
+            let results = results?;
             let output = batch.batch_decode(results)?;
             self.tracker().load(batch.batch_snapshots(&output));
             Ok(output)
         }
     }
 
+    /// Runs `queries` one after the other and returns the rows of each.
+    async fn fetch_each(connection: &mut SqliteConnection, queries: Vec<SqlQuery>) -> Result<Vec<Vec<Vec<Value>>>, QueryError> {
+        let mut results = Vec::with_capacity(queries.len());
+        for query in queries {
+            results.push(fetch_on(connection, query).await?);
+        }
+        Ok(results)
+    }
+
+    /// The ids of the applied migrations, in the order they were applied: none before the first
+    /// one, which creates the history.
     async fn applied(connection: &mut SqliteConnection) -> Result<Vec<String>, QueryError> {
-        sqlx::query_scalar(APPLIED).fetch_all(connection).await.map_err(QueryError::database)
+        if fetch_on(connection, find_table(HISTORY_TABLE)).await?.is_empty() {
+            return Ok(Vec::new());
+        }
+        read_rows(fetch_on(connection, plain(APPLIED)).await?)
+    }
+
+    /// Applies `migration`, and returns whether it did: another process may have applied it since
+    /// the history was read.
+    async fn apply(shared: &SharedConnection<SqliteConnection>, connection: &mut SqliteConnection, migration: &Migration) -> Result<bool, QueryError> {
+        let nested = in_transaction(connection).await?;
+        let unchecked = migration.turns_foreign_keys_off() && fetch_on(connection, plain(FOREIGN_KEYS)).await? == [[Value::Int(1)]];
+        if unchecked && nested {
+            return Err(schema::foreign_keys_in_transaction());
+        }
+        let scope = if nested { &Scope::MIGRATION } else { &Scope::TRANSACTION };
+        // Cancelled, the migration is rolled back and foreign keys are enforced again.
+        let cleanup = Cleanup::new(shared, if unchecked { &["ROLLBACK", FOREIGN_KEYS_ON] } else { scope.rollback });
+        if unchecked {
+            run(connection, FOREIGN_KEYS_OFF).await?;
+        }
+        run(connection, scope.begin).await?;
+        let applied = run_migration(connection, migration, unchecked).await;
+        let applied = end_scope(connection, scope, applied).await;
+        if unchecked {
+            run(connection, FOREIGN_KEYS_ON).await?;
+        }
+        cleanup.disarm();
+        applied
+    }
+
+    /// Runs `migration` in the transaction that is open, unless the history has it.
+    async fn run_migration(connection: &mut SqliteConnection, migration: &Migration, unchecked: bool) -> Result<bool, QueryError> {
+        run(connection, CREATE_HISTORY).await?;
+        if !fetch_on(connection, migration.find_record()).await?.is_empty() {
+            return Ok(false);
+        }
+        // The check fails for a foreign key that refers to no key, which the script may correct.
+        let broken = if unchecked { fetch_on(connection, plain(FOREIGN_KEY_CHECK)).await.unwrap_or_default() } else { Vec::new() };
+        sqlx::raw_sql(migration.sql()).execute(&mut *connection).await.map_err(QueryError::database)?;
+        if unchecked {
+            schema::check_references(broken, &fetch_on(connection, plain(FOREIGN_KEY_CHECK)).await?)?;
+        }
+        execute_on(connection, migration.record()).await?;
+        Ok(true)
     }
 
     impl SharedConnection<SqliteConnection> {
@@ -429,46 +505,27 @@ mod shared {
         /// ```
         pub async fn applied_migrations_async(&self) -> Result<Vec<String>, QueryError> {
             let mut connection = self.lock().await?;
-            run(&mut connection, HISTORY).await?;
             applied(&mut connection).await
         }
 
         /// Applies the migrations that were not applied yet, in their order, and returns their
-        /// ids, like `Database.MigrateAsync()`. Each runs in its own savepoint with the record
+        /// ids, like `Database.MigrateAsync()`. Each runs in its own transaction with the record
         /// of it in `__linqrs_migrations`: one that fails or is cancelled is rolled back, the
-        /// ones before it stay applied, and the error is [`QueryError::Migration`].
+        /// ones before it stay applied, and the error is [`QueryError::Migration`]. Several
+        /// processes can migrate at once: each migration runs in one of them while the others
+        /// wait. In a transaction of yours, the migrations are part of it.
         ///
         /// ```ignore
         /// let ran = conn.migrate_async(MIGRATIONS).await?;
         /// ```
         pub async fn migrate_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
             let mut connection = self.lock().await?;
-            run(&mut connection, HISTORY).await?;
             let applied = applied(&mut connection).await?;
             let mut ran = Vec::new();
             for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
-                let failed = |source| QueryError::Migration {
-                    id: migration.id().to_owned(),
-                    source: Box::new(source),
-                };
-                let cleanup = Cleanup::new(self, &["ROLLBACK TO linqrs_migration", "RELEASE linqrs_migration"]);
-                run(&mut connection, "SAVEPOINT linqrs_migration").await?;
-                let mut result = sqlx::raw_sql(migration.sql()).execute(&mut *connection).await.map(drop).map_err(QueryError::database);
-                if result.is_ok() {
-                    result = sqlx::query(RECORD).bind(migration.id()).execute(&mut *connection).await.map(drop).map_err(QueryError::database);
+                if apply(self, &mut connection, migration).await.map_err(|source| migration.failed(source))? {
+                    ran.push(migration.id());
                 }
-                if result.is_ok() {
-                    result = run(&mut connection, "RELEASE linqrs_migration").await;
-                }
-                if let Err(error) = result {
-                    // Nothing of the migration stays, as if it never ran.
-                    let _ = run(&mut connection, "ROLLBACK TO linqrs_migration").await;
-                    let _ = run(&mut connection, "RELEASE linqrs_migration").await;
-                    cleanup.disarm();
-                    return Err(failed(error));
-                }
-                cleanup.disarm();
-                ran.push(migration.id());
             }
             Ok(ran)
         }

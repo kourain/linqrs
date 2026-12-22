@@ -40,6 +40,44 @@ pub trait SharedDriver: sealed::Sealed + Sized {
 
 pub(crate) use sealed::Sealed;
 
+/// The statements around a group of statements that are all written or none is.
+pub(crate) struct Scope {
+    pub(crate) begin: &'static str,
+    pub(crate) commit: &'static str,
+    /// What undoes the group, also after a commit that failed.
+    pub(crate) rollback: &'static [&'static str],
+}
+
+impl Scope {
+    /// A transaction that takes the write lock when it begins, as Microsoft.Data.Sqlite begins
+    /// one: it waits for another writer before it reads anything, instead of failing at its
+    /// first write because the other writer changed what it read.
+    pub(crate) const TRANSACTION: Scope = Scope {
+        begin: "BEGIN IMMEDIATE",
+        commit: "COMMIT",
+        rollback: &["ROLLBACK"],
+    };
+
+    pub(crate) const SAVE: Scope = Scope {
+        begin: "SAVEPOINT linqrs_save_changes",
+        commit: "RELEASE linqrs_save_changes",
+        rollback: &["ROLLBACK TO linqrs_save_changes", "RELEASE linqrs_save_changes"],
+    };
+
+    pub(crate) const BATCH: Scope = Scope {
+        begin: "SAVEPOINT linqrs_batch",
+        commit: "RELEASE linqrs_batch",
+        rollback: &["ROLLBACK TO linqrs_batch", "RELEASE linqrs_batch"],
+    };
+
+    /// A migration inside a transaction of the caller.
+    pub(crate) const MIGRATION: Scope = Scope {
+        begin: "SAVEPOINT linqrs_migration",
+        commit: "RELEASE linqrs_migration",
+        rollback: &["ROLLBACK TO linqrs_migration", "RELEASE linqrs_migration"],
+    };
+}
+
 /// One database connection shared by every table of a context, like the connection of an
 /// Entity Framework `DbContext`. Clones share the connection, its transaction and its
 /// pending changes.
@@ -144,11 +182,6 @@ impl<C: SharedDriver> SharedConnection<C> {
     #[cfg(feature = "db-sqlite-async")]
     pub(crate) fn set_transaction_open(&self, open: bool) {
         self.inner.transaction_open.store(open, Ordering::SeqCst);
-    }
-
-    #[cfg(feature = "db-sqlite-async")]
-    pub(crate) fn is_transaction_open(&self) -> bool {
-        self.inner.transaction_open.load(Ordering::SeqCst)
     }
 
     pub(crate) fn tracker(&self) -> MutexGuard<'_, Tracker> {

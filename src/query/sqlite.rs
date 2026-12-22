@@ -121,10 +121,12 @@ mod shared {
     use rusqlite::Connection;
 
     use super::{each_row, execute, fetch};
-    use crate::query::schema::{APPLIED, HISTORY, RECORD};
-    use crate::query::shared::Sealed;
+    use crate::query::schema::{self, APPLIED, CREATE_HISTORY, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, HISTORY_TABLE, find_table, plain};
+    use crate::query::execute::rows;
+    use crate::query::row::read_rows;
+    use crate::query::shared::{Scope, Sealed};
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{Batch, BlockingContext, Migration, Executor, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
+    use crate::query::{Batch, BlockingContext, Executor, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
 
     impl Sealed for Connection {}
 
@@ -141,20 +143,23 @@ mod shared {
         }
     }
 
-    /// Ends the savepoint `name`, keeping what it wrote when `keep` is set. When the release
-    /// fails, as it does for a deferred foreign key that is not satisfied, the savepoint is
-    /// rolled back instead, so that no transaction stays open.
-    fn end_savepoint(connection: &Connection, name: &str, keep: bool) -> Result<(), QueryError> {
-        if keep {
-            match connection.execute_batch(&format!("RELEASE {name}")) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    let _ = connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
-                    return Err(QueryError::database(error));
-                }
+    /// Runs statements without parameters or rows.
+    fn run(connection: &Connection, sql: &str) -> Result<(), QueryError> {
+        connection.execute_batch(sql).map_err(QueryError::database)
+    }
+
+    /// Runs `group` in `scope`: what it wrote is kept when it succeeds, and undone when it or the
+    /// commit fails, as a commit does for a deferred foreign key that is not satisfied, so that
+    /// no transaction stays open.
+    fn scoped<T>(connection: &Connection, scope: &Scope, group: impl FnOnce() -> Result<T, QueryError>) -> Result<T, QueryError> {
+        run(connection, scope.begin)?;
+        let result = group().and_then(|value| run(connection, scope.commit).map(|()| value));
+        if result.is_err() {
+            for statement in scope.rollback {
+                let _ = run(connection, statement);
             }
         }
-        connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}")).map_err(QueryError::database)
+        result
     }
 
     impl SharedConnection<Connection> {
@@ -180,7 +185,8 @@ mod shared {
         }
 
         /// Starts a transaction that covers every query and `save_changes` on the
-        /// connection until it ends, like `Database.BeginTransaction()`.
+        /// connection until it ends, like `Database.BeginTransaction()`. It takes the write
+        /// lock at once, as Microsoft.Data.Sqlite does, and waits for another writer to finish.
         ///
         /// ```ignore
         /// let transaction = conn.begin_transaction()?;
@@ -189,8 +195,26 @@ mod shared {
         /// transaction.commit()?;
         /// ```
         pub fn begin_transaction(&self) -> Result<SharedTransaction<Connection>, QueryError> {
+            self.begin(Scope::TRANSACTION.begin)
+        }
+
+        /// Starts a transaction that takes the write lock only at its first write, like
+        /// `BeginTransaction(deferred: true)` of Microsoft.Data.Sqlite. Use it to read several
+        /// times from one state of the database without blocking writers. A write in it fails
+        /// with "database is locked" when another connection wrote after its first read.
+        ///
+        /// ```ignore
+        /// let snapshot = conn.begin_deferred_transaction()?;
+        /// let (users, orders) = (db.user.to_list()?, db.order.to_list()?);
+        /// snapshot.commit()?;
+        /// ```
+        pub fn begin_deferred_transaction(&self) -> Result<SharedTransaction<Connection>, QueryError> {
+            self.begin("BEGIN DEFERRED")
+        }
+
+        fn begin(&self, begin: &str) -> Result<SharedTransaction<Connection>, QueryError> {
             let connection = self.lock();
-            connection.execute_batch("BEGIN").map_err(QueryError::database)?;
+            run(&connection, begin)?;
             Ok(SharedTransaction::new(self.clone()))
         }
 
@@ -209,32 +233,32 @@ mod shared {
             if save.changes.is_empty() {
                 return Ok(0);
             }
-            connection.execute_batch("SAVEPOINT linqrs_save_changes").map_err(QueryError::database)?;
             // The keys the database generated reach their `Added` only once the save commits.
             let mut keys = Vec::new();
             let mut conflict = None;
-            let written = save.changes.iter().enumerate().try_fold(0, |written, (position, change)| {
-                let query = change.to_sql(&Sqlite);
-                let changed = match change.returning_slot() {
-                    Some(slot) => {
-                        let rows = fetch(&connection, &query)?;
-                        if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
-                            keys.push((Arc::clone(slot), *key));
+            let written = scoped(&connection, &Scope::SAVE, || {
+                save.changes.iter().enumerate().try_fold(0, |written, (position, change)| {
+                    let query = change.to_sql(&Sqlite);
+                    let changed = match change.returning_slot() {
+                        Some(slot) => {
+                            let rows = fetch(&connection, &query)?;
+                            if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
+                                keys.push((Arc::clone(slot), *key));
+                            }
+                            rows.len()
                         }
-                        rows.len()
+                        None => rows(execute(&connection, &query)?),
+                    };
+                    if changed == 0 && change.needs_row() {
+                        conflict = Some(position);
+                        return Err(QueryError::RowNotFound { sql: query.sql });
                     }
-                    None => execute(&connection, &query)? as usize,
-                };
-                if changed == 0 && change.needs_row() {
-                    conflict = Some(position);
-                    return Err(QueryError::RowNotFound { sql: query.sql });
-                }
-                Ok(written + changed)
+                    Ok(written + changed)
+                })
             });
-            let ended = end_savepoint(&connection, "linqrs_save_changes", written.is_ok());
-            match written.and_then(|written| ended.map(|()| written)) {
+            let mut tracker = self.tracker();
+            match written {
                 Ok(written) => {
-                    let mut tracker = self.tracker();
                     tracker.take_changes(&mut save);
                     for (slot, key) in keys {
                         let _ = slot.set(key);
@@ -243,7 +267,7 @@ mod shared {
                     Ok(written)
                 }
                 Err(error) => {
-                    self.tracker().fail_save(save, conflict);
+                    tracker.fail_save(save, conflict);
                     Err(error)
                 }
             }
@@ -263,20 +287,51 @@ mod shared {
         pub fn batch<B: Batch>(&self, batch: B) -> Result<B::Output, QueryError> {
             let queries = batch.batch_queries(&Sqlite);
             let connection = self.lock();
-            connection.execute_batch("SAVEPOINT linqrs_batch").map_err(QueryError::database)?;
-            let results: Result<Vec<_>, _> = queries.iter().map(|query| fetch(&connection, query)).collect();
-            end_savepoint(&connection, "linqrs_batch", true)?;
-            let output = batch.batch_decode(results?)?;
+            let results = scoped(&connection, &Scope::BATCH, || queries.iter().map(|query| fetch(&connection, query)).collect())?;
+            let output = batch.batch_decode(results)?;
             self.tracker().load(batch.batch_snapshots(&output));
             Ok(output)
         }
     }
 
-    /// The ids of the applied migrations, in the order they were applied.
+    /// The ids of the applied migrations, in the order they were applied: none before the first
+    /// one, which creates the history.
     fn applied(connection: &Connection) -> Result<Vec<String>, QueryError> {
-        let mut statement = connection.prepare(APPLIED).map_err(QueryError::database)?;
-        let ids = statement.query_map([], |row| row.get(0)).map_err(QueryError::database)?;
-        ids.collect::<Result<_, _>>().map_err(QueryError::database)
+        if fetch(connection, &find_table(HISTORY_TABLE))?.is_empty() {
+            return Ok(Vec::new());
+        }
+        read_rows(fetch(connection, &plain(APPLIED))?)
+    }
+
+    /// Applies `migration`, and returns whether it did: another process may have applied it since
+    /// the history was read.
+    fn apply(connection: &Connection, migration: &Migration) -> Result<bool, QueryError> {
+        let nested = !connection.is_autocommit();
+        let unchecked = migration.turns_foreign_keys_off() && fetch(connection, &plain(FOREIGN_KEYS))? == [[Value::Int(1)]];
+        if unchecked && nested {
+            return Err(schema::foreign_keys_in_transaction());
+        }
+        if unchecked {
+            run(connection, FOREIGN_KEYS_OFF)?;
+        }
+        let applied = scoped(connection, if nested { &Scope::MIGRATION } else { &Scope::TRANSACTION }, || {
+            run(connection, CREATE_HISTORY)?;
+            if !fetch(connection, &migration.find_record())?.is_empty() {
+                return Ok(false);
+            }
+            // The check fails for a foreign key that refers to no key, which the script may correct.
+            let broken = if unchecked { fetch(connection, &plain(FOREIGN_KEY_CHECK)).unwrap_or_default() } else { Vec::new() };
+            run(connection, migration.sql())?;
+            if unchecked {
+                schema::check_references(broken, &fetch(connection, &plain(FOREIGN_KEY_CHECK))?)?;
+            }
+            execute(connection, &migration.record())?;
+            Ok(true)
+        });
+        if unchecked {
+            run(connection, FOREIGN_KEYS_ON)?;
+        }
+        applied
     }
 
     impl SharedConnection<Connection> {
@@ -287,37 +342,27 @@ mod shared {
         /// let applied = conn.applied_migrations()?;
         /// ```
         pub fn applied_migrations(&self) -> Result<Vec<String>, QueryError> {
-            let connection = self.lock();
-            connection.execute_batch(HISTORY).map_err(QueryError::database)?;
-            applied(&connection)
+            applied(&self.lock())
         }
 
         /// Applies the migrations that were not applied yet, in their order, and returns their
-        /// ids, like `Database.Migrate()`. Each runs in its own savepoint with the record of it
-        /// in `__linqrs_migrations`: one that fails is rolled back, the ones before it stay
-        /// applied, and the error is [`QueryError::Migration`].
+        /// ids, like `Database.Migrate()`. Each runs in its own transaction with the record of
+        /// it in `__linqrs_migrations`: one that fails is rolled back, the ones before it stay
+        /// applied, and the error is [`QueryError::Migration`]. Several processes can migrate
+        /// at once: each migration runs in one of them while the others wait. In a transaction
+        /// of yours, the migrations are part of it.
         ///
         /// ```ignore
         /// let ran = conn.migrate(MIGRATIONS)?;
         /// ```
         pub fn migrate(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
             let connection = self.lock();
-            connection.execute_batch(HISTORY).map_err(QueryError::database)?;
             let applied = applied(&connection)?;
             let mut ran = Vec::new();
             for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
-                let failed = |source| QueryError::Migration {
-                    id: migration.id().to_owned(),
-                    source: Box::new(source),
-                };
-                connection.execute_batch("SAVEPOINT linqrs_migration").map_err(QueryError::database)?;
-                let result = connection
-                    .execute_batch(migration.sql())
-                    .and_then(|()| connection.execute(RECORD, [migration.id()]).map(drop))
-                    .map_err(QueryError::database);
-                end_savepoint(&connection, "linqrs_migration", result.is_ok()).map_err(failed)?;
-                result.map_err(failed)?;
-                ran.push(migration.id());
+                if apply(&connection, migration).map_err(|source| migration.failed(source))? {
+                    ran.push(migration.id());
+                }
             }
             Ok(ran)
         }

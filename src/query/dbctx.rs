@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::row::read_rows;
+use super::schema::{find_table, is_table, plain};
 use super::{Migration, TableSchema};
 use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QueryModel, QuerySource, Queryable, Scalar, Snapshot, SqlQuery, SqlValue, Unordered, Updated};
 
@@ -704,8 +705,8 @@ pub trait DbContext {
         let target = self.source().target();
         let mut created = false;
         for table in Self::tables() {
-            if target.fetch(&table_exists(table.name()))?.is_empty() {
-                target.execute_non_query(&statement(table.create_sql().to_owned()))?;
+            if target.fetch(&find_table(table.name()))?.is_empty() {
+                target.execute_non_query(&plain(table.create_sql()))?;
                 created = true;
             }
         }
@@ -726,8 +727,8 @@ pub trait DbContext {
         let target = self.source().target();
         let mut deleted = false;
         for table in Self::tables().iter().rev() {
-            if !target.fetch(&table_exists(table.name()))?.is_empty() {
-                target.execute_non_query(&statement(table.drop_sql()))?;
+            if is_table(&target.fetch(&find_table(table.name()))?) {
+                target.execute_non_query(&plain(&table.drop_sql()))?;
                 deleted = true;
             }
         }
@@ -748,8 +749,8 @@ pub trait DbContext {
         async move {
             let mut created = false;
             for table in Self::tables() {
-                if self.source().target().fetch(table_exists(table.name())).await?.is_empty() {
-                    self.source().target().execute_non_query(statement(table.create_sql().to_owned())).await?;
+                if self.source().target().fetch(find_table(table.name())).await?.is_empty() {
+                    self.source().target().execute_non_query(plain(table.create_sql())).await?;
                     created = true;
                 }
             }
@@ -770,8 +771,8 @@ pub trait DbContext {
         async move {
             let mut deleted = false;
             for table in Self::tables().iter().rev() {
-                if !self.source().target().fetch(table_exists(table.name())).await?.is_empty() {
-                    self.source().target().execute_non_query(statement(table.drop_sql())).await?;
+                if is_table(&self.source().target().fetch(find_table(table.name())).await?) {
+                    self.source().target().execute_non_query(plain(&table.drop_sql())).await?;
                     deleted = true;
                 }
             }
@@ -956,17 +957,4 @@ where
             }
         }
     }
-}
-
-/// The query that finds whether the table `name` exists in SQLite.
-fn table_exists(name: &str) -> SqlQuery {
-    SqlQuery {
-        sql: super::schema::TABLE_EXISTS.to_owned(),
-        params: vec![super::Value::Text(name.to_owned())],
-    }
-}
-
-/// A statement without parameters.
-fn statement(sql: String) -> SqlQuery {
-    SqlQuery { sql, params: Vec::new() }
 }

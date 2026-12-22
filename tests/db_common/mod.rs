@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use linqrs::query::Entity;
 
 /// The tables of `query_common`'s `User` and `Order`, and of `File` and `StrictUser` below.
@@ -73,4 +76,64 @@ pub struct Setting {
     #[entity(key)]
     pub name: String,
     pub value: String,
+}
+
+/// A SQLite file in the temp directory, deleted on drop, for tests with several connections.
+pub struct TempFile(pub PathBuf);
+
+impl TempFile {
+    pub fn new(name: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let file = format!("linqrs_{name}_{}_{}.db", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let file = TempFile(std::env::temp_dir().join(file));
+        file.remove();
+        file
+    }
+
+    /// Creates the file with [`SCHEMA`].
+    pub fn seeded(name: &str) -> Self {
+        let file = Self::new(name);
+        file.open().execute_batch(SCHEMA).unwrap();
+        file
+    }
+
+    /// Opens another connection to the file.
+    pub fn open(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.0).unwrap()
+    }
+
+    pub fn url(&self) -> String {
+        format!("sqlite:{}", self.0.display().to_string().replace('\\', "/"))
+    }
+
+    fn remove(&self) {
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+        }
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// Runs `future` until it was polled `polls` times and drops it, as a timeout does. Returns
+/// whether it ended before that.
+pub async fn cancel_after<F: Future>(polls: usize, future: F) -> bool {
+    let mut future = std::pin::pin!(future);
+    let mut left = polls;
+    std::future::poll_fn(|context| {
+        left -= 1;
+        match future.as_mut().poll(context) {
+            std::task::Poll::Ready(output) => {
+                drop(output);
+                std::task::Poll::Ready(true)
+            }
+            std::task::Poll::Pending if left == 0 => std::task::Poll::Ready(false),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
 }

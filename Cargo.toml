@@ -116,5 +116,5 @@ required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 
 [dev-dependencies]
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }

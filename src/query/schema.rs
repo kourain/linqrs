@@ -4,7 +4,7 @@
 // Only the database drivers use the crate-private parts.
 #![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
 
-use super::{Dialect, EntityValues, Sqlite};
+use super::{Dialect, EntityValues, QueryError, SqlQuery, Sqlite, Value};
 
 /// The table of an entity, for `ensure_created` and `ensure_deleted`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +104,13 @@ impl TableSchema {
 /// must not change once applied. Name ids so that they sort in order, such as
 /// `20240301_create_users`.
 ///
+/// The script runs in a transaction, so it has no `BEGIN` or `COMMIT` of its own. SQLite changes
+/// a table beyond `ALTER TABLE` by rebuilding it: create the new table, copy the rows, drop the
+/// old one and rename. Start such a script with `PRAGMA foreign_keys = OFF`, or dropping the old
+/// table deletes the rows of other tables that refer to it with `ON DELETE CASCADE`. SQLite
+/// ignores the pragma inside a transaction, so `migrate` turns foreign keys off around it, and
+/// checks before it commits that the script left no row that refers to a missing one.
+///
 /// ```ignore
 /// const MIGRATIONS: &[Migration] = &[
 ///     Migration::new("20240301_create_users", "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"),
@@ -139,17 +146,155 @@ impl Migration {
     pub fn sql(&self) -> &'static str {
         self.sql
     }
+
+    /// The error of the migration when it fails because of `source`.
+    pub(crate) fn failed(&self, source: QueryError) -> QueryError {
+        QueryError::Migration {
+            id: self.id.to_owned(),
+            source: Box::new(source),
+        }
+    }
+
+    /// Finds the record of the migration in the history.
+    pub(crate) fn find_record(&self) -> SqlQuery {
+        self.query(r#"SELECT 1 FROM "__linqrs_migrations" WHERE "id" = ?"#)
+    }
+
+    /// Records the migration as applied.
+    pub(crate) fn record(&self) -> SqlQuery {
+        self.query(r#"INSERT INTO "__linqrs_migrations" ("id", "applied_at") VALUES (?, datetime('now'))"#)
+    }
+
+    fn query(&self, sql: &str) -> SqlQuery {
+        SqlQuery {
+            sql: sql.to_owned(),
+            params: vec![Value::Text(self.id.to_owned())],
+        }
+    }
+
+    /// Whether the script has a statement such as `PRAGMA foreign_keys = OFF`.
+    pub(crate) fn turns_foreign_keys_off(&self) -> bool {
+        tokens(self.sql).split(|token| *token == Token::Symbol(';')).any(|statement| {
+            let [Token::Word(pragma), rest @ ..] = statement else {
+                return false;
+            };
+            // A pragma may name its database, as in `PRAGMA main.foreign_keys`.
+            let rest = match rest {
+                [_, Token::Symbol('.'), rest @ ..] => rest,
+                rest => rest,
+            };
+            matches!(rest, [Token::Word(name), Token::Symbol('=' | '('), Token::Word(value), ..]
+                if pragma == "pragma" && name == "foreign_keys" && ["off", "no", "false", "0"].contains(&value.as_str()))
+        })
+    }
+}
+
+/// A word, name or string of a script in lowercase, or a symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Symbol(char),
+}
+
+/// The words, names, strings and symbols of `sql`, without its comments.
+fn tokens(sql: &str) -> Vec<Token> {
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut tokens = Vec::new();
+    let mut rest = sql;
+    while let Some(first) = rest.chars().next() {
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else if is_word(first) {
+            let end = rest.find(|ch| !is_word(ch)).unwrap_or(rest.len());
+            tokens.push(Token::Word(rest[..end].to_lowercase()));
+            rest = &rest[end..];
+        } else if let '\'' | '"' | '`' | '[' = first {
+            let close = if first == '[' { ']' } else { first };
+            let (text, after) = rest[1..].split_once(close).unwrap_or((&rest[1..], ""));
+            tokens.push(Token::Word(text.to_lowercase()));
+            rest = after;
+        } else {
+            if !first.is_whitespace() {
+                tokens.push(Token::Symbol(first));
+            }
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    tokens
 }
 
 /// The table that records the applied migrations, like `__EFMigrationsHistory`.
-pub(crate) const HISTORY: &str =
+pub(crate) const HISTORY_TABLE: &str = "__linqrs_migrations";
+
+/// Creates the history.
+pub(crate) const CREATE_HISTORY: &str =
     r#"CREATE TABLE IF NOT EXISTS "__linqrs_migrations" ("id" TEXT NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#;
 
 /// The ids of the applied migrations, in the order they were applied.
 pub(crate) const APPLIED: &str = r#"SELECT "id" FROM "__linqrs_migrations" ORDER BY rowid"#;
 
-/// Records a migration as applied.
-pub(crate) const RECORD: &str = r#"INSERT INTO "__linqrs_migrations" ("id", "applied_at") VALUES (?, datetime('now'))"#;
+/// A query without parameters.
+pub(crate) fn plain(sql: &str) -> SqlQuery {
+    SqlQuery {
+        sql: sql.to_owned(),
+        params: Vec::new(),
+    }
+}
 
-/// Whether a table exists.
-pub(crate) const TABLE_EXISTS: &str = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?";
+/// Finds the table or view `name`: a row with its type, or no row. Names have no case in
+/// SQLite.
+pub(crate) fn find_table(name: &str) -> SqlQuery {
+    SqlQuery {
+        sql: "SELECT type FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? COLLATE NOCASE".to_owned(),
+        params: vec![Value::Text(name.to_owned())],
+    }
+}
+
+/// Whether [`find_table`] found a table, not a view.
+pub(crate) fn is_table(found: &[Vec<Value>]) -> bool {
+    found.iter().flatten().any(|kind| *kind == Value::Text("table".to_owned()))
+}
+
+/// Whether foreign keys are enforced on the connection, as one integer.
+pub(crate) const FOREIGN_KEYS: &str = "PRAGMA foreign_keys";
+pub(crate) const FOREIGN_KEYS_OFF: &str = "PRAGMA foreign_keys = OFF";
+pub(crate) const FOREIGN_KEYS_ON: &str = "PRAGMA foreign_keys = ON";
+
+/// The rows that refer to a missing row: their table, rowid, the table referred to and the
+/// position of the foreign key.
+pub(crate) const FOREIGN_KEY_CHECK: &str = "PRAGMA foreign_key_check";
+
+/// Fails when `after` has rows that refer to a missing row and that `before` does not have.
+pub(crate) fn check_references(mut before: Vec<Vec<Value>>, after: &[Vec<Value>]) -> Result<(), QueryError> {
+    // The rows of a table without rowids all read the same, so each cancels only one.
+    let broken: Vec<&Vec<Value>> = after
+        .iter()
+        .filter(|row| match before.iter().position(|old| old == *row) {
+            Some(known) => {
+                before.swap_remove(known);
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let Some(first) = broken.first() else {
+        return Ok(());
+    };
+    let name = |column: usize| match first.get(column) {
+        Some(Value::Text(name)) => name.as_str(),
+        _ => "?",
+    };
+    Err(QueryError::database(format!(
+        "foreign key check failed: {} row(s) refer to a missing row, the first in `{}` to `{}`",
+        broken.len(),
+        name(0),
+        name(2)
+    )))
+}
+
+/// The error of a migration that turns foreign keys off inside a transaction of the caller.
+pub(crate) fn foreign_keys_in_transaction() -> QueryError {
+    QueryError::database("the migration turns foreign keys off, which SQLite ignores inside a transaction: run `migrate` outside one")
+}
