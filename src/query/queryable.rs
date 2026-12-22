@@ -1424,9 +1424,15 @@ impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
     #[track_caller]
     pub fn find<K: KeyValue<E::Key>>(&self, key: K) -> Scalar<Option<E>, S> {
         const { assert_key::<E>() };
+        self.with_key(key.key_values())
+    }
+
+    /// The entity whose key columns have `values`, in their order, or `None`.
+    #[track_caller]
+    pub(crate) fn with_key(&self, values: Vec<Value>) -> Scalar<Option<E>, S> {
         let condition = E::KEY
             .iter()
-            .zip(key.key_values())
+            .zip(values)
             .map(|(&position, value)| {
                 Node::Binary(BinaryOp::Eq, Box::new(Node::column(E::COLUMNS[position])), Box::new(Node::Value(value)))
             })

@@ -5,6 +5,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::entity::assert_key;
 use super::row::read_rows;
 use super::schema::{find_table, plain};
 use super::{Migration, TableSchema};
@@ -451,6 +452,13 @@ pub trait ChangeQueue: DataSource {
     fn queue_remove<E: EntityValues>(&self, entity: &E) {
         self.queue(Change::delete(entity));
     }
+
+    /// Drops the queued changes of the row of `entity` and what is known of it, for a source that
+    /// tracks its entities.
+    #[doc(hidden)]
+    fn forget<E: EntityValues>(&self, entity: &E) {
+        let _ = entity;
+    }
 }
 
 impl<E, S> Queryable<E, E, Unordered, S>
@@ -545,6 +553,68 @@ where
         for entity in entities {
             self.remove(entity);
         }
+    }
+
+    /// Stops tracking `entity` and drops its changes that wait for `save_changes`, like
+    /// `Entry(entity).State = EntityState.Detached`. The other entities keep theirs, where
+    /// `discard_changes` drops all. The entity is found by its key, so not one that was added and
+    /// whose key the database has yet to generate. It does not compile for an entity without a
+    /// key.
+    ///
+    /// ```ignore
+    /// db.user.update(&user);
+    /// db.user.detach(&user);
+    /// assert!(!db.source().has_changes());
+    /// ```
+    pub fn detach(&self, entity: &E) {
+        const { assert_key::<E>() };
+        self.source().forget(entity);
+    }
+}
+
+impl<E, S> Queryable<E, E, Unordered, S>
+where
+    E: EntityValues + FromRow,
+    S: BlockingContext,
+{
+    /// Loads `entity` again, like `Entry(entity).Reload()`, and returns whether its row exists.
+    /// The entity becomes what the database has, and its changes that wait for `save_changes` are
+    /// dropped. When the row does not exist, the entity stays as it is and the context stops
+    /// tracking it, unless it waits to be added. An entity that was not tracked is tracked from
+    /// now on. It does not compile for an entity without a key.
+    ///
+    /// ```ignore
+    /// db.document.update(&document);
+    /// if let Err(QueryError::RowNotFound { .. }) = db.save_changes() {
+    ///     // Another user changed the document: start again from what it is now.
+    ///     db.document.reload(&mut document)?;
+    ///     document.title += " (final)";
+    ///     db.document.update(&document);
+    ///     db.save_changes()?;
+    /// }
+    /// ```
+    pub fn reload(&self, entity: &mut E) -> Result<bool, QueryError> {
+        const { assert_key::<E>() };
+        self.source().reload_blocking(entity)
+    }
+}
+
+impl<E, S> Queryable<E, E, Unordered, S>
+where
+    E: EntityValues + FromRow,
+    S: AsyncContext,
+{
+    /// Loads `entity` again asynchronously, like `Entry(entity).ReloadAsync()`, and returns whether
+    /// its row exists. It does what [`reload`](Self::reload) does. Cancelled, it changes nothing.
+    ///
+    /// ```ignore
+    /// if !db.user.reload_async(&mut user).await? {
+    ///     println!("{} is gone", user.name);
+    /// }
+    /// ```
+    pub fn reload_async(&self, entity: &mut E) -> impl Future<Output = Result<bool, QueryError>> {
+        const { assert_key::<E>() };
+        self.source().reload_async(entity)
     }
 }
 
@@ -886,8 +956,8 @@ pub trait AsyncDatabase {
     fn delete_async(&self) -> impl Future<Output = Result<bool, QueryError>>;
 }
 
-/// A source that saves and starts transactions, blocking: a `SharedConnection` of
-/// `rusqlite`.
+/// A source that saves, loads an entity again and starts transactions, blocking: a
+/// `SharedConnection` of `rusqlite`.
 #[doc(hidden)]
 pub trait BlockingContext {
     type Transaction;
@@ -896,13 +966,15 @@ pub trait BlockingContext {
 
     fn begin_blocking(&self) -> Result<Self::Transaction, QueryError>;
 
+    fn reload_blocking<E: EntityValues + FromRow>(&self, entity: &mut E) -> Result<bool, QueryError>;
+
     fn migrate_blocking(&self, migrations: &[super::Migration]) -> Result<Vec<&'static str>, QueryError>;
 
     fn applied_blocking(&self) -> Result<Vec<String>, QueryError>;
 }
 
-/// A source that saves and starts transactions asynchronously: a `SharedConnection` of
-/// `sqlx`.
+/// A source that saves, loads an entity again and starts transactions asynchronously: a
+/// `SharedConnection` of `sqlx`.
 #[doc(hidden)]
 pub trait AsyncContext {
     type Transaction;
@@ -910,6 +982,8 @@ pub trait AsyncContext {
     fn save_async(&self) -> impl Future<Output = Result<usize, QueryError>>;
 
     fn begin_async(&self) -> impl Future<Output = Result<Self::Transaction, QueryError>>;
+
+    fn reload_async<E: EntityValues + FromRow>(&self, entity: &mut E) -> impl Future<Output = Result<bool, QueryError>>;
 
     fn migrate_async(&self, migrations: &[super::Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
 

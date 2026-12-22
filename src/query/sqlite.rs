@@ -124,9 +124,9 @@ mod shared {
     use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, SchemaChange, plain};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
-    use crate::query::shared::{Scope, Sealed};
+    use crate::query::shared::{Scope, Sealed, row_of};
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{Batch, BlockingContext, BlockingDatabase, Executor, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
+    use crate::query::{Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
 
     impl Sealed for Connection {}
 
@@ -406,6 +406,13 @@ mod shared {
 
         fn begin_blocking(&self) -> Result<SharedTransaction<Connection>, QueryError> {
             self.begin_transaction()
+        }
+
+        fn reload_blocking<E: EntityValues + FromRow>(&self, entity: &mut E) -> Result<bool, QueryError> {
+            // The connection stays locked, so that no save writes the row before it is tracked.
+            let connection = self.lock();
+            let loaded = row_of(entity).execute_on(&*connection)?;
+            Ok(self.tracker().reload(entity, loaded))
         }
 
         fn migrate_blocking(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {

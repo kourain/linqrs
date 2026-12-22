@@ -132,10 +132,10 @@ mod shared {
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, SchemaChange, plain};
-    use crate::query::shared::{Scope, Sealed};
+    use crate::query::shared::{Scope, Sealed, row_of};
     use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{AsyncContext, AsyncDatabase, AsyncExecutor, AsyncStreamExecutor, Batch, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
+    use crate::query::{AsyncContext, AsyncDatabase, AsyncExecutor, AsyncStreamExecutor, Batch, EntityValues, FromRow, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
 
     /// A connection of its own, or one borrowed from a pool and given back when the last
     /// clone of the [`SharedConnection`] is dropped.
@@ -576,6 +576,13 @@ mod shared {
 
         async fn begin_async(&self) -> Result<SharedTransaction<SqliteConnection>, QueryError> {
             self.begin_transaction_async().await
+        }
+
+        async fn reload_async<E: EntityValues + FromRow>(&self, entity: &mut E) -> Result<bool, QueryError> {
+            // The connection stays locked, so that no save writes the row before it is tracked.
+            let mut connection = self.lock().await?;
+            let loaded = row_of(entity).execute_on_async(&mut *connection).await?;
+            Ok(self.tracker().reload(entity, loaded))
         }
 
         async fn migrate_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {

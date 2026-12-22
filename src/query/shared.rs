@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::tracker::{Tracker, TransactionEnd};
-use super::{Change, DataSource, EntityValues, Snapshot, Updated};
+use super::{Change, DataSource, EntityValues, Scalar, Snapshot, Updated};
 
 mod sealed {
     pub trait Sealed {}
@@ -243,6 +243,12 @@ impl<C: SharedDriver> SharedConnection<C> {
     }
 }
 
+/// The query that loads `entity` again, by its key.
+pub(crate) fn row_of<E: EntityValues>(entity: &E) -> Scalar<Option<E>, ()> {
+    let values = entity.values();
+    E::query().with_key(E::KEY.iter().map(|&position| values[position].clone()).collect())
+}
+
 /// Locks `mutex`, also after a panic in another thread: the data it guards stays valid.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -283,6 +289,10 @@ impl<C: SharedDriver> super::ChangeQueue for SharedConnection<C> {
 
     fn queue_remove<E: EntityValues>(&self, entity: &E) {
         self.tracker().remove(entity);
+    }
+
+    fn forget<E: EntityValues>(&self, entity: &E) {
+        self.tracker().detach(entity);
     }
 }
 

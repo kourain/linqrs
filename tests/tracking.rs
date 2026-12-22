@@ -818,6 +818,279 @@ fn a_stale_row_version_fails() {
     assert!(matches!(second.save_changes(), Err(QueryError::RowNotFound { .. })));
 }
 
+// Reloading and detaching one entity
+
+#[test]
+fn reload_makes_an_entity_what_the_database_has() {
+    let db = open();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    let mut eve = db.user.find(5).execute().unwrap().unwrap();
+    bob.name = "Robert".into();
+    db.user.update(&bob);
+    eve.age = 26;
+    db.user.update(&eve);
+    raw(&db, "UPDATE users SET age = 99 WHERE id = 2");
+    assert!(db.user.reload(&mut bob).unwrap());
+    assert_eq!(bob.values(), [Value::Int(2), Value::Text("Bob".into()), Value::Int(99), Value::Null]);
+    // Its change is dropped, the one of the other entity is not.
+    assert_eq!(db.source().pending_changes().len(), 1);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!((stored_user(&db, 2).values(), stored_user(&db, 5).age), (bob.values(), 26));
+    // The context compares with the values it reloaded: only the name changed.
+    db.user.update(&bob);
+    assert!(!db.source().has_changes());
+    bob.name = "Rob".into();
+    db.user.update(&bob);
+    assert_eq!(db.source().pending_changes()[0].to_sql(&Sqlite).sql, r#"UPDATE "users" SET "name" = ? WHERE "id" = ?"#);
+}
+
+#[test]
+fn reload_ends_a_delete_and_tracks_an_entity_that_was_not() {
+    let db = open();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    db.document.remove(&document);
+    assert!(db.document.reload(&mut document).unwrap());
+    assert!(!db.source().has_changes());
+
+    // Only the key of an entity built by hand counts.
+    let mut anna = User { id: 1, name: String::new(), age: 0, email: None };
+    assert!(db.user.as_no_tracking().reload(&mut anna).unwrap());
+    assert_eq!((anna.name.as_str(), db.source().tracked_count()), ("Anna", 2));
+}
+
+#[test]
+fn reload_of_a_deleted_row_leaves_the_entity_and_forgets_it() {
+    let db = open();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    bob.age = 26;
+    db.user.update(&bob);
+    raw(&db, "DELETE FROM users WHERE id = 2");
+    assert!(!db.user.reload(&mut bob).unwrap());
+    assert_eq!((bob.age, db.source().tracked_count()), (26, 0));
+    assert_eq!(db.save_changes().unwrap(), 0, "the update of the row that is gone is dropped");
+    // The entity can be added as a new row.
+    db.user.add(&bob);
+    db.save_changes().unwrap();
+    assert_eq!(stored_user(&db, 2).values(), bob.values());
+}
+
+#[test]
+fn reload_of_an_added_entity_waits_for_its_row() {
+    let db = open();
+    raw(&db, TEAMS);
+    let teams: Table<Team, SharedConnection<rusqlite::Connection>> = Table::from_source(db.source().clone());
+    let mut team = Team { code: "red".into(), size: 1 };
+    teams.add(&team);
+    assert!(!teams.reload(&mut team).unwrap());
+    assert_eq!(db.source().pending_changes().len(), 1, "the team still is to be added");
+    // Another writer added the team first: it is a row like any other now.
+    raw(&db, "INSERT INTO teams VALUES ('red', 7)");
+    assert!(teams.reload(&mut team).unwrap());
+    assert_eq!((team.size, db.source().has_changes()), (7, false));
+    team.size = 8;
+    teams.update(&team);
+    assert_eq!(db.save_changes().unwrap(), 1);
+
+    // An insert that a delete follows is no entity that waits to be added.
+    let mut team = Team { code: "blue".into(), size: 1 };
+    teams.add(&team);
+    teams.remove(&team);
+    assert!(!teams.reload(&mut team).unwrap());
+    assert!(!db.source().has_changes());
+}
+
+/// A key of two columns, one of which ignores case.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "translations")]
+struct Translation {
+    #[entity(key)]
+    name: String,
+    #[entity(key)]
+    language: i64,
+    text: String,
+}
+
+#[test]
+fn reload_finds_the_row_by_every_column_of_its_key() {
+    let db = open();
+    raw(
+        &db,
+        "CREATE TABLE translations (name TEXT NOT NULL COLLATE NOCASE, language INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (name, language));
+         INSERT INTO translations VALUES ('title', 1, 'Title'), ('title', 2, 'Titel');",
+    );
+    let translations: Table<Translation, SharedConnection<rusqlite::Connection>> = Table::from_source(db.source().clone());
+    let mut tracked = translations.find(("title", 2)).execute().unwrap().unwrap();
+    tracked.text = "Mein Titel".into();
+    translations.update(&tracked);
+    // The database finds the same row by another spelling of its key.
+    let mut other = Translation { name: "TITLE".into(), language: 2, text: "TITEL".into() };
+    translations.update(&other);
+    assert!(translations.reload(&mut other).unwrap());
+    assert_eq!(other, Translation { name: "title".into(), language: 2, text: "Titel".into() });
+    assert_eq!((db.source().has_changes(), db.source().tracked_count()), (false, 1));
+}
+
+#[test]
+fn a_conflict_is_resolved_with_reload() {
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
+    let mut mine = first.account.find(1).execute().unwrap().unwrap();
+    let mut document = first.document.find(1).execute().unwrap().unwrap();
+    let mut theirs = second.account.find(1).execute().unwrap().unwrap();
+    theirs.balance -= 10;
+    theirs.stamp = Some("b".into());
+    second.account.update(&theirs);
+    second.save_changes().unwrap();
+
+    document.title = "Review".into();
+    first.document.update(&document);
+    mine.balance -= 30;
+    mine.stamp = Some("c".into());
+    first.account.update(&mine);
+    assert!(matches!(first.save_changes(), Err(QueryError::RowNotFound { .. })));
+    // The values of the database win for the account, and the document is saved.
+    assert!(first.account.reload(&mut mine).unwrap());
+    assert_eq!(mine, theirs);
+    assert_eq!(first.save_changes().unwrap(), 1);
+    assert_eq!((stored_account(&second), stored_document(&second).title.as_str()), (theirs, "Review"));
+
+    // Or the change is made again on what the row is now.
+    mine.balance -= 30;
+    mine.stamp = Some("c".into());
+    first.account.update(&mine);
+    first.save_changes().unwrap();
+    assert_eq!(stored_account(&second).balance, 60);
+}
+
+#[test]
+fn a_copy_that_a_save_made_older_stays_one_after_reload() {
+    let db = open();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    document.title = "Review".into();
+    db.document.update(&document);
+    db.save_changes().unwrap();
+    // The save increased the version of the row, not the one of the copy.
+    let mut copy = document.clone();
+    db.document.reload(&mut document).unwrap();
+    assert_eq!((document.version, copy.version), (2, 1));
+    copy.title = "Final".into();
+    db.document.update(&copy);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    // A version from another writer is another row: the copy is stale.
+    raw(&db, "UPDATE documents SET version = 9");
+    db.document.reload(&mut document).unwrap();
+    db.document.remove(&copy);
+    assert!(matches!(db.save_changes(), Err(QueryError::RowNotFound { .. })));
+}
+
+#[test]
+fn a_rollback_takes_back_what_reload_found() {
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
+    let mut bob = first.user.find(2).execute().unwrap().unwrap();
+    let mut account = first.account.find(1).execute().unwrap().unwrap();
+    let mut document = first.document.find(1).execute().unwrap().unwrap();
+    raw(&second, "UPDATE users SET age = 99 WHERE id = 2; UPDATE accounts SET balance = 5, stamp = 'b' WHERE id = 1;");
+    let transaction = first.begin_transaction().unwrap();
+    first.user.reload(&mut bob).unwrap();
+    first.account.reload(&mut account).unwrap();
+    // The transaction writes this one itself.
+    document.title = "Review".into();
+    first.document.update(&document);
+    first.save_changes().unwrap();
+    first.document.reload(&mut document).unwrap();
+    assert_eq!((bob.age, account.balance, document.version), (99, 5, 2));
+    transaction.rollback().unwrap();
+
+    // The entities have what the other writer committed, not what the context knew first.
+    bob.age = 25;
+    first.user.update(&bob);
+    account.balance = 100;
+    account.stamp = Some("a".into());
+    first.account.update(&account);
+    // The save of this one was rolled back, so it is written again.
+    first.document.update(&document);
+    assert_eq!(first.save_changes().unwrap(), 3);
+    assert_eq!((stored_user(&second, 2).age, stored_account(&second)), (25, account));
+    assert_eq!(stored_document(&second), Document { id: 1, title: "Review".into(), version: 2 });
+}
+
+#[test]
+fn detach_drops_the_changes_of_one_entity() {
+    let db = open();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    let mut eve = db.user.find(5).execute().unwrap().unwrap();
+    bob.age = 26;
+    db.user.update(&bob);
+    bob.age = 27;
+    db.user.update(&bob);
+    eve.age = 26;
+    db.user.update(&eve);
+    db.user.detach(&bob);
+    assert_eq!((db.source().pending_changes().len(), db.source().tracked_count()), (1, 1));
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!((stored_user(&db, 2).age, stored_user(&db, 5).age), (25, 26));
+    // The context no longer knows what changed, so an update writes every column.
+    db.user.update(&bob);
+    assert_eq!(db.source().pending_changes()[0].to_sql(&Sqlite).sql, r#"UPDATE "users" SET "name" = ?, "age" = ?, "email" = ? WHERE "id" = ?"#);
+    db.user.detach(&bob);
+    // Detaching ends a delete and an insert too, and is no error for an entity that is not tracked.
+    db.user.remove(&eve);
+    db.user.detach(&eve);
+    let finn = User { id: 20, name: "Finn".into(), age: 30, email: None };
+    db.user.add(&finn);
+    db.user.detach(&finn);
+    db.user.detach(&finn);
+    assert_eq!((db.source().has_changes(), db.source().tracked_count()), (false, 0));
+}
+
+#[test]
+fn detach_lets_the_rest_of_a_failed_save_through() {
+    let db = open();
+    raw(&db, "CREATE UNIQUE INDEX users_email ON users (email)");
+    let mut anna = db.user.find(1).execute().unwrap().unwrap();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    let mut eve = db.user.find(5).execute().unwrap().unwrap();
+    anna.age = 18;
+    db.user.update(&anna);
+    bob.email = Some("eve@example.com".into());
+    db.user.update(&bob);
+    eve.age = 26;
+    db.user.update(&eve);
+    assert!(db.save_changes().is_err(), "the email is taken");
+    db.user.detach(&bob);
+    // The other changes still are from the failed save: the next one of their entities takes their
+    // place. One that was queued since is not, and the next one follows it.
+    eve.age = 27;
+    db.user.update(&eve);
+    let mut chris = db.user.find(4).execute().unwrap().unwrap();
+    for age in [66, 67] {
+        chris.age = age;
+        db.user.update(&chris);
+    }
+    assert_eq!(db.save_changes().unwrap(), 4);
+    assert_eq!((stored_user(&db, 1).age, stored_user(&db, 2).email, stored_user(&db, 5).age, stored_user(&db, 4).age), (18, None, 27, 67));
+}
+
+#[test]
+fn a_rollback_does_not_track_a_detached_entity_again() {
+    let db = open();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    let eve = db.user.find(5).execute().unwrap().unwrap();
+    let transaction = db.begin_transaction().unwrap();
+    bob.age = 26;
+    db.user.update(&bob);
+    db.save_changes().unwrap();
+    db.user.detach(&bob);
+    db.user.detach(&eve);
+    let loaded = db.user.find(2).execute().unwrap().unwrap();
+    transaction.rollback().unwrap();
+    assert_eq!(db.source().tracked_count(), 0, "the age that was loaded last was rolled back");
+    db.user.update(&loaded);
+    db.save_changes().unwrap();
+    assert_eq!(stored_user(&db, 2).age, 26);
+}
+
 // Async
 
 #[tokio::test]
@@ -986,4 +1259,137 @@ async fn a_save_cancelled_while_it_commits_is_tracked_once_its_outcome_is_known(
         let saved: Vec<_> = saved.iter().map(|document| (document.id, document.title.as_str(), document.version)).collect();
         assert_eq!(saved, [(1, "Final", 3), (2, "New", 1)]);
     }
+}
+
+#[tokio::test]
+async fn reload_async_changes_everything_or_nothing_when_cancelled() {
+    at_every_wait(async |polls| {
+        let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+        conn.lock().await.unwrap().execute(TABLES).await.unwrap();
+        let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        let mut document = documents.find_async(1).await.unwrap().unwrap();
+        document.title = "Mine".into();
+        documents.update(&document);
+        conn.lock().await.unwrap().execute("UPDATE documents SET title = 'Theirs', version = 5").await.unwrap();
+        let mine = document.clone();
+        let ended = cancel_after(polls, documents.reload_async(&mut document)).await;
+        if ended {
+            assert_eq!((document.title.as_str(), document.version, conn.has_changes()), ("Theirs", 5, false));
+        } else {
+            assert_eq!((&document, conn.pending_changes().len()), (&mine, 1), "after {polls} polls");
+        }
+        // The connection works on, and the row is found whether the first call was cancelled or not.
+        assert!(documents.reload_async(&mut document).await.unwrap(), "after {polls} polls");
+        document.title = "Final".into();
+        documents.update(&document);
+        assert_eq!(conn.save_changes_async().await.unwrap(), 1, "after {polls} polls");
+        ended
+    })
+    .await;
+}
+
+/// The entity is detached while a save writes it, at every place where the save waits.
+#[tokio::test]
+async fn detach_while_a_save_runs_drops_no_change_queued_after_it() {
+    at_every_wait(async |polls| {
+        let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+        conn.lock().await.unwrap().execute(TABLES).await.unwrap();
+        conn.lock().await.unwrap().execute("INSERT INTO documents VALUES (2, 'Second', 1), (3, 'Third', 1)").await.unwrap();
+        let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        let mut found = documents.to_list_async().await.unwrap();
+        for document in &mut found {
+            document.title += " again";
+        }
+        documents.update_range(&found[..2]);
+        let mut save = std::pin::pin!(conn.save_changes_async());
+        let ended = cancel_after(polls, save.as_mut()).await;
+        documents.detach(&found[0]);
+        documents.update(&found[2]);
+        if !ended {
+            assert_eq!(save.await.unwrap(), 2, "after {polls} polls");
+        }
+        assert_eq!(conn.pending_changes().len(), 1, "the change queued last still waits, after {polls} polls");
+        assert_eq!(conn.save_changes_async().await.unwrap(), 1, "after {polls} polls");
+        let saved = query!(documents.as_no_tracking().order_by(|d| d.id)).to_list_async().await.unwrap();
+        let saved: Vec<_> = saved.iter().map(|document| (document.title.as_str(), document.version)).collect();
+        assert_eq!(saved, [("Draft again", 2), ("Second again", 2), ("Third again", 2)], "after {polls} polls");
+        ended
+    })
+    .await;
+}
+
+/// The save fails on an entity that was detached while it ran: the next save leaves it out.
+#[tokio::test]
+async fn a_change_detached_while_its_save_fails_is_not_tried_again() {
+    at_every_wait(async |polls| {
+        let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+        conn.lock().await.unwrap().execute(TABLES).await.unwrap();
+        conn.lock().await.unwrap().execute("CREATE UNIQUE INDEX documents_title ON documents (title); INSERT INTO documents VALUES (2, 'Second', 1), (3, 'Third', 1);").await.unwrap();
+        let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        let mut found = documents.to_list_async().await.unwrap();
+        found[1].title = "Taken".into();
+        documents.update(&found[1]);
+        found[0].title = "Taken".into();
+        documents.update(&found[0]);
+        let mut save = std::pin::pin!(conn.save_changes_async());
+        let ended = cancel_after(polls, save.as_mut()).await;
+        documents.detach(&found[0]);
+        if !ended {
+            assert!(save.await.is_err(), "the title is taken, after {polls} polls");
+        }
+        // The other change is from the failed save, so its next one takes its place. One that was
+        // queued since is not, and the next one follows it.
+        found[1].title = "New".into();
+        documents.update(&found[1]);
+        for title in ["Review", "Final"] {
+            found[2].title = title.into();
+            documents.update(&found[2]);
+        }
+        assert_eq!(conn.save_changes_async().await.unwrap(), 3, "after {polls} polls");
+        let saved = query!(documents.as_no_tracking().order_by(|d| d.id)).to_list_async().await.unwrap();
+        let saved: Vec<_> = saved.iter().map(|document| (document.title.as_str(), document.version)).collect();
+        assert_eq!(saved, [("Draft", 1), ("New", 2), ("Final", 3)], "after {polls} polls");
+        ended
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_async_runs_in_a_spawned_task() {
+    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+    conn.lock().await.unwrap().execute(TABLES).await.unwrap();
+    let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn);
+    let mut document = Document { id: 1, title: String::new(), version: 0 };
+    let task = tokio::spawn(async move { documents.reload_async(&mut document).await.map(|found| (found, document)) });
+    assert_eq!(task.await.unwrap().unwrap(), (true, Document { id: 1, title: "Draft".into(), version: 1 }));
+}
+
+/// Several contexts add to one title at once, as requests do. Each of them loads the row again on
+/// a conflict and makes its change again.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_write_is_lost_when_conflicts_are_resolved_with_reload() {
+    let file = seeded();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let conn = SharedConnection::connect(&file.url()).await.unwrap();
+        let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut document = documents.find_async(1).await.unwrap().unwrap();
+            for _ in 0..10 {
+                document.title.push('+');
+                documents.update(&document);
+                while let Err(error) = conn.save_changes_async().await {
+                    assert!(matches!(error, QueryError::RowNotFound { .. }), "{error}");
+                    assert!(documents.reload_async(&mut document).await.unwrap());
+                    document.title.push('+');
+                    documents.update(&document);
+                }
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let db = context(&file);
+    assert_eq!(stored_document(&db), Document { id: 1, title: format!("Draft{}", "+".repeat(40)), version: 41 });
 }

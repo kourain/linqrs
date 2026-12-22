@@ -102,6 +102,17 @@ impl KnownRow {
         })
     }
 
+    /// The row once it was read again with `values`, which replace those known. With the same row
+    /// version, the caller's copies that a save made older are still copies of it. Another version
+    /// is from another writer.
+    fn replaced(&self, values: Vec<Value>, row_version: Option<usize>) -> Self {
+        let mut row = KnownRow::new(values, row_version);
+        if row_version.is_some_and(|position| row.values[position] == self.values[position]) {
+            row.versions = self.versions;
+        }
+        row
+    }
+
     /// Adds the row versions that the caller's copies of this row may have now that a save made
     /// `written` of it, for a rollback that puts this row back. With another first version, the
     /// save wrote a copy of what another writer made of the row, not a copy of this one.
@@ -141,7 +152,6 @@ pub(crate) struct Save {
     pub(crate) returned: Vec<(KeySlot, i64)>,
     /// Whether it writes in a transaction from `begin_transaction`.
     in_transaction: bool,
-    generation: u64,
     _running: Arc<()>,
 }
 
@@ -160,9 +170,9 @@ pub(crate) struct Tracker {
     /// a row is added after the first and starts from what the first leaves, so the queue
     /// always reads as if each change was saved on its own.
     changes: Vec<Change>,
-    /// Changes when the pending changes are discarded, so that a save that ran meanwhile does
-    /// not remove changes queued after the discard.
-    generation: u64,
+    /// How many of the first changes the running save writes. The changes dropped meanwhile no
+    /// longer count, so that the save removes no change that was queued after it started.
+    writing: usize,
     /// How many of the first changes are from a save that failed. The next change of one of
     /// their rows replaces them, so that a save can be retried once an entity is corrected.
     failed: usize,
@@ -194,7 +204,7 @@ impl Tracker {
     /// Forgets the pending changes and every row.
     pub(crate) fn clear(&mut self) {
         self.changes.clear();
-        self.generation += 1;
+        self.writing = 0;
         self.failed = 0;
         self.pending.clear();
         self.rows.clear();
@@ -320,6 +330,58 @@ impl Tracker {
         self.place(change, replaced);
     }
 
+    /// Makes `entity` what the database has, `loaded`, and tracks it as that, like `Reload`: the
+    /// changes of its row leave the queue. Without a row, the context forgets the entity, unless it
+    /// waits to be added. Returns whether there is a row.
+    pub(crate) fn reload<E: EntityValues>(&mut self, entity: &mut E, loaded: Option<E>) -> bool {
+        let row = RowId::of::<E>(&entity.values());
+        let Some(loaded) = loaded else {
+            if let Some(row) = row.filter(|row| !self.is_added(row)) {
+                self.forget(&row);
+            }
+            return false;
+        };
+        *entity = loaded;
+        let values = entity.values();
+        // The database may write the key in another way, in a column that ignores case.
+        let stored = RowId::of::<E>(&values);
+        let known = match stored.as_ref().and_then(|stored| self.rows.get(stored)) {
+            Some(known) => known.replaced(values, E::ROW_VERSION),
+            None => KnownRow::new(values, E::ROW_VERSION),
+        };
+        for row in row.iter().chain(&stored) {
+            self.forget(row);
+        }
+        if let Some(stored) = stored {
+            self.rows.insert(stored, known);
+        }
+        true
+    }
+
+    /// Drops the queued changes of the row of `entity` and stops tracking it, also after the
+    /// rollback of a transaction that wrote it. A save that is running still writes its changes.
+    pub(crate) fn detach<E: EntityValues>(&mut self, entity: &E) {
+        if let Some(row) = RowId::of::<E>(&entity.values()) {
+            self.forget(&row);
+            if let Some(known) = self.before.as_mut().and_then(|before| before.get_mut(&row)) {
+                *known = None;
+            }
+        }
+    }
+
+    /// Drops the queued changes of `row` and what is known of it.
+    fn forget(&mut self, row: &RowId) {
+        if self.pending.contains_key(row) {
+            self.drop_changes(row, 0);
+        }
+        self.rows.remove(row);
+    }
+
+    /// Whether the queue inserts `row`, so that it need not exist yet, like `EntityState.Added`.
+    fn is_added(&self, row: &RowId) -> bool {
+        matches!(self.pending.get(row), Some(Some(_))) && self.last_changes(row).is_some_and(|last| last.inserts)
+    }
+
     /// What is known of the row of an entity with `values`, when the entity may be a copy of it.
     fn original<E: EntityValues>(&self, row: Option<&RowId>, values: &[Value]) -> Option<&KnownRow> {
         self.known(row?).filter(|known| known.is_original_of(values, E::ROW_VERSION))
@@ -372,19 +434,24 @@ impl Tracker {
         self.last_changes(row)
     }
 
-    /// Takes the changes of `row` from `changes.position` on out of the queue.
+    /// Takes `changes`, those of `row`, out of the queue.
     fn take_out(&mut self, row: &RowId, changes: Failed) -> Failed {
-        let (mut position, mut failed) = (0, 0);
-        let count = self.failed;
-        self.changes.retain(|change| {
-            let keep = position < changes.position || !change.writes(row);
-            failed += usize::from(keep && position < count);
-            position += 1;
-            keep
-        });
-        self.failed = failed;
-        self.refresh_pending();
+        self.drop_changes(row, changes.position);
         changes
+    }
+
+    /// Drops the changes of `row` from the one at `first` on.
+    fn drop_changes(&mut self, row: &RowId, first: usize) {
+        let (failed, writing) = (self.failed, self.writing);
+        let mut position = 0;
+        self.changes.retain(|change| {
+            let dropped = position >= first && change.writes(row);
+            self.failed -= usize::from(dropped && position < failed);
+            self.writing -= usize::from(dropped && position < writing);
+            position += 1;
+            !dropped
+        });
+        self.refresh_pending();
     }
 
     // Saving
@@ -394,11 +461,11 @@ impl Tracker {
     pub(crate) fn start_save(&mut self) -> Save {
         let running = Arc::new(());
         self.saving = Arc::downgrade(&running);
+        self.writing = self.changes.len();
         Save {
             changes: self.changes.clone(),
             returned: Vec::new(),
             in_transaction: self.before.is_some(),
-            generation: self.generation,
             _running: running,
         }
     }
@@ -409,10 +476,9 @@ impl Tracker {
         for (slot, value) in save.returned {
             let _ = slot.set(value);
         }
-        if self.generation == save.generation {
-            self.changes.drain(..save.changes.len());
-            self.failed = 0;
-        }
+        self.changes.drain(..self.writing);
+        self.writing = 0;
+        self.failed = 0;
         // A transaction that was dropped while the save ran rolls back what the save wrote.
         let rolled_back = save.in_transaction && self.before.is_none();
         for change in save.changes.iter().filter(|_| !rolled_back) {
@@ -428,9 +494,7 @@ impl Tracker {
     /// find its row, is not as the context knows it, so that loading the entity again tracks it
     /// afresh.
     pub(crate) fn fail_save(&mut self, save: Save, conflict: Option<usize>) {
-        if self.generation == save.generation {
-            self.failed = save.changes.len();
-        }
+        self.failed = self.writing;
         if let Some(row) = conflict.and_then(|position| save.changes[position].row()) {
             self.rows.remove(&row);
             self.refresh_pending();
