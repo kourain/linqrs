@@ -32,6 +32,8 @@ mod change;
 mod entity;
 #[cfg(feature = "sql")]
 mod execute;
+#[cfg(feature = "sql")]
+mod include;
 mod expr;
 pub mod functions;
 mod group;
@@ -76,6 +78,8 @@ pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
 pub use entity::{Entity, EntityValues, KeyValue, QuerySource};
 #[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};
+#[cfg(feature = "sql")]
+pub use include::{IncludeMany, IncludeOne};
 #[cfg(feature = "db-sqlite-async")]
 pub use execute::AsyncStreamExecutor;
 #[cfg(feature = "db-sqlite-async")]

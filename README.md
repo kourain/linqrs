@@ -162,7 +162,7 @@ let totals = query!(User::query()
 // GROUP BY "j0"."name" HAVING COUNT(*) > $3 ORDER BY SUM("j1"."total") DESC
 ```
 
-`Queryable` leaves out the operators that SQL cannot express and that Entity Framework Core does not translate either: `Aggregate`, `AggregateBy`, `Append`, `Prepend`, `Chunk`, `Index`, `SequenceEqual`, `SkipWhile`, `TakeWhile`, `SkipLast`, `TakeLast`, `Zip`, `DistinctBy`, `UnionBy`, `IntersectBy`, `ExceptBy`, a standalone `GroupJoin` and `DefaultIfEmpty`. `Cast` and `OfType` are left out on purpose, and Entity Framework features that need a database connection or change tracking, such as `Include`, `AsNoTracking` or `SaveChanges`, are out of scope.
+`Queryable` leaves out the operators that SQL cannot express and that Entity Framework Core does not translate either: `Aggregate`, `AggregateBy`, `Append`, `Prepend`, `Chunk`, `Index`, `SequenceEqual`, `SkipWhile`, `TakeWhile`, `SkipLast`, `TakeLast`, `Zip`, `DistinctBy`, `UnionBy`, `IntersectBy`, `ExceptBy`, a standalone `GroupJoin` and `DefaultIfEmpty`. `Cast` and `OfType` are left out on purpose. `Include`, `SaveChanges` and the other operators that need a database are described under [Running queries](#running-queries); `AsNoTracking` has no counterpart, since queries never track what they return.
 
 Current limits:
 
@@ -319,6 +319,28 @@ updated.assign_row_version(&mut document);     // the version the database gave 
 | The new row version, set by `SaveChanges` | `let updated = db.document.update(&document)`, then `updated.row_version()` or `updated.assign_row_version(&mut document)` |
 
 A plain entity, not tracked, checks the token it has, as Entity Framework checks a detached entity passed to `Update`. A key cannot be changed through a tracked entity: the update finds the row by the original key and leaves the key as it was. A `NULL` token is compared with `IS NULL`.
+
+### Loading related rows
+
+`include_many` and `include_one` load related rows with their parents, like `Include` with `AsSplitQuery()`: the parents first, with their key, then the related rows of all of them, looked up by key in a second query. There are no navigation properties: the parents come back as tuples with their related rows.
+
+```rust
+let users: Vec<(User, Vec<Order>)> = query!(db.user
+    .where_(|u| u.age >= 18)
+    .include_many(db.order.where_(|o| o.total > 5.0).order_by(|o| o.id), |u| u.id, |o| o.user_id))
+.to_list_async().await?;
+
+let orders: Vec<(Order, Option<User>)> = query!(db.order.include_one(&db.user, |o| o.user_id, |u| u.id)).to_list()?;
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `Include(u => u.Orders)` | `include_many(&db.order, \|u\| u.id, \|o\| o.user_id)`, returning `(User, Vec<Order>)` |
+| `Include(u => u.Orders.Where(...).OrderBy(...))` | `include_many(db.order.where_(...).order_by(...), ...)` |
+| `Include(o => o.User)` | `include_one(&db.user, \|o\| o.user_id, \|u\| u.id)`, returning `(Order, Option<User>)`, or a `left_join` in one query |
+| `AsSplitQuery()` | how both run |
+
+The parents keep their filter, order and paging, and the related rows their own filter and order. The keys are looked up 500 at a time. As with `AsSplitQuery()`, the two queries see the database at different moments unless they run in a transaction. An include runs with `to_list()`, `to_list_async()`, `to_list_on(&connection)` or `to_list_on_async(&pool)`; the async form on an explicit executor takes a pool or a `SharedConnection`, which it uses twice.
 
 ### Streaming rows
 

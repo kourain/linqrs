@@ -31,6 +31,8 @@ const QUERY_METHODS: &[&str] = &[
     "average_async",
     "min_by_async",
     "max_by_async",
+    "include_many",
+    "include_one",
     "execute_update",
     "to_update_sql",
     "execute_update_on",

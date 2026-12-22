@@ -255,7 +255,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
         !self.state.group_by.is_empty()
     }
 
-    fn filtered(&self, condition: Node) -> Queryable<E, R, Unordered, S> {
+    pub(crate) fn filtered(&self, condition: Node) -> Queryable<E, R, Unordered, S> {
         let nest = self.state.is_paged() || self.is_grouped();
         let mut state = self.nested_state(nest);
         state.filter = and(state.filter.take(), Some(condition));
