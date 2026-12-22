@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::row::read_rows;
 use super::{Migration, TableSchema};
-use super::{Added, Assignments, AsyncExecutor, Change, EntityChange, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QuerySource, Queryable, Scalar, SqlQuery, SqlValue, Unordered, Updated};
+use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QueryModel, QuerySource, Queryable, Scalar, Snapshot, SqlQuery, SqlValue, Unordered, Updated};
 
 /// A query over the whole table of `E` that runs on `S`, like `DbSet<E>`. It is a
 /// [`Queryable`], so every operator applies to it, and operators take `&self`, so a table
@@ -46,6 +46,27 @@ pub trait DataSource: Clone {
     /// assert!(std::ptr::eq(source.target(), &connection));
     /// ```
     fn target(&self) -> &Self::Target;
+
+    /// Records the values of entities a query loaded, for a source that tracks them like a
+    /// `DbContext`: a `SharedConnection`. Other sources track nothing.
+    #[doc(hidden)]
+    fn track(&self, snapshots: Vec<Snapshot>) {
+        let _ = snapshots;
+    }
+}
+
+/// Records the entities of `rows` with `source`, unless the query is `as_no_tracking`.
+fn track<'a, R: FromRow + 'a, S: DataSource>(model: &QueryModel, source: &S, rows: impl IntoIterator<Item = &'a R>) {
+    if model.no_tracking {
+        return;
+    }
+    let mut snapshots = Vec::new();
+    for row in rows {
+        row.snapshots(&mut snapshots);
+    }
+    if !snapshots.is_empty() {
+        source.track(snapshots);
+    }
 }
 
 impl<T: ?Sized> DataSource for &T {
@@ -100,7 +121,9 @@ where
     /// let first = query!(users.order_by(|u| u.id)).first().execute()?;
     /// ```
     pub fn to_list(&self) -> Result<Vec<R>, QueryError> {
-        self.to_list_on(self.source().target())
+        let rows = self.to_list_on(self.source().target())?;
+        track(self.model(), self.source(), &rows);
+        Ok(rows)
     }
 
     /// Runs the query on its source and calls `each` with every row as it is read, without
@@ -110,8 +133,11 @@ where
     /// ```ignore
     /// query!(users.order_by(|u| u.id)).for_each(|user| println!("{}", user.name))?;
     /// ```
-    pub fn for_each(&self, each: impl FnMut(R)) -> Result<(), QueryError> {
-        self.for_each_on(self.source().target(), each)
+    pub fn for_each(&self, mut each: impl FnMut(R)) -> Result<(), QueryError> {
+        self.for_each_on(self.source().target(), |row| {
+            track(self.model(), self.source(), [&row]);
+            each(row);
+        })
     }
 }
 
@@ -127,7 +153,9 @@ where
     /// let count = query!(users.where_(|u| u.age >= 18)).count().execute()?;
     /// ```
     pub fn execute(&self) -> Result<T, QueryError> {
-        self.execute_on(self.source().target())
+        let value = self.execute_on(self.source().target())?;
+        track(self.model(), self.source(), [&value]);
+        Ok(value)
     }
 }
 
@@ -151,7 +179,9 @@ where
         let scalar = self.clone();
         async move {
             let rows = scalar.source().target().fetch(query).await?;
-            scalar.decode(rows)
+            let value = scalar.decode(rows)?;
+            track(scalar.model(), scalar.source(), [&value]);
+            Ok(value)
         }
     }
 }
@@ -171,7 +201,16 @@ where
     pub fn to_list_async(&self) -> impl Future<Output = Result<Vec<R>, QueryError>> + use<E, R, O, S> {
         let query = self.to_sql(AsyncExecutor::dialect(&self.source().target()));
         let source = self.source().clone();
-        async move { read_rows(source.target().fetch(query).await?) }
+        let no_tracking = self.model().no_tracking;
+        async move {
+            let rows: Vec<R> = read_rows(source.target().fetch(query).await?)?;
+            if !no_tracking {
+                let mut snapshots = Vec::new();
+                rows.iter().for_each(|row| row.snapshots(&mut snapshots));
+                source.track(snapshots);
+            }
+            Ok(rows)
+        }
     }
 
     /// The first row, like `FirstAsync`. No row is [`QueryError::NoElements`].
@@ -395,6 +434,20 @@ pub trait ChangeQueue: DataSource {
     /// conn.queue(Change::insert(&user));
     /// ```
     fn queue(&self, change: Change);
+
+    /// The values the entity of `table` with `key` had when it was loaded or last saved, when
+    /// the source tracks it.
+    #[doc(hidden)]
+    fn original(&self, table: &'static str, key: &[super::Value]) -> Option<Vec<super::Value>> {
+        let _ = (table, key);
+        None
+    }
+}
+
+/// The key of `entity`, as the change tracker keys it.
+fn key_of<E: EntityValues>(entity: &E) -> Vec<super::Value> {
+    let values = entity.values();
+    E::KEY.iter().map(|&position| values[position].clone()).collect()
 }
 
 impl<E, S> Queryable<E, E, Unordered, S>
@@ -432,19 +485,26 @@ where
         entities.into_iter().map(|entity| self.add(entity)).collect()
     }
 
-    /// Queues an update of the row with `entity`'s key, like `DbSet.Update`: of every column
-    /// for a plain entity, or of the columns that changed for a [`Tracked`](super::Tracked) one,
-    /// which queues nothing when none did. It does not compile for an entity without a key.
-    /// `save_changes` fails with [`QueryError::RowNotFound`] when no row has the key, or when a
-    /// concurrency token or the row version changed meanwhile. The returned [`Updated`]
-    /// receives the new row version.
+    /// Queues an update of the row with `entity`'s key, like `DbSet.Update` and the change
+    /// tracker together. When the context tracks the entity, because a query loaded it or a
+    /// save wrote it, only the columns that changed are written, the row is found by the key
+    /// and concurrency tokens it was loaded with, and nothing is queued when nothing changed.
+    /// Otherwise, as for a query with `as_no_tracking`, every column is written. It does not
+    /// compile for an entity without a key. `save_changes` fails with
+    /// [`QueryError::RowNotFound`] when no row has the key, or when a concurrency token or the
+    /// row version changed meanwhile. The returned [`Updated`] receives the new row version.
     ///
     /// ```ignore
+    /// let mut user = db.user.find(7).execute()?.unwrap();
     /// user.age += 1;
-    /// db.user.update(&user);
+    /// db.user.update(&user);              // UPDATE "users" SET "age" = ? WHERE "id" = ?
+    /// db.save_changes()?;
     /// ```
-    pub fn update<U: EntityChange<E>>(&self, entity: &U) -> Updated<E> {
-        let change = entity.update_change();
+    pub fn update(&self, entity: &E) -> Updated<E> {
+        let change = match self.source().original(E::TABLE, &key_of(entity)) {
+            Some(original) => Change::update_from(&original, entity),
+            None => Some(Change::update(entity)),
+        };
         let updated = Updated::new(change.as_ref());
         if let Some(change) = change {
             self.source().queue(change);
@@ -458,21 +518,28 @@ where
     /// ```ignore
     /// db.user.update_range(&changed_users);
     /// ```
-    pub fn update_range<'a, U: EntityChange<E> + 'a>(&self, entities: impl IntoIterator<Item = &'a U>) -> Vec<Updated<E>> {
+    pub fn update_range<'a>(&self, entities: impl IntoIterator<Item = &'a E>) -> Vec<Updated<E>>
+    where
+        E: 'a,
+    {
         entities.into_iter().map(|entity| self.update(entity)).collect()
     }
 
-    /// Queues a delete of the row with `entity`'s key, like `DbSet.Remove`: the key and
-    /// concurrency tokens it was loaded with for a [`Tracked`](super::Tracked) entity. It does
-    /// not compile for an entity without a key. `save_changes` fails with
+    /// Queues a delete of the row with `entity`'s key, like `DbSet.Remove`. When the context
+    /// tracks the entity, the row is found by the key and concurrency tokens it was loaded with.
+    /// It does not compile for an entity without a key. `save_changes` fails with
     /// [`QueryError::RowNotFound`] when no row has the key, or when a concurrency token or the
     /// row version changed meanwhile.
     ///
     /// ```ignore
     /// db.user.remove(&user);
     /// ```
-    pub fn remove<U: EntityChange<E>>(&self, entity: &U) {
-        self.source().queue(entity.delete_change());
+    pub fn remove(&self, entity: &E) {
+        let change = match self.source().original(E::TABLE, &key_of(entity)) {
+            Some(original) => Change::delete_from::<E>(&original),
+            None => Change::delete(entity),
+        };
+        self.source().queue(change);
     }
 
     /// Queues a delete of every entity, like `DbSet.RemoveRange`.
@@ -480,7 +547,10 @@ where
     /// ```ignore
     /// db.user.remove_range(&old_users);
     /// ```
-    pub fn remove_range<'a, U: EntityChange<E> + 'a>(&self, entities: impl IntoIterator<Item = &'a U>) {
+    pub fn remove_range<'a>(&self, entities: impl IntoIterator<Item = &'a E>)
+    where
+        E: 'a,
+    {
         for entity in entities {
             self.remove(entity);
         }
@@ -882,10 +952,17 @@ where
 
         let query = self.to_sql(AsyncExecutor::dialect(&self.source().target()));
         let source = self.source().clone();
+        let no_tracking = self.model().no_tracking;
         async_stream::try_stream! {
             let mut rows = std::pin::pin!(source.target().fetch_stream(query));
             while let Some(values) = super::execute::next_item(rows.as_mut()).await {
-                yield R::from_row(&mut super::RowReader::new(values?))?;
+                let row = R::from_row(&mut super::RowReader::new(values?))?;
+                if !no_tracking {
+                    let mut snapshots = Vec::new();
+                    row.snapshots(&mut snapshots);
+                    source.track(snapshots);
+                }
+                yield row;
             }
         }
     }

@@ -117,3 +117,39 @@ impl<T, V: SqlValue<T> + ?Sized> SqlValue<T> for &V {
         (**self).to_value()
     }
 }
+
+/// Values that key a map: equal and hashed as they read, with floats compared by their bits so
+/// that every value hashes.
+#[cfg(feature = "dbctx")]
+#[derive(Debug, Clone)]
+pub(crate) struct ValueKey(pub(crate) Vec<Value>);
+
+#[cfg(feature = "dbctx")]
+impl PartialEq for ValueKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(&other.0).all(|pair| match pair {
+                (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
+                (left, right) => left == right,
+            })
+    }
+}
+
+#[cfg(feature = "dbctx")]
+impl Eq for ValueKey {}
+
+#[cfg(feature = "dbctx")]
+impl std::hash::Hash for ValueKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for value in &self.0 {
+            match value {
+                Value::Null => 0u8.hash(state),
+                Value::Bool(flag) => (1u8, flag).hash(state),
+                Value::Int(number) => (2u8, number).hash(state),
+                Value::Float(number) => (3u8, number.to_bits()).hash(state),
+                Value::Text(text) => (4u8, text).hash(state),
+                Value::Blob(bytes) => (5u8, bytes).hash(state),
+            }
+        }
+    }
+}

@@ -133,6 +133,28 @@ impl<E, R, O, S> Queryable<E, R, O, S> {
         Queryable::from_parts(self.state.clone(), source)
     }
 
+    /// The same query, with a context leaving the entities it returns untracked, like
+    /// `AsNoTracking()`: `update` then writes every column, and the concurrency tokens it checks
+    /// are those the entity has. Use it for entities that are only read.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// assert!(User::query().as_no_tracking().model().no_tracking);
+    /// assert!(!User::query().model().no_tracking);
+    /// ```
+    pub fn as_no_tracking(&self) -> Self
+    where
+        S: Clone,
+    {
+        let mut state = self.state.clone();
+        state.no_tracking = true;
+        Queryable::from_parts(state, self.source.clone())
+    }
+
     /// The query with a new state, on the same source.
     fn with_state<R2, O2>(&self, state: QueryModel) -> Queryable<E, R2, O2, S>
     where
@@ -203,10 +225,13 @@ pub(crate) fn nested<E: QuerySource>(state: QueryModel, nest: bool) -> QueryMode
         E::TABLES == 1,
         "a joined query cannot be wrapped in a subquery: call where_, order_by, distinct, select and group_by before skip, take or a group's select"
     );
-    QueryModel::new(Source::Subquery {
+    let no_tracking = state.no_tracking;
+    let mut outer = QueryModel::new(Source::Subquery {
         query: Box::new(state),
         alias: None,
-    })
+    });
+    outer.no_tracking = no_tracking;
+    outer
 }
 
 fn and(left: Option<Node>, right: Option<Node>) -> Option<Node> {
@@ -456,11 +481,13 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     }
 
     fn compound(&self, operator: SetOperator, other: QueryModel) -> Queryable<E, R, Unordered, S> {
-        self.with_state(QueryModel::new(Source::Compound {
+        let mut state = QueryModel::new(Source::Compound {
             operator,
             left: Box::new(self.state.clone()),
             right: Box::new(other),
-        }))
+        });
+        state.no_tracking = self.state.no_tracking;
+        self.with_state(state)
     }
 
     /// The distinct rows of both queries, with `UNION`. Later clauses read the combined
@@ -571,6 +598,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
         });
         state.filter = filter;
         state.ordering = ordering;
+        state.no_tracking = self.state.no_tracking;
         Queryable::from_parts(state, self.source.clone())
     }
 

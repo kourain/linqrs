@@ -68,14 +68,14 @@ pub use dialect::{Dialect, MySql, Postgres, Sqlite};
 #[cfg(feature = "sql")]
 pub use batch::{Batch, BatchItem};
 #[cfg(feature = "dbctx")]
-pub use change::{Added, Change, EntityChange, Tracked, Updated};
+pub use change::{Added, Change, Updated};
 #[cfg(feature = "dbctx")]
 pub use dbctx::{AsyncContext, BlockingContext, ChangeQueue, DataSource, DbContext, Table};
 #[cfg(feature = "dbctx")]
 pub use schema::{Migration, TableSchema};
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
-pub use entity::{Entity, EntityValues, KeyValue, QuerySource};
+pub use entity::{Entity, EntityValues, KeyValue, QuerySource, Snapshot};
 #[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};
 #[cfg(feature = "sql")]

@@ -156,6 +156,10 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
                     #(#field_names: <#field_types as ::linqrs::query::FromRow>::from_row(row)?,)*
                 })
             }
+
+            fn snapshots(&self, out: &mut ::std::vec::Vec<::linqrs::query::Snapshot>) {
+                out.extend(::linqrs::query::Snapshot::of(self));
+            }
         }
 
         impl ::linqrs::query::EntityValues for #ident {

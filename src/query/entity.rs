@@ -236,3 +236,30 @@ macro_rules! impl_key_tuple {
 impl_key_tuple!(K0 V0 0, K1 V1 1);
 impl_key_tuple!(K0 V0 0, K1 V1 1, K2 V2 2);
 impl_key_tuple!(K0 V0 0, K1 V1 1, K2 V2 2, K3 V3 3);
+
+/// The values of an entity as a context loaded or saved it, which `update` and `remove`
+/// compare with, as the change tracker of Entity Framework keeps the original values of a
+/// tracked entity.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub(crate) table: &'static str,
+    pub(crate) key: Vec<super::Value>,
+    pub(crate) values: Vec<super::Value>,
+}
+
+impl Snapshot {
+    /// The snapshot of `entity`, or `None` for an entity without a key, which no context
+    /// tracks, as Entity Framework does not track keyless entities.
+    pub fn of<E: EntityValues>(entity: &E) -> Option<Self> {
+        if E::KEY.is_empty() {
+            return None;
+        }
+        let values = entity.values();
+        Some(Snapshot {
+            table: E::TABLE,
+            key: E::KEY.iter().map(|&position| values[position].clone()).collect(),
+            values,
+        })
+    }
+}

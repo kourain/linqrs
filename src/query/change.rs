@@ -6,11 +6,10 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 
 use super::entity::assert_key;
-use super::{Dialect, EntityValues, SqlQuery, Value};
+use super::{Dialect, EntityValues, Snapshot, SqlQuery, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -36,6 +35,28 @@ pub struct Change {
     /// the new row version of an update, and where it puts the value once `save_changes`
     /// commits.
     returning: Option<(&'static str, KeySlot)>,
+    /// The row as it is once the change is saved, for the change tracker.
+    saved: Option<SavedRow>,
+}
+
+/// A row as a saved change leaves it, for the change tracker: the values written, the positions of
+/// the key, and those of the values the database generated.
+#[derive(Debug, Clone, PartialEq)]
+struct SavedRow {
+    table: &'static str,
+    values: Vec<Value>,
+    key: &'static [usize],
+    /// The position the returned value goes to: the generated key or the row version.
+    returned: Option<usize>,
+    deleted: bool,
+}
+
+/// What the change tracker does with a saved change.
+pub(crate) enum AfterSave {
+    /// Track the row with these values.
+    Track(Snapshot),
+    /// Stop tracking the row of a delete.
+    Forget { table: &'static str, key: Vec<Value> },
 }
 
 /// Where `save_changes` puts a value the database generated: the key of an insert or the row
@@ -77,6 +98,13 @@ impl Change {
                 [position] => Some((E::COLUMNS[*position], KeySlot::default())),
                 _ => None,
             },
+            saved: Some(SavedRow {
+                table: E::TABLE,
+                values: entity.values(),
+                key: E::KEY,
+                returned: E::GENERATED.first().copied(),
+                deleted: false,
+            }),
         }
     }
 
@@ -102,10 +130,10 @@ impl Change {
         Self::update_columns::<E>(&values, &values, &changed)
     }
 
-    /// Updates the columns of `tracked` that changed since it was loaded, finding its row by
-    /// the key and concurrency tokens it was loaded with, as Entity Framework updates a
-    /// tracked entity. `None` when nothing changed. It does not compile for an entity without
-    /// a key.
+    /// Updates the columns of `entity` whose value differs from `original`, the values it
+    /// had when it was loaded, finding its row by the original key and concurrency tokens, as
+    /// Entity Framework updates a tracked entity. `None` when nothing changed. Tables call it
+    /// with the values their context tracks. It does not compile for an entity without a key.
     ///
     /// ```no_run
     /// # use linqrs::query;
@@ -113,21 +141,23 @@ impl Change {
     /// # #[derive(Entity)]
     /// # #[entity(table = "users")]
     /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
-    /// use linqrs::query::{Change, Sqlite, Tracked};
+    /// use linqrs::query::{Change, EntityValues, Sqlite};
     ///
-    /// let mut eve = Tracked::new(User { id: 7, name: "Eve".into(), age: 26, email: None });
-    /// assert!(Change::update_tracked(&eve).is_none());
+    /// let mut eve = User { id: 7, name: "Eve".into(), age: 26, email: None };
+    /// let original = eve.values();
+    /// assert!(Change::update_from(&original, &eve).is_none());
     /// eve.age = 27;
-    /// let change = Change::update_tracked(&eve).unwrap();
+    /// let change = Change::update_from(&original, &eve).unwrap();
     /// assert_eq!(change.to_sql(&Sqlite).sql, r#"UPDATE "users" SET "age" = ? WHERE "id" = ?"#);
     /// ```
-    pub fn update_tracked<E: EntityValues>(tracked: &Tracked<E>) -> Option<Self> {
+    pub fn update_from<E: EntityValues>(original: &[Value], entity: &E) -> Option<Self> {
         const { assert_key::<E>() };
-        let changed = tracked.changed_positions();
+        let current = entity.values();
+        let changed: Vec<usize> = (0..E::COLUMNS.len()).filter(|&position| original.get(position) != current.get(position)).collect();
         if changed.is_empty() {
             return None;
         }
-        Some(Self::update_columns::<E>(&tracked.original, &tracked.entity.values(), &changed))
+        Some(Self::update_columns::<E>(original, &current, &changed))
     }
 
     /// The update of the `changed` columns to their `current` values, for the row whose key
@@ -151,6 +181,13 @@ impl Change {
             increment: row_version,
             conditions: Self::conditions::<E>(original),
             returning: row_version.map(|column| (column, KeySlot::default())),
+            saved: Some(SavedRow {
+                table: E::TABLE,
+                values: current.to_vec(),
+                key: E::KEY,
+                returned: E::ROW_VERSION,
+                deleted: false,
+            }),
         }
     }
 
@@ -173,15 +210,16 @@ impl Change {
         Self::delete_row::<E>(&entity.values())
     }
 
-    /// Deletes the row `tracked` was loaded from, by its original key and concurrency
-    /// tokens. It does not compile for an entity without a key.
+    /// Deletes the row of an entity that had the `original` values when it was loaded, by
+    /// its original key and concurrency tokens. Tables call it with the values their context
+    /// tracks. It does not compile for an entity without a key.
     ///
     /// ```ignore
-    /// let change = Change::delete_tracked(&tracked_user);
+    /// let change = Change::delete_from::<User>(&original);
     /// ```
-    pub fn delete_tracked<E: EntityValues>(tracked: &Tracked<E>) -> Self {
+    pub fn delete_from<E: EntityValues>(original: &[Value]) -> Self {
         const { assert_key::<E>() };
-        Self::delete_row::<E>(&tracked.original)
+        Self::delete_row::<E>(original)
     }
 
     fn delete_row<E: EntityValues>(original: &[Value]) -> Self {
@@ -192,6 +230,13 @@ impl Change {
             increment: None,
             conditions: Self::conditions::<E>(original),
             returning: None,
+            saved: Some(SavedRow {
+                table: E::TABLE,
+                values: original.to_vec(),
+                key: E::KEY,
+                returned: None,
+                deleted: true,
+            }),
         }
     }
 
@@ -224,6 +269,23 @@ impl Change {
     /// as `DbUpdateConcurrencyException` does in Entity Framework.
     pub(crate) fn needs_row(&self) -> bool {
         self.kind != Kind::Insert
+    }
+
+    /// What the change tracker does once the change is saved: track the row with the values
+    /// written, completed with the key or row version the database returned, or forget the
+    /// row of a delete. `None` for an entity without a key, which is not tracked.
+    pub(crate) fn after_save(&self) -> Option<AfterSave> {
+        let saved = self.saved.as_ref().filter(|saved| !saved.key.is_empty())?;
+        let mut values = saved.values.clone();
+        if let (Some(position), Some(returned)) = (saved.returned, self.returning_slot().and_then(|slot| slot.get())) {
+            values[position] = Value::Int(*returned);
+        }
+        let key = saved.key.iter().map(|&position| values[position].clone()).collect();
+        Some(if saved.deleted {
+            AfterSave::Forget { table: saved.table, key }
+        } else {
+            AfterSave::Track(Snapshot { table: saved.table, key, values })
+        })
     }
 
     /// Where the statement puts the value it reads back with `RETURNING`: the generated key
@@ -396,8 +458,9 @@ impl<E: EntityValues> Updated<E> {
         self.version.as_ref().and_then(|slot| slot.get().copied())
     }
 
-    /// Writes the new row version into `entity`, a plain or a [`Tracked`] one, so that it can
-    /// be updated again. It returns whether there was a version to write.
+    /// Writes the new row version into `entity`. A context that tracks the entity already
+    /// checks the new version on the next update, so this only keeps `entity` itself up to
+    /// date. It returns whether there was a version to write.
     ///
     /// ```ignore
     /// conn.save_changes()?;
@@ -417,163 +480,5 @@ impl<E: EntityValues> Updated<E> {
 impl<E> fmt::Debug for Updated<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Updated").field("row_version", &self.version.as_ref().and_then(|slot| slot.get())).finish()
-    }
-}
-
-/// An entity with the values it was loaded with, as the change tracker of Entity Framework
-/// keeps them. It dereferences to the entity, so its fields are changed as usual; `update`
-/// then writes only the columns that changed, and `update` and `remove` find the row by the
-/// key and concurrency tokens it was loaded with.
-///
-/// ```ignore
-/// let mut user = Tracked::new(db.user.find_async(7).await?.unwrap());
-/// user.age += 1;
-/// db.user.update(&user);              // UPDATE "users" SET "age" = ? WHERE "id" = ?
-/// db.save_changes_async().await?;
-/// user.accept_changes();
-/// ```
-#[derive(Clone)]
-pub struct Tracked<E> {
-    entity: E,
-    original: Vec<Value>,
-}
-
-impl<E: EntityValues> Tracked<E> {
-    /// Starts tracking `entity`: its current values become the original ones.
-    ///
-    /// ```ignore
-    /// let user = Tracked::new(loaded_user);
-    /// assert!(!user.is_modified());
-    /// ```
-    pub fn new(entity: E) -> Self {
-        let original = entity.values();
-        Tracked { entity, original }
-    }
-
-    fn changed_positions(&self) -> Vec<usize> {
-        self.entity
-            .values()
-            .iter()
-            .zip(&self.original)
-            .enumerate()
-            .filter(|(_, (current, original))| current != original)
-            .map(|(position, _)| position)
-            .collect()
-    }
-
-    /// The columns whose value changed since the entity was loaded, like the modified
-    /// properties of an `EntityEntry`.
-    ///
-    /// ```ignore
-    /// user.age += 1;
-    /// assert_eq!(user.modified_columns(), ["age"]);
-    /// ```
-    pub fn modified_columns(&self) -> Vec<&'static str> {
-        self.changed_positions().into_iter().map(|position| E::COLUMNS[position]).collect()
-    }
-
-    /// Whether a column changed since the entity was loaded.
-    ///
-    /// ```ignore
-    /// user.age += 1;
-    /// assert!(user.is_modified());
-    /// ```
-    pub fn is_modified(&self) -> bool {
-        !self.changed_positions().is_empty()
-    }
-
-    /// The values the entity was loaded with, in the order of its columns.
-    ///
-    /// ```ignore
-    /// let original_age = &user.original_values()[2];
-    /// ```
-    pub fn original_values(&self) -> &[Value] {
-        &self.original
-    }
-
-    /// Makes the current values the original ones, as `AcceptAllChanges` does after
-    /// `SaveChanges`. Call it once the update is saved.
-    ///
-    /// ```ignore
-    /// db.save_changes()?;
-    /// user.accept_changes();
-    /// assert!(!user.is_modified());
-    /// ```
-    pub fn accept_changes(&mut self) {
-        self.original = self.entity.values();
-    }
-
-    /// The entity, no longer tracked.
-    ///
-    /// ```ignore
-    /// let user: User = tracked.into_inner();
-    /// ```
-    pub fn into_inner(self) -> E {
-        self.entity
-    }
-}
-
-impl<E: EntityValues> From<E> for Tracked<E> {
-    fn from(entity: E) -> Self {
-        Tracked::new(entity)
-    }
-}
-
-impl<E> Deref for Tracked<E> {
-    type Target = E;
-
-    fn deref(&self) -> &E {
-        &self.entity
-    }
-}
-
-impl<E> DerefMut for Tracked<E> {
-    fn deref_mut(&mut self) -> &mut E {
-        &mut self.entity
-    }
-}
-
-impl<E: fmt::Debug> fmt::Debug for Tracked<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Tracked").field("entity", &self.entity).field("original", &self.original).finish()
-    }
-}
-
-/// An entity that `update` and `remove` take: the entity itself, which updates every column,
-/// or a [`Tracked`] one, which updates the columns that changed and finds its row by the values
-/// it was loaded with.
-pub trait EntityChange<E: EntityValues> {
-    /// The update of the entity, or `None` when there is nothing to write.
-    ///
-    /// ```ignore
-    /// let change = user.update_change();
-    /// ```
-    fn update_change(&self) -> Option<Change>;
-
-    /// The delete of the entity's row.
-    ///
-    /// ```ignore
-    /// let change = user.delete_change();
-    /// ```
-    fn delete_change(&self) -> Change;
-}
-
-impl<E: EntityValues> EntityChange<E> for E {
-    fn update_change(&self) -> Option<Change> {
-        Some(Change::update(self))
-    }
-
-    fn delete_change(&self) -> Change {
-        Change::delete(self)
-    }
-}
-
-impl<E: EntityValues> EntityChange<E> for Tracked<E> {
-    fn update_change(&self) -> Option<Change> {
-        Change::update_tracked(self)
-    }
-
-    fn delete_change(&self) -> Change {
-        Change::delete_tracked(self)
     }
 }

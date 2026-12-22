@@ -8,7 +8,10 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{Change, DataSource};
+use std::collections::HashMap;
+
+use super::value::ValueKey;
+use super::{Change, DataSource, Snapshot, Value};
 
 mod sealed {
     pub trait Sealed {}
@@ -69,6 +72,9 @@ pub struct SharedConnection<C: SharedDriver> {
 struct Inner<C: SharedDriver> {
     connection: C::Cell,
     pending: Mutex<Pending>,
+    /// The original values of the entities the connection loaded or saved, by table and key,
+    /// like the change tracker of a `DbContext`.
+    tracked: Mutex<HashMap<(&'static str, ValueKey), Vec<Value>>>,
     /// Statements to run before the next use of the connection: the rollbacks of the
     /// transactions and savepoints of async operations that were cancelled, since `Drop`
     /// cannot wait for the database.
@@ -88,7 +94,7 @@ struct Pending {
 }
 
 /// The changes a save is about to write, and the queue they came from.
-pub(crate) struct Snapshot {
+pub(crate) struct Queued {
     pub(crate) changes: Vec<Change>,
     generation: u64,
 }
@@ -120,6 +126,7 @@ impl<C: SharedDriver> SharedConnection<C> {
             inner: Arc::new(Inner {
                 connection,
                 pending: Mutex::new(Pending::default()),
+                tracked: Mutex::new(HashMap::new()),
                 #[cfg(feature = "db-sqlite-async")]
                 deferred: Mutex::new(Vec::new()),
                 #[cfg(feature = "db-sqlite-async")]
@@ -203,13 +210,60 @@ impl<C: SharedDriver> SharedConnection<C> {
         let mut pending = self.pending();
         pending.changes.clear();
         pending.generation += 1;
+        drop(pending);
+        lock(&self.inner.tracked).clear();
+    }
+
+    /// The number of entities the connection tracks: those it loaded without `as_no_tracking`
+    /// and those it saved, like the entries of `ChangeTracker`.
+    ///
+    /// ```ignore
+    /// let user = db.user.find(1).execute()?;
+    /// assert_eq!(conn.tracked_count(), 1);
+    /// ```
+    pub fn tracked_count(&self) -> usize {
+        lock(&self.inner.tracked).len()
+    }
+
+    /// Records the values of loaded entities as their original values. An entity tracked
+    /// already keeps the values it was first loaded or last saved with, as Entity Framework
+    /// keeps a tracked entity when a query returns it again, so that its concurrency tokens
+    /// are still checked against them.
+    pub(crate) fn track_snapshots(&self, snapshots: Vec<Snapshot>) {
+        let mut tracked = lock(&self.inner.tracked);
+        for snapshot in snapshots {
+            tracked.entry((snapshot.table, ValueKey(snapshot.key))).or_insert(snapshot.values);
+        }
+    }
+
+    /// The original values of the entity of `table` with `key`, when the connection tracks it.
+    pub(crate) fn original_values(&self, table: &'static str, key: &[Value]) -> Option<Vec<Value>> {
+        lock(&self.inner.tracked).get(&(table, ValueKey(key.to_vec()))).cloned()
+    }
+
+    /// Brings the tracked values up to date with changes that were saved: an insert or update
+    /// tracks what it wrote, with the key or row version the database gave it, and a delete
+    /// stops tracking the row.
+    pub(crate) fn track_saved(&self, changes: &[Change]) {
+        let mut tracked = lock(&self.inner.tracked);
+        for change in changes {
+            match change.after_save() {
+                Some(super::change::AfterSave::Track(snapshot)) => {
+                    tracked.insert((snapshot.table, ValueKey(snapshot.key)), snapshot.values);
+                }
+                Some(super::change::AfterSave::Forget { table, key }) => {
+                    tracked.remove(&(table, ValueKey(key)));
+                }
+                None => {}
+            }
+        }
     }
 
     /// The changes to write. A save takes it while it holds the connection, so that two
     /// saves never write the same change.
-    pub(crate) fn snapshot(&self) -> Snapshot {
+    pub(crate) fn snapshot(&self) -> Queued {
         let pending = self.pending();
-        Snapshot {
+        Queued {
             changes: pending.changes.clone(),
             generation: pending.generation,
         }
@@ -217,7 +271,7 @@ impl<C: SharedDriver> SharedConnection<C> {
 
     /// Removes the changes of `snapshot` from the queue, once they are written. Changes
     /// queued meanwhile stay queued.
-    pub(crate) fn take_saved(&self, snapshot: &Snapshot) {
+    pub(crate) fn take_saved(&self, snapshot: &Queued) {
         let mut pending = self.pending();
         if pending.generation == snapshot.generation {
             let count = snapshot.changes.len().min(pending.changes.len());
@@ -228,7 +282,7 @@ impl<C: SharedDriver> SharedConnection<C> {
     /// Puts the changes of `snapshot` back in front of the queue, when writing them failed
     /// after [`take_saved`](Self::take_saved).
     #[cfg(feature = "db-sqlite-async")]
-    pub(crate) fn restore(&self, snapshot: &Snapshot) {
+    pub(crate) fn restore(&self, snapshot: &Queued) {
         let mut pending = self.pending();
         if pending.generation == snapshot.generation {
             pending.changes.splice(0..0, snapshot.changes.iter().cloned());
@@ -259,11 +313,19 @@ impl<C: SharedDriver> DataSource for SharedConnection<C> {
     fn target(&self) -> &Self {
         self
     }
+
+    fn track(&self, snapshots: Vec<Snapshot>) {
+        self.track_snapshots(snapshots);
+    }
 }
 
 impl<C: SharedDriver> super::ChangeQueue for SharedConnection<C> {
     fn queue(&self, change: Change) {
         SharedConnection::queue(self, change);
+    }
+
+    fn original(&self, table: &'static str, key: &[Value]) -> Option<Vec<Value>> {
+        self.original_values(table, key)
     }
 }
 

@@ -274,6 +274,13 @@ pub trait FromRow: Sized {
     fn from_found_row(row: &mut RowReader) -> Result<Self, QueryError> {
         Self::from_row(row)
     }
+
+    /// Adds the snapshots of the entities in the row, for a context that tracks them: one for
+    /// an entity, one for each entity of a tuple, none for other values.
+    #[doc(hidden)]
+    fn snapshots(&self, out: &mut Vec<super::Snapshot>) {
+        let _ = out;
+    }
 }
 
 impl<T: FromValue> FromRow for T {
@@ -306,6 +313,12 @@ impl<T: FromRow> FromRow for Option<T> {
     fn from_found_row(row: &mut RowReader) -> Result<Self, QueryError> {
         T::from_row(row).map(Some)
     }
+
+    fn snapshots(&self, out: &mut Vec<super::Snapshot>) {
+        if let Some(value) = self {
+            value.snapshots(out);
+        }
+    }
 }
 
 macro_rules! impl_tuple {
@@ -315,6 +328,12 @@ macro_rules! impl_tuple {
 
             fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
                 Ok(($($name::from_row(row)?,)+))
+            }
+
+            #[allow(non_snake_case)]
+            fn snapshots(&self, out: &mut Vec<super::Snapshot>) {
+                let ($($name,)+) = self;
+                $($name.snapshots(out);)+
             }
         }
     };

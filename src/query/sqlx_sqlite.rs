@@ -368,6 +368,7 @@ mod shared {
             for (slot, key) in keys {
                 let _ = slot.set(key);
             }
+            self.track_saved(&snapshot.changes);
             Ok(written)
         }
 

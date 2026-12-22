@@ -18,6 +18,9 @@ pub struct QueryModel {
     pub distinct: bool,
     pub skip: Option<u64>,
     pub take: Option<u64>,
+    /// Whether a context leaves the entities the query returns untracked, set by
+    /// `as_no_tracking`. Translators ignore it.
+    pub no_tracking: bool,
 }
 
 impl QueryModel {
@@ -32,6 +35,7 @@ impl QueryModel {
             distinct: false,
             skip: None,
             take: None,
+            no_tracking: false,
         }
     }
 

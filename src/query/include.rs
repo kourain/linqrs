@@ -292,8 +292,24 @@ impl<P: FromRow, C: Entity + FromRow, S> IncludeOne<P, C, S> {
 
 #[cfg(feature = "dbctx")]
 mod bound {
-    use super::{IncludeMany, IncludeOne, first};
+    use super::{IncludeMany, IncludeOne, Plan, first};
     use crate::query::{AsyncExecutor, DataSource, Entity, Executor, FromRow, QueryError};
+
+    /// Records the parents and their related entities with the source, unless the include
+    /// is `as_no_tracking`.
+    fn track_loaded<P: FromRow, C: FromRow, S: DataSource>(plan: &Plan, source: &S, loaded: &[(P, Vec<C>)]) {
+        if plan.parents.no_tracking {
+            return;
+        }
+        let mut snapshots = Vec::new();
+        for (parent, related) in loaded {
+            parent.snapshots(&mut snapshots);
+            related.iter().for_each(|row| row.snapshots(&mut snapshots));
+        }
+        if !snapshots.is_empty() {
+            source.track(snapshots);
+        }
+    }
 
     impl<P: FromRow, C: Entity + FromRow, S> IncludeMany<P, C, S>
     where
@@ -306,7 +322,9 @@ mod bound {
         /// let users = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id)).to_list()?;
         /// ```
         pub fn to_list(&self) -> Result<Vec<(P, Vec<C>)>, QueryError> {
-            self.plan.load(self.source.target())
+            let loaded = self.plan.load(self.source.target())?;
+            track_loaded(&self.plan, &self.source, &loaded);
+            Ok(loaded)
         }
     }
 
@@ -322,7 +340,9 @@ mod bound {
         /// let users = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id)).to_list_async().await?;
         /// ```
         pub async fn to_list_async(&self) -> Result<Vec<(P, Vec<C>)>, QueryError> {
-            self.plan.load_async(self.source.target()).await
+            let loaded = self.plan.load_async(self.source.target()).await?;
+            track_loaded(&self.plan, &self.source, &loaded);
+            Ok(loaded)
         }
     }
 
@@ -337,7 +357,9 @@ mod bound {
         /// let orders = query!(db.order.include_one(&db.user, |o| o.user_id, |u| u.id)).to_list()?;
         /// ```
         pub fn to_list(&self) -> Result<Vec<(P, Option<C>)>, QueryError> {
-            self.plan.load(self.source.target()).map(first)
+            let loaded = self.plan.load(self.source.target())?;
+            track_loaded(&self.plan, &self.source, &loaded);
+            Ok(first(loaded))
         }
     }
 
@@ -352,7 +374,9 @@ mod bound {
         /// let orders = query!(db.order.include_one(&db.user, |o| o.user_id, |u| u.id)).to_list_async().await?;
         /// ```
         pub async fn to_list_async(&self) -> Result<Vec<(P, Option<C>)>, QueryError> {
-            self.plan.load_async(self.source.target()).await.map(first)
+            let loaded = self.plan.load_async(self.source.target()).await?;
+            track_loaded(&self.plan, &self.source, &loaded);
+            Ok(first(loaded))
         }
     }
 }
