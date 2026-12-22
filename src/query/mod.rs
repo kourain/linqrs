@@ -44,6 +44,8 @@ mod batch;
 mod queryable;
 mod row;
 #[cfg(feature = "dbctx")]
+mod schema;
+#[cfg(feature = "dbctx")]
 mod shared;
 #[cfg(feature = "sea-query")]
 mod sea;
@@ -67,6 +69,8 @@ pub use batch::{Batch, BatchItem};
 pub use change::{Added, Change, EntityChange, Tracked, Updated};
 #[cfg(feature = "dbctx")]
 pub use dbctx::{AsyncContext, BlockingContext, ChangeQueue, DataSource, DbContext, Table};
+#[cfg(feature = "dbctx")]
+pub use schema::{Migration, TableSchema};
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
 pub use entity::{Entity, EntityValues, KeyValue, QuerySource};

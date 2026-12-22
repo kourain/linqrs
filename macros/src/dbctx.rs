@@ -6,6 +6,11 @@ use syn::{Data, DeriveInput, Fields, GenericArgument, PathArguments, Type};
 /// The source type of a `Table<E, S>` or `Queryable<E, R, O, S>` field, or `None` for a field
 /// of another type.
 fn table_source(ty: &Type) -> Option<&Type> {
+    table_types(ty).map(|(_, source)| source)
+}
+
+/// The entity and source types of a `Table<E, S>` or `Queryable<E, R, O, S>` field.
+fn table_types(ty: &Type) -> Option<(&Type, &Type)> {
     let Type::Path(path) = ty else {
         return None;
     };
@@ -22,7 +27,7 @@ fn table_source(ty: &Type) -> Option<&Type> {
         })
         .collect();
     match (segment.ident.to_string().as_str(), types.as_slice()) {
-        ("Table", [_, source]) | ("Queryable", [_, _, _, source]) => Some(source),
+        ("Table", [entity, source]) | ("Queryable", [entity, _, _, source]) => Some((entity, source)),
         _ => None,
     }
 }
@@ -80,6 +85,8 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         }
     });
     let inits: Vec<TokenStream> = inits.collect();
+    let entities: Vec<&Type> = fields.iter().filter_map(|field| table_types(&field.ty).map(|(entity, _)| entity)).collect();
+
     let source_expr = match source_field {
         Some(field) => quote!(&self.#field),
         None => quote!(self.#first_table.source()),
@@ -103,6 +110,10 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
             fn source(&self) -> &#source {
                 #source_expr
+            }
+
+            fn tables() -> ::std::vec::Vec<::linqrs::query::TableSchema> {
+                ::std::vec![#(::linqrs::query::TableSchema::of::<#entities>()),*]
             }
         }
     })

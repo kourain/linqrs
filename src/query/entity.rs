@@ -139,6 +139,12 @@ pub trait EntityValues: Entity {
     /// integer the database increases with every update, like `[Timestamp]`.
     const ROW_VERSION: Option<usize> = None;
 
+    /// The SQLite type of each column and whether it can be `NULL`, in the order of
+    /// [`COLUMNS`](Entity::COLUMNS), for `ensure_created`: `INTEGER` for integers and `bool`,
+    /// `REAL`, `TEXT` for text, dates, times, GUIDs and decimals, `BLOB` for `Vec<u8>`, and
+    /// nullable for an `Option`. `#[entity(sql_type = "...")]` sets it for a field.
+    const COLUMN_TYPES: &'static [(&'static str, bool)] = &[];
+
     /// The value of every column, in the order of [`COLUMNS`](Entity::COLUMNS).
     ///
     /// ```no_run

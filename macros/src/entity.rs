@@ -32,6 +32,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let mut marked_keys = Vec::new();
     let mut tokens = Vec::new();
     let mut row_version = None;
+    let mut column_types = Vec::new();
     let mut id_field = None;
     let mut type_id_field = None;
     // `UserId` for a `User` in Entity Framework, `user_id` here.
@@ -60,6 +61,9 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         } else if name.unraw() == type_id {
             type_id_field = Some(position);
         }
+        let (sql_type, nullable) = column_type(&field.ty);
+        let sql_type = attributes.sql_type.clone().unwrap_or_else(|| sql_type.to_owned());
+        column_types.push(quote!((#sql_type, #nullable)));
         let field_vis = &field.vis;
         let ty = &field.ty;
         handle_fields.push(quote!(#field_vis #name: ::linqrs::query::Column<#ty>));
@@ -160,6 +164,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             const GENERATED: &'static [usize] = &[#(#generated),*];
             const CONCURRENCY_TOKENS: &'static [usize] = &[#(#tokens),*];
             const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
+            const COLUMN_TYPES: &'static [(&'static str, bool)] = &[#(#column_types),*];
 
             fn values(&self) -> ::std::vec::Vec<::linqrs::query::Value> {
                 ::std::vec![#(<#field_types as ::linqrs::query::SqlValue<#field_types>>::to_value(&self.#field_names)),*]
@@ -179,6 +184,7 @@ struct FieldAttributes {
     key: bool,
     concurrency_token: bool,
     row_version: bool,
+    sql_type: Option<String>,
 }
 
 fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
@@ -197,8 +203,11 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
             } else if meta.path.is_ident("row_version") {
                 found.row_version = true;
                 Ok(())
+            } else if meta.path.is_ident("sql_type") {
+                found.sql_type = Some(meta.value()?.parse::<LitStr>()?.value());
+                Ok(())
             } else {
-                Err(meta.error("expected `column = \"...\"`, `key`, `concurrency_token` or `row_version`"))
+                Err(meta.error("expected `column = \"...\"`, `key`, `concurrency_token`, `row_version` or `sql_type = \"...\"`"))
             }
         })?;
     }
@@ -219,6 +228,32 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<Option<String>> {
         })?;
     }
     Ok(found)
+}
+
+/// The SQLite type of a column of type `ty`, and whether it can be `NULL`, as Entity Framework
+/// maps CLR types on SQLite. A type it does not know gets no declared type, which SQLite accepts.
+fn column_type(ty: &Type) -> (&'static str, bool) {
+    let Type::Path(path) = ty else {
+        return ("", false);
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return ("", false);
+    };
+    let argument = match &segment.arguments {
+        syn::PathArguments::AngleBracketed(arguments) => arguments.args.iter().find_map(|argument| match argument {
+            syn::GenericArgument::Type(ty) => Some(ty),
+            _ => None,
+        }),
+        _ => None,
+    };
+    match (segment.ident.to_string().as_str(), argument) {
+        ("Option", Some(inner)) => (column_type(inner).0, true),
+        ("Vec", Some(Type::Path(inner))) if inner.path.is_ident("u8") => ("BLOB", false),
+        ("i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "bool", _) => ("INTEGER", false),
+        ("f32" | "f64", _) => ("REAL", false),
+        ("String" | "NaiveDateTime" | "NaiveDate" | "NaiveTime" | "DateTime" | "Uuid" | "Decimal", _) => ("TEXT", false),
+        _ => ("", false),
+    }
 }
 
 /// Whether `ty` is written as a primitive integer type, such as `i64`.

@@ -136,8 +136,9 @@ mod shared {
 
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::execute::rows;
+    use crate::query::schema::{APPLIED, HISTORY, RECORD};
     use crate::query::shared::Sealed;
-    use crate::query::{AsyncContext, AsyncExecutor, AsyncStreamExecutor, Batch, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
+    use crate::query::{AsyncContext, AsyncExecutor, AsyncStreamExecutor, Batch, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
 
     /// A connection of its own, or one borrowed from a pool and given back when the last
     /// clone of the [`SharedConnection`] is dropped.
@@ -407,6 +408,64 @@ mod shared {
         }
     }
 
+    async fn applied(connection: &mut SqliteConnection) -> Result<Vec<String>, QueryError> {
+        sqlx::query_scalar(APPLIED).fetch_all(connection).await.map_err(QueryError::database)
+    }
+
+    impl SharedConnection<SqliteConnection> {
+        /// The ids of the migrations `migrate_async` applied, in the order it applied them, like
+        /// `GetAppliedMigrationsAsync()`.
+        ///
+        /// ```ignore
+        /// let applied = conn.applied_migrations_async().await?;
+        /// ```
+        pub async fn applied_migrations_async(&self) -> Result<Vec<String>, QueryError> {
+            let mut connection = self.lock().await?;
+            run(&mut connection, HISTORY).await?;
+            applied(&mut connection).await
+        }
+
+        /// Applies the migrations that were not applied yet, in their order, and returns their
+        /// ids, like `Database.MigrateAsync()`. Each runs in its own savepoint with the record
+        /// of it in `__linqrs_migrations`: one that fails or is cancelled is rolled back, the
+        /// ones before it stay applied, and the error is [`QueryError::Migration`].
+        ///
+        /// ```ignore
+        /// let ran = conn.migrate_async(MIGRATIONS).await?;
+        /// ```
+        pub async fn migrate_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+            let mut connection = self.lock().await?;
+            run(&mut connection, HISTORY).await?;
+            let applied = applied(&mut connection).await?;
+            let mut ran = Vec::new();
+            for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
+                let failed = |source| QueryError::Migration {
+                    id: migration.id().to_owned(),
+                    source: Box::new(source),
+                };
+                let cleanup = Cleanup::new(self, &["ROLLBACK TO linqrs_migration", "RELEASE linqrs_migration"]);
+                run(&mut connection, "SAVEPOINT linqrs_migration").await?;
+                let mut result = sqlx::raw_sql(migration.sql()).execute(&mut *connection).await.map(drop).map_err(QueryError::database);
+                if result.is_ok() {
+                    result = sqlx::query(RECORD).bind(migration.id()).execute(&mut *connection).await.map(drop).map_err(QueryError::database);
+                }
+                if result.is_ok() {
+                    result = run(&mut connection, "RELEASE linqrs_migration").await;
+                }
+                if let Err(error) = result {
+                    // Nothing of the migration stays, as if it never ran.
+                    let _ = run(&mut connection, "ROLLBACK TO linqrs_migration").await;
+                    let _ = run(&mut connection, "RELEASE linqrs_migration").await;
+                    cleanup.disarm();
+                    return Err(failed(error));
+                }
+                cleanup.disarm();
+                ran.push(migration.id());
+            }
+            Ok(ran)
+        }
+    }
+
     impl AsyncContext for SharedConnection<SqliteConnection> {
         type Transaction = SharedTransaction<SqliteConnection>;
 
@@ -416,6 +475,14 @@ mod shared {
 
         async fn begin_async(&self) -> Result<SharedTransaction<SqliteConnection>, QueryError> {
             self.begin_transaction_async().await
+        }
+
+        async fn migrate_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+            SharedConnection::migrate_async(self, migrations).await
+        }
+
+        async fn applied_async(&self) -> Result<Vec<String>, QueryError> {
+            self.applied_migrations_async().await
         }
     }
 

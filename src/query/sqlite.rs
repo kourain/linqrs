@@ -121,8 +121,9 @@ mod shared {
     use rusqlite::Connection;
 
     use super::{each_row, execute, fetch};
+    use crate::query::schema::{APPLIED, HISTORY, RECORD};
     use crate::query::shared::Sealed;
-    use crate::query::{Batch, BlockingContext, Executor, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
+    use crate::query::{Batch, BlockingContext, Migration, Executor, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
 
     impl Sealed for Connection {}
 
@@ -256,6 +257,57 @@ mod shared {
         }
     }
 
+    /// The ids of the applied migrations, in the order they were applied.
+    fn applied(connection: &Connection) -> Result<Vec<String>, QueryError> {
+        let mut statement = connection.prepare(APPLIED).map_err(QueryError::database)?;
+        let ids = statement.query_map([], |row| row.get(0)).map_err(QueryError::database)?;
+        ids.collect::<Result<_, _>>().map_err(QueryError::database)
+    }
+
+    impl SharedConnection<Connection> {
+        /// The ids of the migrations `migrate` applied, in the order it applied them, like
+        /// `GetAppliedMigrations()`.
+        ///
+        /// ```ignore
+        /// let applied = conn.applied_migrations()?;
+        /// ```
+        pub fn applied_migrations(&self) -> Result<Vec<String>, QueryError> {
+            let connection = self.lock();
+            connection.execute_batch(HISTORY).map_err(QueryError::database)?;
+            applied(&connection)
+        }
+
+        /// Applies the migrations that were not applied yet, in their order, and returns their
+        /// ids, like `Database.Migrate()`. Each runs in its own savepoint with the record of it
+        /// in `__linqrs_migrations`: one that fails is rolled back, the ones before it stay
+        /// applied, and the error is [`QueryError::Migration`].
+        ///
+        /// ```ignore
+        /// let ran = conn.migrate(MIGRATIONS)?;
+        /// ```
+        pub fn migrate(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+            let connection = self.lock();
+            connection.execute_batch(HISTORY).map_err(QueryError::database)?;
+            let applied = applied(&connection)?;
+            let mut ran = Vec::new();
+            for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
+                let failed = |source| QueryError::Migration {
+                    id: migration.id().to_owned(),
+                    source: Box::new(source),
+                };
+                connection.execute_batch("SAVEPOINT linqrs_migration").map_err(QueryError::database)?;
+                let result = connection
+                    .execute_batch(migration.sql())
+                    .and_then(|()| connection.execute(RECORD, [migration.id()]).map(drop))
+                    .map_err(QueryError::database);
+                end_savepoint(&connection, "linqrs_migration", result.is_ok()).map_err(failed)?;
+                result.map_err(failed)?;
+                ran.push(migration.id());
+            }
+            Ok(ran)
+        }
+    }
+
     impl BlockingContext for SharedConnection<Connection> {
         type Transaction = SharedTransaction<Connection>;
 
@@ -265,6 +317,14 @@ mod shared {
 
         fn begin_blocking(&self) -> Result<SharedTransaction<Connection>, QueryError> {
             self.begin_transaction()
+        }
+
+        fn migrate_blocking(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+            self.migrate(migrations)
+        }
+
+        fn applied_blocking(&self) -> Result<Vec<String>, QueryError> {
+            self.applied_migrations()
         }
     }
 

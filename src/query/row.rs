@@ -37,6 +37,14 @@ pub enum QueryError {
     /// `execute_update` was given no column to set, which setters written with `if` can do.
     /// Nothing was run.
     NothingToUpdate,
+    /// A migration of `migrate` failed. It was rolled back, and so were none of the
+    /// migrations before it, which stay applied.
+    Migration {
+        /// The id of the migration that failed.
+        id: String,
+        /// Why it failed.
+        source: Box<QueryError>,
+    },
     /// The database or its driver reported an error.
     Database(Box<dyn Error + Send + Sync>),
 }
@@ -64,6 +72,7 @@ impl fmt::Display for QueryError {
             QueryError::MissingColumn { column } => write!(f, "the row has no column {column}"),
             QueryError::RowNotFound { sql } => write!(f, "no row was changed by `{sql}`"),
             QueryError::NothingToUpdate => f.write_str("execute_update sets no column"),
+            QueryError::Migration { id, source } => write!(f, "migration `{id}` failed: {source}"),
             QueryError::Database(error) => write!(f, "database error: {error}"),
         }
     }
@@ -73,6 +82,7 @@ impl Error for QueryError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             QueryError::Database(error) => Some(error.as_ref()),
+            QueryError::Migration { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }

@@ -392,6 +392,31 @@ let (user, order_count, orders) = conn.batch_async((
 
 SQLite runs in the process, so a batch saves no network round trips: it runs the queries one after another. What it adds is consistency: in Entity Framework the same needs a transaction around the queries.
 
+### Creating tables and migrations
+
+A context creates its tables from its entities, like `Database.EnsureCreated()`, and applies SQL migrations once each, like `Database.Migrate()`:
+
+```rust
+db.ensure_created()?;                          // CREATE TABLE IF NOT EXISTS, for tests and prototypes
+
+const MIGRATIONS: &[Migration] = &[
+    Migration::new("20240301_create_users", "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"),
+    Migration::new("20240302_add_email", "ALTER TABLE users ADD COLUMN email TEXT"),
+];
+let ran = db.migrate_async(MIGRATIONS).await?;  // the ids it applied now
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `Database.EnsureCreated()`, `EnsureCreatedAsync()` | `db.ensure_created()`, `db.ensure_created_async()` |
+| `Database.EnsureDeleted()`, `EnsureDeletedAsync()` | `db.ensure_deleted()`, `db.ensure_deleted_async()` |
+| `Database.Migrate()`, `MigrateAsync()` | `db.migrate(MIGRATIONS)`, `db.migrate_async(MIGRATIONS)`, also on the `SharedConnection` |
+| `GetAppliedMigrations()` | `db.applied_migrations()`, `db.applied_migrations_async()` |
+| `__EFMigrationsHistory` | `__linqrs_migrations` |
+
+- `ensure_created` creates each table of the context that does not exist, as Entity Framework creates it on SQLite: a single generated integer key is `INTEGER NOT NULL CONSTRAINT "PK_users" PRIMARY KEY AUTOINCREMENT`, another key a `PRIMARY KEY` constraint, and a field that is not an `Option` is `NOT NULL`. Integers and `bool` are `INTEGER`, floats `REAL`, text, dates, times, GUIDs and decimals `TEXT`, and `Vec<u8>` `BLOB`; `#[entity(sql_type = "...")]` sets another type. `ensure_deleted` drops the tables, since the open connection keeps the file. Both return whether they changed anything, and run on any source.
+- A migration is SQL that runs once, one or more statements. `migrate` applies the migrations not in `__linqrs_migrations` in their order, each in its own savepoint with its record: one that fails is rolled back and stops the rest with `QueryError::Migration`, and the ones before it stay applied. Entity Framework generates migrations by comparing the model with a snapshot, which needs design-time tools; here they are written by hand. `migrate` runs on a `SharedConnection`.
+
 ### Passing a connection
 
 A query without a source runs with `to_list_on(&connection)`. An operator that returns one value, such as `first`, `count` or `sum`, runs with `execute_on(&connection)`. The `_async` forms, `to_list_on_async` and `execute_on_async`, also take a `&mut SqliteConnection`, which cannot be a bound source because it cannot be shared.

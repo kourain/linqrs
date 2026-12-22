@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::row::read_rows;
+use super::{Migration, TableSchema};
 use super::{Added, Assignments, AsyncExecutor, Change, EntityChange, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QuerySource, Queryable, Scalar, SqlQuery, SqlValue, Unordered, Updated};
 
 /// A query over the whole table of `E` that runs on `S`, like `DbSet<E>`. It is a
@@ -615,6 +616,159 @@ pub trait DbContext {
     /// ```
     fn source(&self) -> &Self::Source;
 
+    /// The tables of the context, one per `Table` field, for `ensure_created` and
+    /// `ensure_deleted`. `#[derive(DbContext)]` lists them.
+    ///
+    /// ```ignore
+    /// let names: Vec<&str> = AppDb::tables().iter().map(TableSchema::name).collect();
+    /// ```
+    fn tables() -> Vec<TableSchema>
+    where
+        Self: Sized,
+    {
+        Vec::new()
+    }
+
+    /// Creates the tables of the context that do not exist, like `Database.EnsureCreated()`,
+    /// and returns whether it created one. Use it for tests and prototypes; a database that
+    /// changes over time needs `migrate`.
+    ///
+    /// ```ignore
+    /// db.ensure_created()?;
+    /// ```
+    fn ensure_created(&self) -> Result<bool, QueryError>
+    where
+        Self: Sized,
+        <Self::Source as DataSource>::Target: Executor,
+    {
+        let target = self.source().target();
+        let mut created = false;
+        for table in Self::tables() {
+            if target.fetch(&table_exists(table.name()))?.is_empty() {
+                target.execute_non_query(&statement(table.create_sql().to_owned()))?;
+                created = true;
+            }
+        }
+        Ok(created)
+    }
+
+    /// Drops the tables of the context, like `Database.EnsureDeleted()`, and returns whether
+    /// one existed. The database file stays, since the connection keeps it open.
+    ///
+    /// ```ignore
+    /// db.ensure_deleted()?;
+    /// ```
+    fn ensure_deleted(&self) -> Result<bool, QueryError>
+    where
+        Self: Sized,
+        <Self::Source as DataSource>::Target: Executor,
+    {
+        let target = self.source().target();
+        let mut deleted = false;
+        for table in Self::tables().iter().rev() {
+            if !target.fetch(&table_exists(table.name()))?.is_empty() {
+                target.execute_non_query(&statement(table.drop_sql()))?;
+                deleted = true;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Creates the tables of the context that do not exist, asynchronously, like
+    /// `Database.EnsureCreatedAsync()`.
+    ///
+    /// ```ignore
+    /// db.ensure_created_async().await?;
+    /// ```
+    fn ensure_created_async(&self) -> impl Future<Output = Result<bool, QueryError>>
+    where
+        Self: Sized,
+        for<'a> &'a <Self::Source as DataSource>::Target: AsyncExecutor,
+    {
+        async move {
+            let mut created = false;
+            for table in Self::tables() {
+                if self.source().target().fetch(table_exists(table.name())).await?.is_empty() {
+                    self.source().target().execute_non_query(statement(table.create_sql().to_owned())).await?;
+                    created = true;
+                }
+            }
+            Ok(created)
+        }
+    }
+
+    /// Drops the tables of the context, asynchronously, like `Database.EnsureDeletedAsync()`.
+    ///
+    /// ```ignore
+    /// db.ensure_deleted_async().await?;
+    /// ```
+    fn ensure_deleted_async(&self) -> impl Future<Output = Result<bool, QueryError>>
+    where
+        Self: Sized,
+        for<'a> &'a <Self::Source as DataSource>::Target: AsyncExecutor,
+    {
+        async move {
+            let mut deleted = false;
+            for table in Self::tables().iter().rev() {
+                if !self.source().target().fetch(table_exists(table.name())).await?.is_empty() {
+                    self.source().target().execute_non_query(statement(table.drop_sql())).await?;
+                    deleted = true;
+                }
+            }
+            Ok(deleted)
+        }
+    }
+
+    /// Applies the migrations that were not applied yet, like `Database.Migrate()`. See
+    /// `SharedConnection::migrate`.
+    ///
+    /// ```ignore
+    /// db.migrate(MIGRATIONS)?;
+    /// ```
+    fn migrate(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError>
+    where
+        Self::Source: BlockingContext,
+    {
+        self.source().migrate_blocking(migrations)
+    }
+
+    /// The ids of the applied migrations, like `GetAppliedMigrations()`.
+    ///
+    /// ```ignore
+    /// let applied = db.applied_migrations()?;
+    /// ```
+    fn applied_migrations(&self) -> Result<Vec<String>, QueryError>
+    where
+        Self::Source: BlockingContext,
+    {
+        self.source().applied_blocking()
+    }
+
+    /// Applies the migrations that were not applied yet, like `Database.MigrateAsync()`. See
+    /// `SharedConnection::migrate_async`.
+    ///
+    /// ```ignore
+    /// db.migrate_async(MIGRATIONS).await?;
+    /// ```
+    fn migrate_async(&self, migrations: &[Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>
+    where
+        Self::Source: AsyncContext,
+    {
+        self.source().migrate_async(migrations)
+    }
+
+    /// The ids of the applied migrations, like `GetAppliedMigrationsAsync()`.
+    ///
+    /// ```ignore
+    /// let applied = db.applied_migrations_async().await?;
+    /// ```
+    fn applied_migrations_async(&self) -> impl Future<Output = Result<Vec<String>, QueryError>>
+    where
+        Self::Source: AsyncContext,
+    {
+        self.source().applied_async()
+    }
+
     /// Writes the pending changes of every table, like `SaveChanges`. See
     /// `SharedConnection::save_changes`.
     ///
@@ -678,6 +832,10 @@ pub trait BlockingContext {
     fn save_blocking(&self) -> Result<usize, QueryError>;
 
     fn begin_blocking(&self) -> Result<Self::Transaction, QueryError>;
+
+    fn migrate_blocking(&self, migrations: &[super::Migration]) -> Result<Vec<&'static str>, QueryError>;
+
+    fn applied_blocking(&self) -> Result<Vec<String>, QueryError>;
 }
 
 /// A source that saves and starts transactions asynchronously: a `SharedConnection` of
@@ -689,6 +847,10 @@ pub trait AsyncContext {
     fn save_async(&self) -> impl Future<Output = Result<usize, QueryError>>;
 
     fn begin_async(&self) -> impl Future<Output = Result<Self::Transaction, QueryError>>;
+
+    fn migrate_async(&self, migrations: &[super::Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
+
+    fn applied_async(&self) -> impl Future<Output = Result<Vec<String>, QueryError>>;
 }
 
 // Streaming
@@ -727,4 +889,17 @@ where
             }
         }
     }
+}
+
+/// The query that finds whether the table `name` exists in SQLite.
+fn table_exists(name: &str) -> SqlQuery {
+    SqlQuery {
+        sql: super::schema::TABLE_EXISTS.to_owned(),
+        params: vec![super::Value::Text(name.to_owned())],
+    }
+}
+
+/// A statement without parameters.
+fn statement(sql: String) -> SqlQuery {
+    SqlQuery { sql, params: Vec::new() }
 }

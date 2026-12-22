@@ -26,6 +26,7 @@
 - The key of an entity without a marked key and without an `id` field is the field named after the type, such as `user_id` for a `User`, as Entity Framework's `UserId` convention. The `rust_decimal` feature adds `Decimal` columns, stored as text as Entity Framework stores them on SQLite.
 - `Tracked<E>` keeps the values an entity was loaded with: `update` writes only the columns that changed, and `update` and `remove` find the row by the original key and tokens. `#[entity(concurrency_token)]` and `#[entity(row_version)]` guard updates and deletes like `[ConcurrencyCheck]` and `[Timestamp]`; `update` returns an `Updated<E>` that receives the new row version. `update` and `remove` take an `EntityChange`, a plain or a tracked entity.
 - `as_stream()` and `as_stream_on(executor)` return the rows as a `Stream`, read one at a time, like `AsAsyncEnumerable()`; `for_each` and `for_each_on` hand them to a closure, blocking, like `foreach` over `AsEnumerable()`. `AsyncStreamExecutor` is the trait behind the streams, and `Executor` gains `fetch_each`.
+- A context creates its tables from its entities with `ensure_created` and drops them with `ensure_deleted`, like `Database.EnsureCreated()`, from the column types `#[derive(Entity)]` now records in `EntityValues::COLUMN_TYPES`, or `#[entity(sql_type = "...")]`. `migrate` and `migrate_async` apply SQL `Migration`s once each, recorded in `__linqrs_migrations` like `__EFMigrationsHistory`, and `applied_migrations` lists them. A failed migration is `QueryError::Migration`.
 
 ## 0.1.0
 
