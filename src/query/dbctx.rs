@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::row::read_rows;
-use super::schema::{find_table, is_table, plain};
+use super::schema::{find_table, plain};
 use super::{Migration, TableSchema};
 use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QueryModel, QuerySource, Queryable, Scalar, Snapshot, SqlQuery, SqlValue, Unordered, Updated};
 
@@ -677,8 +677,8 @@ pub trait DbContext {
     /// ```
     fn source(&self) -> &Self::Source;
 
-    /// The tables of the context, one per `Table` field, for `ensure_created` and
-    /// `ensure_deleted`. `#[derive(DbContext)]` lists them.
+    /// The tables of the context, one per `Table` field, for `ensure_created`.
+    /// `#[derive(DbContext)]` lists them.
     ///
     /// ```ignore
     /// let names: Vec<&str> = AppDb::tables().iter().map(TableSchema::name).collect();
@@ -713,26 +713,23 @@ pub trait DbContext {
         Ok(created)
     }
 
-    /// Drops the tables of the context, like `Database.EnsureDeleted()`, and returns whether
-    /// one existed. The database file stays, since the connection keeps it open.
+    /// Empties the database, as `Database.EnsureDeleted()` deletes it: drops every table and
+    /// view in one transaction, also those that the context does not have, and returns whether
+    /// there was one. The history of the migrations goes too, so `migrate` starts again from the
+    /// first one. The file stays, since the connection keeps it open.
+    ///
+    /// To drop only the tables of the context, run [`TableSchema::drop_sql`] for each of
+    /// [`tables`](Self::tables).
     ///
     /// ```ignore
     /// db.ensure_deleted()?;
+    /// db.migrate(MIGRATIONS)?;
     /// ```
     fn ensure_deleted(&self) -> Result<bool, QueryError>
     where
-        Self: Sized,
-        <Self::Source as DataSource>::Target: Executor,
+        <Self::Source as DataSource>::Target: BlockingDatabase,
     {
-        let target = self.source().target();
-        let mut deleted = false;
-        for table in Self::tables().iter().rev() {
-            if is_table(&target.fetch(&find_table(table.name()))?) {
-                target.execute_non_query(&plain(&table.drop_sql()))?;
-                deleted = true;
-            }
-        }
-        Ok(deleted)
+        self.source().target().delete_blocking()
     }
 
     /// Creates the tables of the context that do not exist, asynchronously, like
@@ -758,26 +755,19 @@ pub trait DbContext {
         }
     }
 
-    /// Drops the tables of the context, asynchronously, like `Database.EnsureDeletedAsync()`.
+    /// Empties the database asynchronously, like `Database.EnsureDeletedAsync()`. It drops what
+    /// [`ensure_deleted`](Self::ensure_deleted) drops. Cancelled, it drops nothing, or
+    /// everything when it was committing.
     ///
     /// ```ignore
     /// db.ensure_deleted_async().await?;
+    /// db.migrate_async(MIGRATIONS).await?;
     /// ```
     fn ensure_deleted_async(&self) -> impl Future<Output = Result<bool, QueryError>>
     where
-        Self: Sized,
-        for<'a> &'a <Self::Source as DataSource>::Target: AsyncExecutor,
+        <Self::Source as DataSource>::Target: AsyncDatabase,
     {
-        async move {
-            let mut deleted = false;
-            for table in Self::tables().iter().rev() {
-                if is_table(&self.source().target().fetch(find_table(table.name())).await?) {
-                    self.source().target().execute_non_query(plain(&table.drop_sql())).await?;
-                    deleted = true;
-                }
-            }
-            Ok(deleted)
-        }
+        self.source().target().delete_async()
     }
 
     /// Applies the migrations that were not applied yet, like `Database.Migrate()`. See
@@ -882,6 +872,18 @@ pub trait DbContext {
     {
         self.source().begin_async()
     }
+}
+
+/// A database that `ensure_deleted` can empty, blocking: a connection of `rusqlite`.
+#[doc(hidden)]
+pub trait BlockingDatabase {
+    fn delete_blocking(&self) -> Result<bool, QueryError>;
+}
+
+/// A database that `ensure_deleted_async` can empty: a pool or a `SharedConnection` of `sqlx`.
+#[doc(hidden)]
+pub trait AsyncDatabase {
+    fn delete_async(&self) -> impl Future<Output = Result<bool, QueryError>>;
 }
 
 /// A source that saves and starts transactions, blocking: a `SharedConnection` of

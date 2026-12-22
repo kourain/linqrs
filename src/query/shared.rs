@@ -70,11 +70,11 @@ impl Scope {
         rollback: &["ROLLBACK TO linqrs_batch", "RELEASE linqrs_batch"],
     };
 
-    /// A migration inside a transaction of the caller.
-    pub(crate) const MIGRATION: Scope = Scope {
-        begin: "SAVEPOINT linqrs_migration",
-        commit: "RELEASE linqrs_migration",
-        rollback: &["ROLLBACK TO linqrs_migration", "RELEASE linqrs_migration"],
+    /// A change of the schema inside a transaction of the caller.
+    pub(crate) const SCHEMA: Scope = Scope {
+        begin: "SAVEPOINT linqrs_schema",
+        commit: "RELEASE linqrs_schema",
+        rollback: &["ROLLBACK TO linqrs_schema", "RELEASE linqrs_schema"],
     };
 }
 

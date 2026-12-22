@@ -118,15 +118,15 @@ mod shared {
     use std::path::Path;
     use std::sync::{Arc, Mutex, MutexGuard};
 
-    use rusqlite::Connection;
+    use rusqlite::{Connection, Transaction};
 
     use super::{each_row, execute, fetch};
-    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, SchemaChange, plain};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::shared::{Scope, Sealed};
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{Batch, BlockingContext, Executor, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
+    use crate::query::{Batch, BlockingContext, BlockingDatabase, Executor, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
 
     impl Sealed for Connection {}
 
@@ -299,35 +299,68 @@ mod shared {
         read_rows(fetch(connection, &schema::read_history())?)
     }
 
-    /// Applies `migration`, and returns whether it did: another process may have applied it since
-    /// the history was read.
-    fn apply(connection: &Connection, migration: &Migration) -> Result<bool, QueryError> {
+    /// Changes the schema in a transaction, or in a savepoint of the one that is open, and
+    /// returns whether there was anything to change.
+    fn change_schema(connection: &Connection, change: &SchemaChange<'_>) -> Result<bool, QueryError> {
         let nested = !connection.is_autocommit();
-        let unchecked = migration.turns_foreign_keys_off() && fetch(connection, &plain(FOREIGN_KEYS))? == [[Value::Int(1)]];
+        let unchecked = change.turns_foreign_keys_off(nested) && fetch(connection, &plain(FOREIGN_KEYS))? == [[Value::Int(1)]];
         if unchecked && nested {
             return Err(schema::foreign_keys_in_transaction());
         }
         if unchecked {
             run(connection, FOREIGN_KEYS_OFF)?;
         }
-        let applied = scoped(connection, if nested { &Scope::MIGRATION } else { &Scope::TRANSACTION }, || {
-            execute(connection, &schema::create_history())?;
-            if !fetch(connection, &migration.find_record())?.is_empty() {
-                return Ok(false);
-            }
-            // The check fails for a foreign key that refers to no key, which the script may correct.
-            let broken = if unchecked { fetch(connection, &plain(FOREIGN_KEY_CHECK)).unwrap_or_default() } else { Vec::new() };
-            run(connection, migration.sql())?;
-            if unchecked {
-                schema::check_references(broken, &fetch(connection, &plain(FOREIGN_KEY_CHECK))?)?;
-            }
-            execute(connection, &migration.record())?;
-            Ok(true)
+        let changed = scoped(connection, if nested { &Scope::SCHEMA } else { &Scope::TRANSACTION }, || match change {
+            SchemaChange::Migrate(migration) => run_migration(connection, migration, unchecked),
+            SchemaChange::DropAll => drop_all(connection),
         });
         if unchecked {
             run(connection, FOREIGN_KEYS_ON)?;
         }
-        applied
+        changed
+    }
+
+    /// Runs `migration` in the transaction that is open, and returns whether it did: another
+    /// process may have applied it since the history was read.
+    fn run_migration(connection: &Connection, migration: &Migration, unchecked: bool) -> Result<bool, QueryError> {
+        execute(connection, &schema::create_history())?;
+        if !fetch(connection, &migration.find_record())?.is_empty() {
+            return Ok(false);
+        }
+        // The check fails for a foreign key that refers to no key, which the script may correct.
+        let broken = if unchecked { fetch(connection, &plain(FOREIGN_KEY_CHECK)).unwrap_or_default() } else { Vec::new() };
+        run(connection, migration.sql())?;
+        if unchecked {
+            schema::check_references(broken, &fetch(connection, &plain(FOREIGN_KEY_CHECK))?)?;
+        }
+        execute(connection, &migration.record())?;
+        Ok(true)
+    }
+
+    /// Drops every table and view in the transaction that is open, and returns whether there was
+    /// one.
+    fn drop_all(connection: &Connection) -> Result<bool, QueryError> {
+        let tables = read_rows(fetch(connection, &plain(schema::TABLES))?)?;
+        run(connection, &schema::drop_script(&tables))?;
+        Ok(!tables.is_empty())
+    }
+
+    impl BlockingDatabase for Connection {
+        fn delete_blocking(&self) -> Result<bool, QueryError> {
+            change_schema(self, &SchemaChange::DropAll)
+        }
+    }
+
+    impl BlockingDatabase for Transaction<'_> {
+        fn delete_blocking(&self) -> Result<bool, QueryError> {
+            change_schema(self, &SchemaChange::DropAll)
+        }
+    }
+
+    impl BlockingDatabase for SharedConnection<Connection> {
+        fn delete_blocking(&self) -> Result<bool, QueryError> {
+            self.lock().delete_blocking()
+        }
     }
 
     impl SharedConnection<Connection> {
@@ -356,7 +389,7 @@ mod shared {
             let applied = applied(&connection)?;
             let mut ran = Vec::new();
             for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
-                if apply(&connection, migration).map_err(|source| migration.failed(source))? {
+                if change_schema(&connection, &SchemaChange::Migrate(migration)).map_err(|source| migration.failed(source))? {
                     ran.push(migration.id());
                 }
             }

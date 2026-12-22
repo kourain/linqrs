@@ -73,7 +73,7 @@ pub use batch::{Batch, BatchItem};
 #[cfg(feature = "dbctx")]
 pub use change::{Added, Change, Updated};
 #[cfg(feature = "dbctx")]
-pub use dbctx::{AsyncContext, BlockingContext, ChangeQueue, DataSource, DbContext, Table};
+pub use dbctx::{AsyncContext, AsyncDatabase, BlockingContext, BlockingDatabase, ChangeQueue, DataSource, DbContext, Table};
 #[cfg(feature = "dbctx")]
 pub use schema::{Migration, TableSchema};
 #[cfg(feature = "dbctx")]

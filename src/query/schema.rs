@@ -8,7 +8,7 @@ use super::entity::HISTORY_TABLE;
 use super::macro_support::check_table_name;
 use super::{Dialect, EntityValues, QueryError, SqlQuery, Sqlite, Value};
 
-/// The table of an entity, for `ensure_created` and `ensure_deleted`.
+/// The table of an entity, for `ensure_created`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSchema {
     name: &'static str,
@@ -263,9 +263,35 @@ pub(crate) fn find_table(name: &str) -> SqlQuery {
     }
 }
 
-/// Whether [`find_table`] found a table, not a view.
-pub(crate) fn is_table(found: &[Vec<Value>]) -> bool {
-    found.iter().flatten().any(|kind| *kind == Value::Text("table".to_owned()))
+/// A change of the schema that takes effect as a whole or not at all.
+pub(crate) enum SchemaChange<'a> {
+    /// Applies a migration that the history does not have.
+    Migrate(&'a Migration),
+    /// Drops every table and view.
+    DropAll,
+}
+
+impl SchemaChange<'_> {
+    /// Whether foreign keys are off meanwhile. SQLite turns them off only outside a transaction,
+    /// so `nested` in one, a migration that needs it fails, and [`drop_script`] does without.
+    pub(crate) fn turns_foreign_keys_off(&self, nested: bool) -> bool {
+        match self {
+            SchemaChange::Migrate(migration) => migration.turns_foreign_keys_off(),
+            SchemaChange::DropAll => !nested,
+        }
+    }
+}
+
+/// The type and name of every table and view, the last created first, without the tables that
+/// belong to SQLite or to a virtual table.
+pub(crate) const TABLES: &str = "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT GLOB 'sqlite_*' \
+     AND name NOT IN (SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow') ORDER BY rowid DESC";
+
+/// Drops `tables`, the rows of [`TABLES`]. Foreign keys that are on are checked once every table
+/// is gone, since the rows of two tables may refer to each other.
+pub(crate) fn drop_script(tables: &[(String, String)]) -> String {
+    let drops: String = tables.iter().map(|(kind, name)| format!("DROP {kind} main.{};\n", Sqlite.quote_identifier(name))).collect();
+    format!("PRAGMA defer_foreign_keys = ON;\n{drops}PRAGMA defer_foreign_keys = OFF;")
 }
 
 /// Whether foreign keys are enforced on the connection, as one integer.

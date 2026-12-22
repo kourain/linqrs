@@ -4,9 +4,11 @@
 mod db_common;
 mod query_common;
 
+use std::rc::Rc;
+
 use db_common::{File, TempFile, at_every_wait, cancel_after};
 use linqrs::query;
-use linqrs::query::sqlx::{Executor as _, SqlitePool};
+use linqrs::query::sqlx::{Executor as _, Row as _, SqliteConnection, SqlitePool};
 use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
 use linqrs::query::{DbContext, Entity, Migration, QueryError, SharedConnection, Table, TableSchema};
 use query_common::{Order, OrderLine, User};
@@ -88,6 +90,12 @@ fn ensure_created_makes_the_tables_once_and_ensure_deleted_drops_them() {
     assert!(db.ensure_deleted().unwrap());
     assert!(!db.ensure_deleted().unwrap());
     assert!(table_names(&db.source().lock()).is_empty());
+
+    // The keys count from one again, as in a new database.
+    assert!(db.ensure_created().unwrap());
+    let third = db.user.add(&User { id: 0, name: "Hugo".into(), age: 50, email: None });
+    db.save_changes().unwrap();
+    assert_eq!(third.key(), Some(1));
 }
 
 #[tokio::test]
@@ -99,6 +107,196 @@ async fn ensure_created_async_on_a_pool() {
     assert_eq!(db.user.count_async().await.unwrap(), 0);
     assert_eq!(db.file.count_async().await.unwrap(), 0);
     assert!(db.ensure_deleted_async().await.unwrap());
+}
+
+// Deleting everything
+
+/// Rows that refer to each other in the ways that stop a `DROP TABLE`, and what a database holds
+/// beside the tables of a context.
+const TANGLED: &str = r#"
+    CREATE TABLE lines (id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders (id) ON DELETE CASCADE);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, boss INTEGER REFERENCES users (id), last_order INTEGER REFERENCES orders (id));
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE RESTRICT);
+    INSERT INTO users VALUES (1, NULL, NULL), (2, 1, NULL);
+    INSERT INTO orders VALUES (1, 1);
+    UPDATE users SET boss = 2, last_order = 1 WHERE id = 1;
+    INSERT INTO lines VALUES (1, 1);
+    CREATE INDEX ix_lines ON lines (order_id);
+    CREATE VIEW totals AS SELECT count(*) AS total FROM orders;
+    CREATE VIRTUAL TABLE notes USING fts5(text);
+    INSERT INTO notes VALUES ('hello');
+    CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1);
+    INSERT INTO boxes VALUES (1, 0, 1);
+    CREATE TABLE "odd ""name""" (id INTEGER PRIMARY KEY AUTOINCREMENT);
+    INSERT INTO "odd ""name""" VALUES (NULL);
+"#;
+
+/// Rows that cannot be deleted before those that refer to them, and a view without its table.
+const STUBBORN: &str = "
+    CREATE TABLE child (parent_id INTEGER NOT NULL REFERENCES parent (id) ON DELETE SET NULL);
+    CREATE TABLE log (parent_id INTEGER REFERENCES parent (id) ON DELETE CASCADE);
+    CREATE TRIGGER keep_log BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, 'the log stays'); END;
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    INSERT INTO log VALUES (1);
+    CREATE VIEW broken AS SELECT * FROM missing;
+";
+
+fn tangled() -> TempFile {
+    let file = TempFile::new("tangled");
+    file.open().execute_batch(&format!("BEGIN; {TANGLED} COMMIT;")).unwrap();
+    file
+}
+
+/// Everything in the database but what SQLite adds itself.
+fn objects(connection: &rusqlite::Connection) -> Vec<String> {
+    let mut statement = connection.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite%' ORDER BY name").unwrap();
+    statement.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+fn enforces_foreign_keys(connection: &rusqlite::Connection) -> bool {
+    connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0)).unwrap()
+}
+
+#[derive(DbContext)]
+struct RcDb {
+    user: Table<User, Rc<rusqlite::Connection>>,
+}
+
+#[derive(DbContext)]
+struct AsyncDb {
+    user: Table<User, SharedConnection<SqliteConnection>>,
+}
+
+/// A context in a transaction of `rusqlite`.
+struct InTransaction<'a>(&'a rusqlite::Transaction<'a>);
+
+impl<'a> DbContext for InTransaction<'a> {
+    type Source = &'a rusqlite::Transaction<'a>;
+
+    fn source(&self) -> &Self::Source {
+        &self.0
+    }
+}
+
+#[tokio::test]
+async fn ensure_deleted_empties_the_database_of_every_source() {
+    let files: [TempFile; 4] = std::array::from_fn(|_| tangled());
+    for file in &files {
+        file.open().execute_batch(&format!("BEGIN; {STUBBORN} COMMIT;")).unwrap();
+    }
+
+    let db = Db::new(SharedConnection::new(files[0].open()));
+    assert!(db.ensure_deleted().unwrap());
+    assert!(!db.ensure_deleted().unwrap(), "nothing is left");
+    assert!(enforces_foreign_keys(&db.source().lock()));
+
+    let db = RcDb::new(Rc::new(files[1].open()));
+    assert!(db.ensure_deleted().unwrap());
+    assert!(!db.ensure_deleted().unwrap());
+    assert!(enforces_foreign_keys(db.source()));
+
+    let db = AsyncDb::new(SharedConnection::connect(&files[2].url()).await.unwrap());
+    assert!(db.ensure_deleted_async().await.unwrap());
+    assert!(!db.ensure_deleted_async().await.unwrap());
+    assert!(db.source().lock().await.unwrap().fetch_one("PRAGMA foreign_keys").await.unwrap().get::<bool, _>(0));
+
+    let pool = SqlitePoolOptions::new().max_connections(1).connect(&files[3].url()).await.unwrap();
+    let db = PoolDb::new(pool.clone());
+    assert!(db.ensure_deleted_async().await.unwrap());
+    assert!(!db.ensure_deleted_async().await.unwrap());
+    assert!(pool.fetch_one("PRAGMA foreign_keys").await.unwrap().get::<bool, _>(0));
+
+    for file in &files {
+        assert!(objects(&file.open()).is_empty());
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn ensure_deleted_in_a_transaction_is_part_of_it() {
+    let file = tangled();
+    let before = objects(&file.open());
+    let rows = |file: &TempFile| -> i64 { file.open().query_row("SELECT (SELECT count(*) FROM users) + (SELECT count(*) FROM lines)", [], |row| row.get(0)).unwrap() };
+    assert_eq!(rows(&file), 3);
+
+    let mut connection = file.open();
+    let transaction = connection.transaction().unwrap();
+    assert!(InTransaction(&transaction).ensure_deleted().unwrap());
+    assert!(objects(&transaction).is_empty());
+    transaction.rollback().unwrap();
+    assert_eq!((objects(&file.open()), rows(&file)), (before.clone(), 3));
+
+    let db = AsyncDb::new(SharedConnection::connect(&file.url()).await.unwrap());
+    let transaction = db.begin_transaction_async().await.unwrap();
+    assert!(db.ensure_deleted_async().await.unwrap());
+    assert!(!db.ensure_deleted_async().await.unwrap());
+    transaction.rollback_async().await.unwrap();
+    assert_eq!((objects(&file.open()), rows(&file)), (before, 3));
+
+    // What the transaction creates next is checked at once, not when it commits.
+    let db = Db::new(SharedConnection::new(file.open()));
+    let transaction = db.begin_transaction().unwrap();
+    assert!(db.ensure_deleted().unwrap());
+    db.source().lock().execute_batch("CREATE TABLE a (id INTEGER PRIMARY KEY); CREATE TABLE b (a_id INTEGER REFERENCES a (id))").unwrap();
+    assert!(db.source().lock().execute_batch("INSERT INTO b VALUES (1)").is_err());
+    transaction.commit().unwrap();
+    assert_eq!(objects(&file.open()), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn migrate_starts_over_after_ensure_deleted() {
+    let db = empty();
+    db.migrate(MORE).unwrap();
+    db.user.add(&User { id: 0, name: "Finn".into(), age: 30, email: None });
+    db.save_changes().unwrap();
+    assert!(db.ensure_deleted().unwrap());
+    assert!(db.applied_migrations().unwrap().is_empty());
+    assert_eq!(db.migrate(MORE).unwrap(), ["20240301_create_users", "20240302_add_email", "20240303_create_orders"]);
+    assert_eq!(db.user.count().execute().unwrap(), 0);
+
+    let db = AsyncDb::new(SharedConnection::connect("sqlite::memory:").await.unwrap());
+    db.migrate_async(MIGRATIONS).await.unwrap();
+    assert!(db.ensure_deleted_async().await.unwrap());
+    assert!(db.applied_migrations_async().await.unwrap().is_empty());
+    assert_eq!(db.migrate_async(MIGRATIONS).await.unwrap().len(), 2);
+    assert_eq!(db.user.count_async().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_ensure_deleted_drops_everything_or_nothing() {
+    at_every_wait(async |polls| {
+        let file = tangled();
+        let before = objects(&file.open());
+        let db = AsyncDb::new(SharedConnection::connect(&file.url()).await.unwrap());
+        let ended = cancel_after(polls, db.ensure_deleted_async()).await;
+        // The next use of the connection ends what was cancelled.
+        assert!(db.source().lock().await.unwrap().fetch_one("PRAGMA foreign_keys").await.unwrap().get::<bool, _>(0), "after {polls} polls");
+        let left = objects(&file.open());
+        assert!(left.is_empty() || (left == before && !ended), "after {polls} polls: {left:?}");
+        assert_eq!(db.ensure_deleted_async().await.unwrap(), !left.is_empty(), "after {polls} polls");
+        ended
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pooled_connection_left_in_ensure_deleted_is_not_reused() {
+    at_every_wait(async |polls| {
+        let file = tangled();
+        let before = objects(&file.open());
+        let pool = SqlitePoolOptions::new().max_connections(1).connect(&file.url()).await.unwrap();
+        let ended = cancel_after(polls, PoolDb::new(pool.clone()).ensure_deleted_async()).await;
+        pool.execute("CREATE TABLE next (id INTEGER)").await.unwrap();
+        assert!(pool.fetch_one("PRAGMA foreign_keys").await.unwrap().get::<bool, _>(0), "after {polls} polls");
+        let mut left = objects(&file.open());
+        left.retain(|name| name != "next");
+        assert!(left.is_empty() || (left == before && !ended), "after {polls} polls: {left:?}");
+        pool.close().await;
+        ended
+    })
+    .await;
 }
 
 // Migrations
@@ -461,6 +659,6 @@ fn a_view_stands_for_the_table_of_its_name() {
     let db = Things::new(SharedConnection::new(connection));
     assert!(!db.ensure_created().unwrap());
     assert_eq!(db.thing.count().execute().unwrap(), 1);
-    assert!(!db.ensure_deleted().unwrap(), "the context did not create the view");
-    assert_eq!(db.thing.count().execute().unwrap(), 1);
+    assert!(db.ensure_deleted().unwrap());
+    assert!(objects(&db.source().lock()).is_empty());
 }

@@ -125,17 +125,17 @@ mod shared {
 
     use sqlx::pool::PoolConnection;
     use sqlx::sqlite::SqliteConnectOptions;
-    use sqlx::{Connection as _, SqliteConnection, SqlitePool};
+    use sqlx::{AssertSqlSafe, Connection as _, SqliteConnection, SqlitePool};
     use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
-    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, SchemaChange, plain};
     use crate::query::shared::{Scope, Sealed};
     use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{AsyncContext, AsyncExecutor, AsyncStreamExecutor, Batch, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
+    use crate::query::{AsyncContext, AsyncDatabase, AsyncExecutor, AsyncStreamExecutor, Batch, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
 
     /// A connection of its own, or one borrowed from a pool and given back when the last
     /// clone of the [`SharedConnection`] is dropped.
@@ -464,31 +464,35 @@ mod shared {
         read_rows(fetch_on(connection, schema::read_history()).await?)
     }
 
-    /// Applies `migration`, and returns whether it did: another process may have applied it since
-    /// the history was read.
-    async fn apply(shared: &SharedConnection<SqliteConnection>, connection: &mut SqliteConnection, migration: &Migration) -> Result<bool, QueryError> {
+    /// Changes the schema in a transaction, or in a savepoint of the one that is open, and
+    /// returns whether there was anything to change.
+    async fn change_schema(shared: &SharedConnection<SqliteConnection>, connection: &mut SqliteConnection, change: &SchemaChange<'_>) -> Result<bool, QueryError> {
         let nested = in_transaction(connection).await?;
-        let unchecked = migration.turns_foreign_keys_off() && fetch_on(connection, plain(FOREIGN_KEYS)).await? == [[Value::Int(1)]];
+        let unchecked = change.turns_foreign_keys_off(nested) && fetch_on(connection, plain(FOREIGN_KEYS)).await? == [[Value::Int(1)]];
         if unchecked && nested {
             return Err(schema::foreign_keys_in_transaction());
         }
-        let scope = if nested { &Scope::MIGRATION } else { &Scope::TRANSACTION };
-        // Cancelled, the migration is rolled back and foreign keys are enforced again.
+        let scope = if nested { &Scope::SCHEMA } else { &Scope::TRANSACTION };
+        // Cancelled, the change is rolled back and foreign keys are enforced again.
         let cleanup = Cleanup::new(shared, if unchecked { &["ROLLBACK", FOREIGN_KEYS_ON] } else { scope.rollback });
         if unchecked {
             run(connection, FOREIGN_KEYS_OFF).await?;
         }
         run(connection, scope.begin).await?;
-        let applied = run_migration(connection, migration, unchecked).await;
-        let applied = end_scope(connection, scope, applied).await;
+        let changed = match change {
+            SchemaChange::Migrate(migration) => run_migration(connection, migration, unchecked).await,
+            SchemaChange::DropAll => drop_all(connection).await,
+        };
+        let changed = end_scope(connection, scope, changed).await;
         if unchecked {
             run(connection, FOREIGN_KEYS_ON).await?;
         }
         cleanup.disarm();
-        applied
+        changed
     }
 
-    /// Runs `migration` in the transaction that is open, unless the history has it.
+    /// Runs `migration` in the transaction that is open, and returns whether it did: another
+    /// process may have applied it since the history was read.
     async fn run_migration(connection: &mut SqliteConnection, migration: &Migration, unchecked: bool) -> Result<bool, QueryError> {
         execute_on(connection, schema::create_history()).await?;
         if !fetch_on(connection, migration.find_record()).await?.is_empty() {
@@ -502,6 +506,30 @@ mod shared {
         }
         execute_on(connection, migration.record()).await?;
         Ok(true)
+    }
+
+    /// Drops every table and view in the transaction that is open, and returns whether there was
+    /// one.
+    async fn drop_all(connection: &mut SqliteConnection) -> Result<bool, QueryError> {
+        let tables = read_rows(fetch_on(connection, plain(schema::TABLES)).await?)?;
+        // The names are quoted.
+        let script = AssertSqlSafe(schema::drop_script(&tables));
+        sqlx::raw_sql(script).execute(connection).await.map_err(QueryError::database)?;
+        Ok(!tables.is_empty())
+    }
+
+    impl AsyncDatabase for SharedConnection<SqliteConnection> {
+        async fn delete_async(&self) -> Result<bool, QueryError> {
+            let mut connection = self.lock().await?;
+            change_schema(self, &mut connection, &SchemaChange::DropAll).await
+        }
+    }
+
+    impl AsyncDatabase for SqlitePool {
+        async fn delete_async(&self) -> Result<bool, QueryError> {
+            // The transaction needs one connection, which is closed when this is cancelled.
+            SharedConnection::acquire(self).await?.delete_async().await
+        }
     }
 
     impl SharedConnection<SqliteConnection> {
@@ -531,7 +559,7 @@ mod shared {
             let applied = applied(&mut connection).await?;
             let mut ran = Vec::new();
             for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
-                if apply(self, &mut connection, migration).await.map_err(|source| migration.failed(source))? {
+                if change_schema(self, &mut connection, &SchemaChange::Migrate(migration)).await.map_err(|source| migration.failed(source))? {
                     ran.push(migration.id());
                 }
             }
