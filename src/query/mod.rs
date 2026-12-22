@@ -25,7 +25,13 @@
 
 #[cfg(feature = "sql")]
 mod dialect;
+#[cfg(feature = "dbctx")]
+mod dbctx;
+#[cfg(feature = "dbctx")]
+mod change;
 mod entity;
+#[cfg(feature = "sql")]
+mod execute;
 mod expr;
 pub mod functions;
 mod group;
@@ -33,24 +39,52 @@ mod group;
 pub mod macro_support;
 mod model;
 mod projection;
+#[cfg(feature = "sql")]
+mod batch;
 mod queryable;
+mod row;
+#[cfg(feature = "dbctx")]
+mod shared;
 #[cfg(feature = "sea-query")]
 mod sea;
 #[cfg(feature = "sql")]
 mod sql;
+#[cfg(feature = "db-sqlite")]
+mod sqlite;
+#[cfg(feature = "db-sqlite-async")]
+mod sqlx_sqlite;
 mod value;
 
 #[cfg(feature = "sql")]
 pub use dialect::{Dialect, MySql, Postgres, Sqlite};
-pub use entity::{Entity, QuerySource};
-pub use expr::{AggregateFunction, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node};
+#[cfg(feature = "sql")]
+pub use batch::{Batch, BatchItem};
+#[cfg(feature = "dbctx")]
+pub use change::Change;
+#[cfg(feature = "dbctx")]
+pub use dbctx::{ChangeQueue, DataSource, Table};
+#[cfg(feature = "dbctx")]
+pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
+pub use entity::{Entity, EntityValues, QuerySource};
+#[cfg(feature = "sql")]
+pub use execute::{AsyncExecutor, Executor};
+pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node};
 pub use group::{Group, GroupedQueryable};
 pub use linqrs_macros::Entity;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};
 pub use projection::Projection;
-pub use queryable::{Ordered, Queryable, Scalar, Unordered};
+pub use queryable::{Ordered, QueryOperand, Queryable, Scalar, Unordered};
+pub use row::{FromRow, FromValue, QueryError, RowReader};
 #[cfg(feature = "sea-query")]
 pub use sea::SeaQuery;
 #[cfg(feature = "sql")]
 pub use sql::SqlQuery;
 pub use value::{SqlValue, Value};
+
+/// The `rusqlite` crate that [`Executor`] is implemented for, version 0.43. A `rusqlite`
+/// dependency of your own must be the same version.
+#[cfg(feature = "db-sqlite")]
+pub use rusqlite;
+/// The `sqlx` crate that [`AsyncExecutor`] is implemented for, version 0.9.
+#[cfg(feature = "db-sqlite-async")]
+pub use sqlx;

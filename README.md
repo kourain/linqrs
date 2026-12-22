@@ -51,6 +51,9 @@ Operators that throw in .NET return a value instead. `first`, `element_at` and `
 | `sql` | yes | The built-in translator: `to_sql` with `Postgres`, `Sqlite` or `MySql` returns SQL text and its parameters. |
 | `sea-query` | no | `translate(&SeaQuery)` returns a `sea_query::SelectStatement` for SeaORM, `sea-query-binder` or any sea-query backend. |
 | `query` | with either | `Queryable`, `#[derive(Entity)]`, `query!` and `expr!`, without a translator. |
+| `db-sqlite` | no | Runs queries on SQLite with `rusqlite`: `to_list_on(&connection)` and `execute_on(&connection)`. Includes `sql`. |
+| `db-sqlite-async` | no | Runs queries on SQLite with `sqlx` and Tokio: `to_list_on_async(&pool)` and `execute_on_async(&pool)`. Includes `sql`. |
+| `dbctx` | no | Binds a query to a connection or pool, like `DbSet<T>`: `Table<E, S>`, `to_list()`, `first_async()`. Combine it with `db-sqlite` or `db-sqlite-async`. |
 
 With `default-features = false` and no feature, only the iterator operators remain. Every translator implements `linqrs::query::Translator`, and `Queryable::model()` exposes the query as a `QueryModel`, so another backend can be added outside this crate.
 
@@ -59,6 +62,8 @@ With `default-features = false` and no feature, only the iterator operators rema
 linqrs = { path = "../linqrs" }
 # sea-query only
 linqrs = { path = "../linqrs", default-features = false, features = ["sea-query"] }
+# Run queries on SQLite, blocking and async, on tables bound to the database
+linqrs = { path = "../linqrs", features = ["db-sqlite", "db-sqlite-async", "dbctx"] }
 ```
 
 Rust cannot inspect a closure at run time, so the `query!` macro reads the closures of a method chain at compile time and turns them into an expression tree. A translator then renders the tree.
@@ -128,7 +133,7 @@ Anything else that uses `u`, such as a cast or an unknown method, is a compile e
 | Elements | `first`, `first_or_default`, `single`, `single_or_default`, `last`, `last_or_default`, `element_at`, `element_at_or_default`, `min_by`, `max_by` | `LIMIT 1`, `LIMIT 2`, `OFFSET n` |
 | Aggregation | `count`, `long_count`, `any`, `all`, `contains`, `sum`, `min`, `max`, `average` | `COUNT(*)`, `EXISTS`, `NOT EXISTS`, `IN`, `SUM`, `MIN`, `MAX`, `AVG` |
 
-A query only builds a statement. Operators that run a query in .NET, such as `first` or `count`, return a `Scalar` that renders the statement, and the `_or_default` variants differ from the others only in the Rust type they promise. Calling `where_`, `order_by` or `distinct` after `skip` or `take` wraps the paged query in a subquery, as LINQ semantics require, and so does `where_` after a group's `select`.
+A query only builds a statement until it is run (see [Running queries](#running-queries)). Operators that run a query in .NET, such as `first` or `count`, return a `Scalar` that renders the statement and decodes its result. Calling `where_`, `order_by` or `distinct` after `skip` or `take` wraps the paged query in a subquery, as LINQ semantics require, and so does `where_` after a group's `select`.
 
 After a join, closures receive both tables' columns as a tuple, and columns are qualified with the aliases `j0`, `j1` and so on. A group closure receives a `Group` with `key()`, `count()`, `long_count()`, `sum`, `min`, `max` and `average`:
 
@@ -154,11 +159,13 @@ let totals = query!(User::query()
 // GROUP BY "j0"."name" HAVING COUNT(*) > $3 ORDER BY SUM("j1"."total") DESC
 ```
 
-`Queryable` leaves out the operators that SQL cannot express and that Entity Framework Core does not translate either: `Aggregate`, `AggregateBy`, `Append`, `Prepend`, `Chunk`, `Index`, `SequenceEqual`, `SkipWhile`, `TakeWhile`, `SkipLast`, `TakeLast`, `Zip`, `DistinctBy`, `UnionBy`, `IntersectBy`, `ExceptBy`, a standalone `GroupJoin` and `DefaultIfEmpty`. `Cast` and `OfType` are left out on purpose, and Entity Framework features that need a database connection or change tracking, such as `Include`, `AsNoTracking`, `ToListAsync` or `SaveChanges`, are out of scope.
+`Queryable` leaves out the operators that SQL cannot express and that Entity Framework Core does not translate either: `Aggregate`, `AggregateBy`, `Append`, `Prepend`, `Chunk`, `Index`, `SequenceEqual`, `SkipWhile`, `TakeWhile`, `SkipLast`, `TakeLast`, `Zip`, `DistinctBy`, `UnionBy`, `IntersectBy`, `ExceptBy`, a standalone `GroupJoin` and `DefaultIfEmpty`. `Cast` and `OfType` are left out on purpose, and Entity Framework features that need a database connection or change tracking, such as `Include`, `AsNoTracking` or `SaveChanges`, are out of scope.
 
 Current limits:
 
-- Queries only render SQL. Running them against a database is not implemented yet.
+- Only SQLite can run queries. Other databases only render SQL for now.
+- There is no change tracking: `update` writes every column, and `save_changes` writes one entity per statement.
+- A query reads every row into memory before it returns. There is no streaming iterator yet.
 - The macros expand to paths under `::linqrs`, so the crate must be used under that name.
 - `len()` counts characters in SQL but bytes in Rust. Whether `LIKE` is case-sensitive depends on the database and its collation.
 - After a subquery, outer clauses refer to columns by name, so a column that an inner `select` computed or dropped cannot be used.
@@ -176,3 +183,160 @@ let (sql, values) = users.translate(&SeaQuery).build(PostgresQueryBuilder);
 ```
 
 With sea-query, a pattern taken from a column, such as `u.name.starts_with(u.code)`, uses `CONCAT`, which SQLite supports from version 3.44. A `skip` without `take` adds `LIMIT 9223372036854775807`, because sea-query writes a bare `OFFSET` that MySQL and SQLite reject.
+
+## Running queries
+
+With `db-sqlite` or `db-sqlite-async`, a query runs on SQLite and returns Rust values. There are two ways to give it the database: bind it to a source once, like a `DbContext`, or pass a connection each time it runs.
+
+### Tables bound to a database (`dbctx`)
+
+With the `dbctx` feature, a query carries its source, like the provider of an `IQueryable`. `Table<E, S>` is the query over the whole table of `E` on source `S`, like `DbSet<E>`. Keep one per entity in a struct, as a `DbContext` keeps its `DbSet` properties:
+
+```rust
+use linqrs::query::Table;
+use linqrs::query::sqlx::SqlitePool;
+
+struct AppDb {
+    user: Table<User, SqlitePool>,
+    order: Table<Order, SqlitePool>,
+}
+
+let pool = SqlitePool::connect("sqlite:app.db").await?;
+let db = AppDb { user: Table::from_source(pool.clone()), order: Table::from_source(pool) };
+
+let user: User = query!(db.user.where_(|m| m.id == 1)).first_async().await?;
+let maybe: Option<User> = query!(db.user.where_(|m| m.id == 9)).first_or_default_async().await?;
+let adults: Vec<User> = query!(db.user.where_(|m| m.age >= 18).order_by(|m| m.name)).to_list_async().await?;
+let count: usize = db.user.count_async().await?;
+let total: f64 = query!(db.order.sum_async(|o| o.total)).await?;
+let pairs = query!(db.user.join(&db.order, |u| u.id, |o| o.user_id).select(|(u, o)| (u.name, o.total))).to_list_async().await?;
+```
+
+| C# | Rust |
+| --- | --- |
+| `_db.User.Where(m => m.Id == 1).FirstAsync()` | `query!(db.user.where_(\|m\| m.id == 1)).first_async().await?` |
+| `ToListAsync`, `FirstOrDefaultAsync`, `SingleAsync`, `CountAsync`, `AnyAsync`, `SumAsync`, ... | `to_list_async`, `first_or_default_async`, `single_async`, `count_async`, `any_async`, `sum_async`, ... |
+| `ToList()` | `to_list()` |
+| `First()`, `Count()`, `Sum()` | `first().execute()`, `count().execute()`, `sum(...).execute()` |
+
+Operators take `&self` and return a new query, as LINQ operators do, so `db.user` stays usable after a query and can be queried through `&AppDb`. The futures borrow nothing, so `tokio::spawn(db.user.count_async())` works.
+
+Every source implements `DataSource`. The async operators run on a `sqlx::SqlitePool`, a reference to one, or a `SharedConnection<SqliteConnection>`. The blocking operators run on `&rusqlite::Connection`, `Rc<Connection>`, `Arc<Connection>` or a `SharedConnection<rusqlite::Connection>`. The blocking forms of `First` and `Count` are `first().execute()` and `count().execute()`, because `first()` and `count()` already name the operators that build the query. `with_source(source)` binds a query built from `User::query()`. `join`, `union` and the other operators that take a second query accept it by value or by reference, on any source.
+
+### One connection, transactions and `save_changes`
+
+`SharedConnection` is one connection shared by every table, like the connection of a `DbContext`. Clones share the connection, its transaction and its pending changes. It wraps a `rusqlite::Connection` for the blocking operators, or a `sqlx::SqliteConnection` for the async ones, opened with `SharedConnection::connect(url)` or taken from a pool with `SharedConnection::acquire(&pool)` for the length of a request.
+
+```rust
+use linqrs::query::sqlx::SqliteConnection;
+use linqrs::query::{SharedConnection, Table};
+
+struct AppDb {
+    conn: SharedConnection<SqliteConnection>,
+    user: Table<User, SharedConnection<SqliteConnection>>,
+    order: Table<Order, SharedConnection<SqliteConnection>>,
+}
+
+let conn = SharedConnection::acquire(&pool).await?;
+let db = AppDb { user: Table::from_source(conn.clone()), order: Table::from_source(conn.clone()), conn };
+
+db.user.add(&User { id: 0, name: "Finn".into(), age: 30, email: None });  // INSERT, the database chooses the id
+eve.age += 1;
+db.user.update(&eve);                                                     // UPDATE ... WHERE "id" = ?
+db.order.remove(&old_order);                                              // DELETE ... WHERE "id" = ?
+let rows = db.conn.save_changes_async().await?;                           // all three, or none
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `db.Users.Add(user)`, `AddRange` | `db.user.add(&user)`, `add_range` |
+| `db.Users.Update(user)`, `UpdateRange` | `db.user.update(&user)`, `update_range` |
+| `db.Users.Remove(user)`, `RemoveRange` | `db.user.remove(&user)`, `remove_range` |
+| `SaveChanges()`, `SaveChangesAsync()` | `conn.save_changes()`, `conn.save_changes_async()` |
+| `ChangeTracker.HasChanges()`, `ChangeTracker.Clear()` | `conn.has_changes()`, `conn.discard_changes()` |
+| `Database.BeginTransaction()`, `Commit()`, `Rollback()` | `conn.begin()`, `commit()`, `rollback()` (`.await` for async) |
+| `DbUpdateConcurrencyException` | `QueryError::RowNotFound` |
+
+- `add`, `update` and `remove` only queue a `Change`. `save_changes` writes the queue in order inside one savepoint, so a failure rolls back every change of that call and leaves them all queued. `conn.pending_changes()` lists them, and `Change::to_sql` shows their SQL.
+- An update or delete that finds no row fails with `RowNotFound`, as Entity Framework fails with `DbUpdateConcurrencyException`.
+- The key is the field marked `#[entity(key)]`, or else the field named `id`. A single integer key is generated by the database: `add` leaves it out when it is `0`. `update` and `remove` do not compile for an entity without a key.
+- There is no change tracking: `update` writes every column of the entity it is given. Queries do not see queued changes until `save_changes`. The generated key of an added entity is not written back, so query for it if you need it. For many rows at once, use `execute_update` and `execute_delete` below.
+- A transaction from `begin` covers every table and every `save_changes` on the connection until `commit` or `rollback`. Dropping it rolls it back: at once for `rusqlite`, and on the next use of the connection for `sqlx`, since `Drop` cannot wait.
+- Queries on a `SharedConnection` run one at a time. Use a pool when requests must read in parallel, and one `SharedConnection` for each request or unit of work, as with a scoped `DbContext`.
+
+### Bulk updates and deletes
+
+`execute_update` and `execute_delete` change every row a query selects in one statement, without loading the rows, like `ExecuteUpdate` and `ExecuteDelete` of Entity Framework 7. They run at once, not at `save_changes`, and return the number of rows they changed. In the closure of `execute_update`, `column.set(value)` is `SetProperty`, and the value may use the row's columns.
+
+```rust
+let deleted = query!(db.user.where_(|u| u.age < 18)).execute_delete_async().await?;
+let changed = query!(db.user.where_(|u| u.age >= 18).execute_update_async(|u| (u.age.set(u.age + 1), u.email.set(None)))).await?;
+// UPDATE "users" SET "age" = "age" + ?, "email" = ? WHERE "age" >= ?
+
+let sql = query!(User::query().order_by(|u| u.age).take(2)).to_delete_sql(&Sqlite);
+// DELETE FROM "users" WHERE "id" IN (SELECT "id" FROM "users" ORDER BY "age" LIMIT 2)
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `ExecuteDelete()`, `ExecuteDeleteAsync()` | `execute_delete()`, `execute_delete_async()`, or `execute_delete_on(&connection)` |
+| `ExecuteUpdate(s => s.SetProperty(u => u.Age, u => u.Age + 1))` | `execute_update(\|u\| u.age.set(u.age + 1))`, `_async`, `_on` |
+| `ToQueryString()` | `to_delete_sql(&dialect)`, `to_update_sql(&dialect, setters)` |
+
+A query that only filters uses its `WHERE` clause. A query with `skip`, `take` or `distinct` finds its rows by key, `WHERE "id" IN (SELECT "id" ...)`, and panics for an entity without a key.
+
+### Batches of queries
+
+`batch` and `batch_async` on a `SharedConnection` run several queries together and return their results as a tuple. The queries run under one lock and in one savepoint, so they all see the same state of the database and no other query on the connection runs between them. Pass a tuple of up to eight queries, `Queryable`s for their rows and `Scalar`s for one value, by value or by reference, or a `Vec` of one kind.
+
+```rust
+let (user, order_count, orders) = conn.batch_async((
+    query!(db.user.where_(|u| u.id == 1)).first(),
+    db.order.count(),
+    query!(db.order.where_(|o| o.user_id == 1)),
+)).await?;
+```
+
+SQLite runs in the process, so a batch saves no network round trips: it runs the queries one after another. What it adds is consistency: in Entity Framework the same needs a transaction around the queries.
+
+### Passing a connection
+
+A query without a source runs with `to_list_on(&connection)`. An operator that returns one value, such as `first`, `count` or `sum`, runs with `execute_on(&connection)`. The `_async` forms, `to_list_on_async` and `execute_on_async`, also take a `&mut SqliteConnection`, which cannot be a bound source because it cannot be shared.
+
+```rust
+use linqrs::query::rusqlite::Connection;
+
+let connection = Connection::open("app.db")?;
+let adults: Vec<User> = query!(User::query().where_(|u| u.age >= 18).order_by(|u| u.name)).to_list_on(&connection)?;
+let names: Vec<(i64, String)> = query!(User::query().select(|u| (u.id, u.name))).to_list_on(&connection)?;
+let eve: Option<User> = query!(User::query().where_(|u| u.name == "Eve")).first_or_default().execute_on(&connection)?;
+
+let mut transaction = pool.begin().await?;
+let count: usize = User::query().count().execute_on_async(&mut *transaction).await?;
+```
+
+| Runs on | Blocking (`db-sqlite`) | Async (`db-sqlite-async`) |
+| --- | --- | --- |
+| A connection | `&rusqlite::Connection` | `&mut sqlx::SqliteConnection` |
+| A transaction | `&rusqlite::Transaction` | `&mut *transaction` |
+| A pool | | `&sqlx::SqlitePool` |
+
+### Rows and errors
+
+Rows are read in the order of the select list:
+
+- `#[derive(Entity)]` implements `FromRow`, so an entity reads its columns in field order.
+- A `select` reads one column type or a tuple of them.
+- A join reads a tuple of entities. The inner side of a `left_join` is `None` when all its columns are `NULL`.
+- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>` and `Option` of any of them. Implement `FromValue` to read your own.
+
+Failures follow .NET and are returned as `QueryError`:
+
+| .NET | `QueryError` |
+| --- | --- |
+| `First`, `Single`, `Last` or `ElementAt` on no rows: `InvalidOperationException` | `NoElements` |
+| `Single` or `SingleOrDefault` on two rows: `InvalidOperationException` | `MoreThanOneElement` |
+| `NULL` read into a non-nullable property | `Conversion`, with the column position, the Rust type and the value |
+| A database error, such as `SqliteException` | `Database`, with the driver's error |
+
+`Executor` and `AsyncExecutor` are the traits behind every way of running a query. Implement them, and `DataSource` for a bound source, to run queries on another database. `rusqlite` and `sqlx` must link the same SQLite library, so the crate uses `rusqlite` 0.43 with `sqlx` 0.9 and re-exports both as `linqrs::query::rusqlite` and `linqrs::query::sqlx`. Use the re-exports, or depend on the same versions.

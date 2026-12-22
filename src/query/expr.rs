@@ -339,6 +339,23 @@ impl<T> Column<T> {
         self.name
     }
 
+    /// Sets the column to `value` in `execute_update`, like `SetProperty` in Entity Framework.
+    /// In a query closure, write `u.age.set(u.age + 1)`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Column, IntoExpr};
+    ///
+    /// let age = Column::<i32>::new("age");
+    /// let assignment = age.set(age.into_expr());
+    /// assert_eq!(assignment.column(), "age");
+    /// ```
+    pub fn set(self, value: Expr<T>) -> Assignment {
+        Assignment {
+            column: self.name,
+            value: value.into_node(),
+        }
+    }
+
     /// The position of the column's table in a join, or `None` outside joins.
     ///
     /// ```no_run
@@ -411,3 +428,89 @@ impl<T> IntoExpr for Expr<T> {
         self
     }
 }
+
+/// One `SET column = value` of `execute_update`, made by [`Column::set`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment {
+    column: &'static str,
+    value: Node,
+}
+
+impl Assignment {
+    /// The column that is set.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Column, IntoExpr};
+    ///
+    /// let name = Column::<String>::new("name");
+    /// assert_eq!(name.set(name.into_expr()).column(), "name");
+    /// ```
+    pub fn column(&self) -> &'static str {
+        self.column
+    }
+
+    /// The new value of the column.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Column, IntoExpr, Node};
+    ///
+    /// let name = Column::<String>::new("name");
+    /// assert!(matches!(name.set(name.into_expr()).value(), Node::Column { .. }));
+    /// ```
+    pub fn value(&self) -> &Node {
+        &self.value
+    }
+}
+
+/// What the closure of `execute_update` returns: one [`Assignment`], a tuple of up to eight,
+/// or a `Vec` of them.
+pub trait Assignments {
+    /// The assignments, in order.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Assignments, Column, IntoExpr};
+    ///
+    /// let (age, name) = (Column::<i32>::new("age"), Column::<String>::new("name"));
+    /// assert_eq!((age.set(age.into_expr()), name.set(name.into_expr())).into_assignments().len(), 2);
+    /// ```
+    fn into_assignments(self) -> Vec<Assignment>;
+}
+
+impl Assignments for Assignment {
+    fn into_assignments(self) -> Vec<Assignment> {
+        vec![self]
+    }
+}
+
+impl Assignments for Vec<Assignment> {
+    fn into_assignments(self) -> Vec<Assignment> {
+        self
+    }
+}
+
+/// `Assignment`, once for each name it is given.
+macro_rules! assignment_type {
+    ($name:ident) => {
+        Assignment
+    };
+}
+
+macro_rules! impl_assignments {
+    ($($name:ident),+) => {
+        impl Assignments for ($(assignment_type!($name),)+) {
+            fn into_assignments(self) -> Vec<Assignment> {
+                let ($($name,)+) = self;
+                vec![$($name),+]
+            }
+        }
+    };
+}
+
+impl_assignments!(a);
+impl_assignments!(a, b);
+impl_assignments!(a, b, c);
+impl_assignments!(a, b, c, d);
+impl_assignments!(a, b, c, d, e);
+impl_assignments!(a, b, c, d, e, f);
+impl_assignments!(a, b, c, d, e, f, g);
+impl_assignments!(a, b, c, d, e, f, g, h);

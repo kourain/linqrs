@@ -23,6 +23,18 @@ const QUERY_METHODS: &[&str] = &[
     "average",
     "min_by",
     "max_by",
+    "all_async",
+    "sum_async",
+    "min_async",
+    "max_async",
+    "average_async",
+    "min_by_async",
+    "max_by_async",
+    "execute_update",
+    "to_update_sql",
+    "execute_update_on",
+    "execute_update_async",
+    "execute_update_on_async",
 ];
 
 pub fn closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
@@ -273,6 +285,12 @@ impl Translator {
     fn method(&self, call: &ExprMethodCall) -> syn::Result<TokenStream> {
         let span = call.span();
         let name = call.method.to_string();
+        // `u.age.set(value)` in `execute_update` keeps the column and translates the value.
+        if name == "set" && call.args.len() == 1 && self.is_column(&call.receiver) {
+            let column = &call.receiver;
+            let value = self.expr(&call.args[0])?;
+            return Ok(quote_spanned!(span=> (#column).set(#value)));
+        }
         if self.mentions(&call.receiver) {
             let receiver = self.expr(&call.receiver)?;
             return match (name.as_str(), call.args.len()) {

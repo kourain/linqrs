@@ -226,6 +226,7 @@ fn value(value: &Value) -> SeaExpr {
         Value::Int(value) => SeaExpr::val(*value),
         Value::Float(value) => SeaExpr::val(*value),
         Value::Text(value) => SeaExpr::val(value.clone()),
+        Value::Blob(value) => SeaExpr::val(value.clone()),
     }
 }
 

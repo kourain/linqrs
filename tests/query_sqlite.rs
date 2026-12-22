@@ -113,6 +113,7 @@ fn builtin_params(query: SqlQuery) -> (String, Vec<SqliteValue>) {
             Value::Int(value) => SqliteValue::Integer(value),
             Value::Float(value) => SqliteValue::Real(value),
             Value::Text(value) => SqliteValue::Text(value),
+            Value::Blob(value) => SqliteValue::Blob(value),
         })
         .collect();
     (query.sql, params)

@@ -1,4 +1,4 @@
-use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, Node};
+use super::expr::{AggregateFunction, Assignment, BinaryOp, Function, LikeKind, Node};
 use super::{Dialect, Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
@@ -6,6 +6,42 @@ use super::{Dialect, Direction, JoinKind, QueryModel, SetOperator, Source, State
 pub struct SqlQuery {
     pub sql: String,
     pub params: Vec<Value>,
+}
+
+/// `DELETE` of the rows of `table` that `model` selects, for `execute_delete`.
+pub(crate) fn delete<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key: &[&'static str], model: &QueryModel) -> SqlQuery {
+    let mut writer = Writer::new(dialect);
+    writer.sql.push_str("DELETE FROM ");
+    writer.identifier(table);
+    writer.rows_of(key, model);
+    writer.finish()
+}
+
+/// `UPDATE` of the rows of `table` that `model` selects, for `execute_update`.
+pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key: &[&'static str], model: &QueryModel, assignments: &[Assignment]) -> SqlQuery {
+    assert!(!assignments.is_empty(), "execute_update needs at least one `set`");
+    let mut writer = Writer::new(dialect);
+    writer.sql.push_str("UPDATE ");
+    writer.identifier(table);
+    writer.sql.push_str(" SET ");
+    writer.list(assignments, |writer, assignment| {
+        writer.identifier(assignment.column());
+        writer.sql.push_str(" = ");
+        writer.node(assignment.value());
+    });
+    writer.rows_of(key, model);
+    writer.finish()
+}
+
+/// Whether `model` filters its table and nothing more, so that an `UPDATE` or `DELETE` can
+/// use its `WHERE` clause directly. An ordering without paging does not change the rows.
+fn filters_only(model: &QueryModel) -> bool {
+    matches!(model.source, Source::Table { alias: None, .. })
+        && model.projection.is_none()
+        && !model.distinct
+        && model.group_by.is_empty()
+        && model.having.is_none()
+        && !model.is_paged()
 }
 
 impl<D: Dialect + ?Sized> Translator for D {
@@ -297,6 +333,31 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             self.sql.push_str(") AS ");
             self.alias();
         }
+    }
+
+    /// The `WHERE` clause of an `UPDATE` or `DELETE` that changes the rows `model` selects:
+    /// its own filter, or else `key IN (SELECT key ...)`, as Entity Framework does for a query
+    /// with `Skip` or `Take`.
+    fn rows_of(&mut self, key: &[&'static str], model: &QueryModel) {
+        if filters_only(model) {
+            self.filter(model);
+            return;
+        }
+        assert!(!key.is_empty(), "execute_update and execute_delete need a key on a query with skip, take or distinct");
+        let columns: Vec<Node> = key.iter().map(|name| Node::Column { table: None, name }).collect();
+        self.sql.push_str(" WHERE ");
+        if key.len() > 1 {
+            self.sql.push('(');
+        }
+        self.list(key, |writer, name| writer.identifier(name));
+        if key.len() > 1 {
+            self.sql.push(')');
+        }
+        self.sql.push_str(" IN (");
+        let mut rows = model.clone();
+        rows.projection = Some(columns);
+        self.select(&rows);
+        self.sql.push(')');
     }
 
     fn filter(&mut self, state: &QueryModel) {

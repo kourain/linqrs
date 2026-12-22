@@ -1,0 +1,321 @@
+use std::any::type_name;
+use std::error::Error;
+use std::fmt;
+
+use super::Value;
+
+/// Failures of running a query, like the exceptions that `ToList` or `First` throw in
+/// Entity Framework.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum QueryError {
+    /// `first`, `single`, `last` or `element_at` found no row.
+    NoElements,
+    /// `single` or `single_or_default` found more than one row.
+    MoreThanOneElement,
+    /// A column's value does not convert to the Rust type of its field, such as `NULL` for
+    /// an `i64`.
+    Conversion {
+        /// The column's position in the row, counted from 0.
+        column: usize,
+        /// The Rust type the value was read as.
+        expected: &'static str,
+        /// The value the database returned.
+        found: Value,
+    },
+    /// A row has fewer columns than the Rust type reads.
+    MissingColumn {
+        /// The position of the first missing column, counted from 0.
+        column: usize,
+    },
+    /// An update or delete of `save_changes` found no row with the entity's key, as
+    /// `DbUpdateConcurrencyException` reports in Entity Framework. No change was written.
+    RowNotFound {
+        /// The statement that changed no row.
+        sql: String,
+    },
+    /// The database or its driver reported an error.
+    Database(Box<dyn Error + Send + Sync>),
+}
+
+impl QueryError {
+    /// Wraps an error from the database driver.
+    ///
+    /// ```no_run
+    /// use linqrs::query::QueryError;
+    ///
+    /// let error = QueryError::database(std::io::Error::other("disk full"));
+    /// assert_eq!(error.to_string(), "database error: disk full");
+    /// ```
+    pub fn database(error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        QueryError::Database(error.into())
+    }
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueryError::NoElements => f.write_str("sequence contains no elements"),
+            QueryError::MoreThanOneElement => f.write_str("sequence contains more than one element"),
+            QueryError::Conversion { column, expected, found } => write!(f, "column {column}: cannot read {found:?} as `{expected}`"),
+            QueryError::MissingColumn { column } => write!(f, "the row has no column {column}"),
+            QueryError::RowNotFound { sql } => write!(f, "no row was changed by `{sql}`"),
+            QueryError::Database(error) => write!(f, "database error: {error}"),
+        }
+    }
+}
+
+impl Error for QueryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            QueryError::Database(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+/// The values of one result row, read from left to right by [`FromRow`].
+#[derive(Debug)]
+pub struct RowReader {
+    values: std::vec::IntoIter<Value>,
+    column: usize,
+}
+
+impl RowReader {
+    /// Starts reading `values` at the first column.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{RowReader, Value};
+    ///
+    /// let mut row = RowReader::new(vec![Value::Int(7), Value::Text("Eve".into())]);
+    /// assert_eq!(row.read::<i64>().unwrap(), 7);
+    /// assert_eq!(row.read::<String>().unwrap(), "Eve");
+    /// ```
+    pub fn new(values: Vec<Value>) -> Self {
+        Self { values: values.into_iter(), column: 0 }
+    }
+
+    /// Reads the next column as `T`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{QueryError, RowReader, Value};
+    ///
+    /// let mut row = RowReader::new(vec![Value::Null]);
+    /// assert!(matches!(row.read::<i64>(), Err(QueryError::Conversion { column: 0, .. })));
+    /// ```
+    pub fn read<T: FromValue>(&mut self) -> Result<T, QueryError> {
+        let column = self.column;
+        let value = self.values.next().ok_or(QueryError::MissingColumn { column })?;
+        self.column += 1;
+        T::from_value(value).map_err(|found| QueryError::Conversion {
+            column,
+            expected: type_name::<T>(),
+            found,
+        })
+    }
+
+    /// The columns not read yet.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{RowReader, Value};
+    ///
+    /// let mut row = RowReader::new(vec![Value::Int(1), Value::Null]);
+    /// row.read::<i64>().unwrap();
+    /// assert_eq!(row.remaining(), [Value::Null]);
+    /// ```
+    pub fn remaining(&self) -> &[Value] {
+        self.values.as_slice()
+    }
+
+    /// Skips `count` columns.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{RowReader, Value};
+    ///
+    /// let mut row = RowReader::new(vec![Value::Null, Value::Int(2)]);
+    /// row.skip(1);
+    /// assert_eq!(row.read::<i64>().unwrap(), 2);
+    /// ```
+    pub fn skip(&mut self, count: usize) {
+        for _ in 0..count {
+            if self.values.next().is_some() {
+                self.column += 1;
+            }
+        }
+    }
+}
+
+/// Rust types read from one column. Implement it to read your own column types.
+pub trait FromValue: Sized {
+    /// Converts a column's value, or returns it back when it does not convert.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{FromValue, Value};
+    ///
+    /// assert_eq!(i32::from_value(Value::Int(7)), Ok(7));
+    /// assert_eq!(bool::from_value(Value::Int(1)), Ok(true));
+    /// assert_eq!(String::from_value(Value::Null), Err(Value::Null));
+    /// ```
+    fn from_value(value: Value) -> Result<Self, Value>;
+}
+
+macro_rules! impl_from_int {
+    ($($ty:ty),*) => {
+        $(
+            impl FromValue for $ty {
+                fn from_value(value: Value) -> Result<Self, Value> {
+                    match value {
+                        Value::Int(number) => <$ty>::try_from(number).map_err(|_| value),
+                        Value::Bool(flag) => Ok(<$ty>::from(flag)),
+                        other => Err(other),
+                    }
+                }
+            }
+        )*
+    };
+}
+
+impl_from_int!(i8, i16, i32, i64, u8, u16, u32, u64, usize);
+
+impl FromValue for f64 {
+    fn from_value(value: Value) -> Result<Self, Value> {
+        match value {
+            Value::Float(number) => Ok(number),
+            // SQLite returns whole numbers of a REAL column, and integer sums, as integers.
+            Value::Int(number) => Ok(number as f64),
+            other => Err(other),
+        }
+    }
+}
+
+impl FromValue for f32 {
+    fn from_value(value: Value) -> Result<Self, Value> {
+        f64::from_value(value).map(|number| number as f32)
+    }
+}
+
+impl FromValue for bool {
+    fn from_value(value: Value) -> Result<Self, Value> {
+        match value {
+            Value::Bool(flag) => Ok(flag),
+            Value::Int(0) => Ok(false),
+            Value::Int(1) => Ok(true),
+            other => Err(other),
+        }
+    }
+}
+
+impl FromValue for String {
+    fn from_value(value: Value) -> Result<Self, Value> {
+        match value {
+            Value::Text(text) => Ok(text),
+            other => Err(other),
+        }
+    }
+}
+
+impl FromValue for Vec<u8> {
+    fn from_value(value: Value) -> Result<Self, Value> {
+        match value {
+            Value::Blob(bytes) => Ok(bytes),
+            other => Err(other),
+        }
+    }
+}
+
+impl FromValue for Value {
+    fn from_value(value: Value) -> Result<Self, Value> {
+        Ok(value)
+    }
+}
+
+/// Rust types read from a result row: a column type, an `Option`, a tuple of them, or an
+/// entity, for which `#[derive(Entity)]` implements it.
+pub trait FromRow: Sized {
+    /// The number of columns the type reads.
+    const WIDTH: usize;
+
+    /// Reads [`WIDTH`](Self::WIDTH) columns from `row`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{FromRow, RowReader, Value};
+    ///
+    /// let mut row = RowReader::new(vec![Value::Int(7), Value::Null]);
+    /// let pair = <(i64, Option<String>)>::from_row(&mut row).unwrap();
+    /// assert_eq!(pair, (7, None));
+    /// ```
+    fn from_row(row: &mut RowReader) -> Result<Self, QueryError>;
+
+    /// The value of an `_or_default` operator that found no row: `Some(None)` for an
+    /// `Option`, otherwise `None`.
+    #[doc(hidden)]
+    fn missing() -> Option<Self> {
+        None
+    }
+
+    /// Reads a row that an `_or_default` operator found, as `Some` even when all its columns
+    /// are `NULL`.
+    #[doc(hidden)]
+    fn from_found_row(row: &mut RowReader) -> Result<Self, QueryError> {
+        Self::from_row(row)
+    }
+}
+
+impl<T: FromValue> FromRow for T {
+    const WIDTH: usize = 1;
+
+    fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
+        row.read()
+    }
+}
+
+/// `None` when every column of `T` is `NULL`, such as the inner side of a `left_join` with
+/// no match.
+impl<T: FromRow> FromRow for Option<T> {
+    const WIDTH: usize = T::WIDTH;
+
+    fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
+        let columns = row.remaining();
+        if columns.len() >= T::WIDTH && columns[..T::WIDTH].iter().all(|value| *value == Value::Null) {
+            row.skip(T::WIDTH);
+            Ok(None)
+        } else {
+            T::from_row(row).map(Some)
+        }
+    }
+
+    fn missing() -> Option<Self> {
+        Some(None)
+    }
+
+    fn from_found_row(row: &mut RowReader) -> Result<Self, QueryError> {
+        T::from_row(row).map(Some)
+    }
+}
+
+macro_rules! impl_tuple {
+    ($($name:ident),+) => {
+        impl<$($name: FromRow),+> FromRow for ($($name,)+) {
+            const WIDTH: usize = 0 $(+ $name::WIDTH)+;
+
+            fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
+                Ok(($($name::from_row(row)?,)+))
+            }
+        }
+    };
+}
+
+impl_tuple!(A);
+impl_tuple!(A, B);
+impl_tuple!(A, B, C);
+impl_tuple!(A, B, C, D);
+impl_tuple!(A, B, C, D, E);
+impl_tuple!(A, B, C, D, E, F);
+impl_tuple!(A, B, C, D, E, F, G);
+impl_tuple!(A, B, C, D, E, F, G, H);
+
+/// Reads every row as `T`.
+#[cfg(feature = "sql")]
+pub(crate) fn read_rows<T: FromRow>(rows: Vec<Vec<Value>>) -> Result<Vec<T>, QueryError> {
+    rows.into_iter().map(|values| T::from_row(&mut RowReader::new(values))).collect()
+}

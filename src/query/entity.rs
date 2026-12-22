@@ -110,3 +110,33 @@ impl<A: QuerySource, B: QuerySource> QuerySource for (A, B) {
         (A::columns_at(Some(first)), B::columns_at(Some(first + A::TABLES)))
     }
 }
+
+/// The values of an entity's columns and which of them form its key, for writing it with
+/// `add`, `update` and `remove`. `#[derive(Entity)]` implements it.
+pub trait EntityValues: Entity {
+    /// The positions in [`COLUMNS`](Entity::COLUMNS) of the key columns: the field marked
+    /// `#[entity(key)]`, or else the field named `id`. Empty when the entity has no key, and
+    /// then it cannot be updated or removed.
+    const KEY: &'static [usize];
+
+    /// The positions of the columns that the database generates when the value is `0`: an
+    /// integer key that is the only key, as in Entity Framework. `add` leaves them out of
+    /// the `INSERT` when they are `0`.
+    const GENERATED: &'static [usize];
+
+    /// The value of every column, in the order of [`COLUMNS`](Entity::COLUMNS).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// use linqrs::query::EntityValues;
+    ///
+    /// let user = User { id: 7, name: "Eve".into(), age: 25, email: None };
+    /// assert_eq!(user.values(), [Value::Int(7), Value::Text("Eve".into()), Value::Int(25), Value::Null]);
+    /// assert_eq!(User::KEY, [0]);
+    /// ```
+    fn values(&self) -> Vec<super::Value>;
+}

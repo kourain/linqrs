@@ -12,6 +12,8 @@ pub enum Value {
     Float(f64),
     /// A string, from `String` or `&str`.
     Text(String),
+    /// Binary data, from `Vec<u8>` or `&[u8]`.
+    Blob(Vec<u8>),
 }
 
 /// Rust values that can be bound as a parameter of SQL type `T`.
@@ -86,6 +88,18 @@ impl SqlValue<String> for String {
 impl SqlValue<String> for str {
     fn to_value(&self) -> Value {
         Value::Text(self.to_owned())
+    }
+}
+
+impl SqlValue<Vec<u8>> for Vec<u8> {
+    fn to_value(&self) -> Value {
+        Value::Blob(self.clone())
+    }
+}
+
+impl SqlValue<Vec<u8>> for [u8] {
+    fn to_value(&self) -> Value {
+        Value::Blob(self.to_vec())
     }
 }
 

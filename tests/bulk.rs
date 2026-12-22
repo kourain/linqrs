@@ -1,0 +1,175 @@
+mod db_common;
+mod query_common;
+
+use db_common::SCHEMA;
+use linqrs::query;
+use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
+use linqrs::query::sqlx::{Executor as _, SqliteConnection, SqlitePool};
+use linqrs::query::{Entity, Postgres, QueryError, SharedConnection, Sqlite, Table, Value};
+use query_common::{Order, User};
+
+/// An entity with a key of two columns.
+#[derive(Entity, Debug)]
+#[entity(table = "pairs")]
+struct Pair {
+    #[entity(key)]
+    left: i64,
+    #[entity(key)]
+    right: i64,
+    weight: i32,
+}
+
+// SQL
+
+#[test]
+fn delete_sql() {
+    let sql = query!(User::query().where_(|u| u.age < 18)).to_delete_sql(&Sqlite);
+    assert_eq!(sql.sql, r#"DELETE FROM "users" WHERE "age" < ?"#);
+    assert_eq!(sql.params, [Value::Int(18)]);
+    assert_eq!(User::query().to_delete_sql(&Sqlite).sql, r#"DELETE FROM "users""#);
+    // An ordering without paging does not change which rows are deleted.
+    assert_eq!(query!(User::query().order_by(|u| u.age)).to_delete_sql(&Sqlite).sql, r#"DELETE FROM "users""#);
+
+    // With paging, the rows are found by their key, as Entity Framework does.
+    let sql = query!(User::query().where_(|u| u.age > 20).order_by(|u| u.age).take(2)).to_delete_sql(&Postgres);
+    assert_eq!(sql.sql, r#"DELETE FROM "users" WHERE "id" IN (SELECT "id" FROM "users" WHERE "age" > $1 ORDER BY "age" LIMIT 2)"#);
+    let sql = query!(Pair::query().order_by(|p| p.weight).skip(1)).to_delete_sql(&Postgres);
+    assert_eq!(sql.sql, r#"DELETE FROM "pairs" WHERE ("left", "right") IN (SELECT "left", "right" FROM "pairs" ORDER BY "weight" OFFSET 1)"#);
+}
+
+#[test]
+fn update_sql() {
+    let bonus = 1;
+    let sql = query!(User::query().where_(|u| u.id == 2).to_update_sql(&Postgres, |u| u.age.set(u.age + bonus)));
+    assert_eq!(sql.sql, r#"UPDATE "users" SET "age" = "age" + $1 WHERE "id" = $2"#);
+    assert_eq!(sql.params, [Value::Int(1), Value::Int(2)]);
+
+    let sql = query!(User::query().where_(|u| u.email.is_none()).to_update_sql(&Sqlite, |u| (u.email.set(Some("none@example.com")), u.name.set(u.name.to_uppercase()))));
+    assert_eq!(sql.sql, r#"UPDATE "users" SET "email" = ?, "name" = UPPER("name") WHERE "email" IS NULL"#);
+
+    let sql = query!(User::query().to_update_sql(&Sqlite, |u| u.email.set(None)));
+    assert_eq!(sql.sql, r#"UPDATE "users" SET "email" = ?"#);
+    assert_eq!(sql.params, [Value::Null]);
+
+    let sql = query!(User::query().order_by(|u| u.id).take(1).to_update_sql(&Sqlite, |u| u.age.set(0)));
+    assert_eq!(sql.sql, r#"UPDATE "users" SET "age" = ? WHERE "id" IN (SELECT "id" FROM "users" ORDER BY "id" LIMIT 1)"#);
+}
+
+// Blocking
+
+fn connection() -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(SCHEMA).unwrap();
+    connection
+}
+
+#[test]
+fn execute_delete_and_update_on_a_connection() {
+    let connection = connection();
+    assert_eq!(query!(User::query().where_(|u| u.age < 18)).execute_delete_on(&connection).unwrap(), 1);
+    assert_eq!(User::query().count().execute_on(&connection).unwrap(), 4);
+
+    let changed = query!(User::query().where_(|u| u.age >= 30).execute_update_on(&connection, |u| (u.age.set(u.age + 1), u.email.set(None)))).unwrap();
+    assert_eq!(changed, 2);
+    let ages = query!(User::query().order_by(|u| u.id).select(|u| (u.age, u.email))).to_list_on(&connection).unwrap();
+    assert_eq!(ages, [(25, None), (35, None), (66, None), (25, Some("eve@example.com".to_owned()))]);
+
+    // The two youngest by id, found by key.
+    assert_eq!(query!(User::query().order_by(|u| u.id).take(2)).execute_delete_on(&connection).unwrap(), 2);
+    assert_eq!(query!(User::query().select(|u| u.id).order_by(|u| u.id)).to_list_on(&connection).unwrap(), [4, 5]);
+}
+
+#[test]
+fn execute_delete_and_update_on_bound_tables() {
+    let connection = connection();
+    let user: Table<User, &rusqlite::Connection> = Table::from_source(&connection);
+    assert_eq!(query!(user.where_(|u| u.id == 2).execute_update(|u| u.name.set("Robert"))).unwrap(), 1);
+    assert_eq!(query!(user.where_(|u| u.id == 2).select(|u| u.name)).first().execute().unwrap(), "Robert");
+    assert_eq!(query!(user.where_(|u| u.age > 60)).execute_delete().unwrap(), 1);
+    assert_eq!(user.count().execute().unwrap(), 4);
+}
+
+#[test]
+fn bulk_changes_run_inside_a_transaction() {
+    let conn = SharedConnection::new(connection());
+    let user: Table<User, SharedConnection<rusqlite::Connection>> = Table::from_source(conn.clone());
+    let transaction = conn.begin().unwrap();
+    assert_eq!(user.execute_delete().unwrap(), 5);
+    assert_eq!(user.count().execute().unwrap(), 0);
+    transaction.rollback().unwrap();
+    assert_eq!(user.count().execute().unwrap(), 5);
+}
+
+#[test]
+fn batch_runs_queries_together() {
+    let conn = SharedConnection::new(connection());
+    let user: Table<User, SharedConnection<rusqlite::Connection>> = Table::from_source(conn.clone());
+    let order: Table<Order, SharedConnection<rusqlite::Connection>> = Table::from_source(conn.clone());
+
+    let (anna, orders, adults, names) = conn
+        .batch((
+            query!(user.where_(|u| u.id == 1)).first(),
+            order.count(),
+            query!(user.where_(|u| u.age >= 18)).count(),
+            query!(user.order_by(|u| u.id).select(|u| u.name)).take(2),
+        ))
+        .unwrap();
+    assert_eq!((anna.name.as_str(), orders, adults), ("Anna", 4, 4));
+    assert_eq!(names, ["Anna", "Bob"]);
+
+    // A list of queries of one kind returns a list.
+    let counts = conn.batch(vec![query!(user.where_(|u| u.age < 30)).count(), query!(user.where_(|u| u.age >= 30)).count()]).unwrap();
+    assert_eq!(counts, [3, 2]);
+
+    // Queries by reference, and the error of the query that fails.
+    let everyone = user.clone();
+    let missing = query!(user.where_(|u| u.id == 99)).first();
+    assert!(matches!(conn.batch((&everyone, &missing)), Err(QueryError::NoElements)));
+}
+
+// Async
+
+async fn pool() -> SqlitePool {
+    let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    pool.execute(SCHEMA).await.unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn execute_delete_and_update_async() {
+    let pool = pool().await;
+    assert_eq!(query!(User::query().where_(|u| u.age < 18)).execute_delete_on_async(&pool).await.unwrap(), 1);
+    let user: Table<User, SqlitePool> = Table::from_source(pool.clone());
+    assert_eq!(query!(user.where_(|u| u.id == 5).execute_update_async(|u| u.age.set(u.age * 2))).await.unwrap(), 1);
+    assert_eq!(query!(user.where_(|u| u.id == 5).select(|u| u.age)).first_async().await.unwrap(), 50);
+    assert_eq!(query!(user.where_(|u| u.age > 60)).execute_delete_async().await.unwrap(), 1);
+    assert_eq!(user.count_async().await.unwrap(), 3);
+
+    // The futures borrow nothing.
+    let task = tokio::spawn(query!(user.where_(|u| u.id == 2)).execute_delete_async());
+    assert_eq!(task.await.unwrap().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn bulk_changes_and_batches_on_a_shared_connection() {
+    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+    conn.lock().await.unwrap().execute(SCHEMA).await.unwrap();
+    let user: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+    let order: Table<Order, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+
+    let transaction = conn.begin().await.unwrap();
+    assert_eq!(query!(order.where_(|o| o.total < 10.0)).execute_delete_async().await.unwrap(), 2);
+    assert_eq!(query!(user.execute_update_async(|u| u.age.set(u.age + 1))).await.unwrap(), 5);
+    transaction.commit().await.unwrap();
+
+    let (count, ages, oldest) = conn
+        .batch_async((order.count(), query!(user.order_by(|u| u.id).select(|u| u.age)), query!(user.select(|u| u.name).max_by(|u| u.age))))
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(ages, [18, 26, 35, 66, 26]);
+    assert_eq!(oldest.as_deref(), Some("Chris"));
+
+    let missing = query!(user.where_(|u| u.id == 99)).single();
+    assert!(matches!(conn.batch_async((user.count(), missing)).await, Err(QueryError::NoElements)));
+}

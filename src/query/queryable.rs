@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 
 use super::expr::{AggregateFunction, BinaryOp, Function, Node};
 #[cfg(feature = "sql")]
-use super::{Dialect, SqlQuery};
+use super::{Dialect, FromRow, QueryError, RowReader, SqlQuery};
 use super::{
     Direction, Entity, Expr, GroupedQueryable, JoinKind, Projection, QueryModel, QuerySource, SetOperator, Source, SqlValue, Statement, Translator,
     Value,
@@ -29,9 +29,16 @@ pub struct Unordered;
 /// ```
 ///
 /// A query only builds a statement: render it with [`to_sql`](Self::to_sql) or
-/// [`translate`](Self::translate) and run it with a database library of your choice.
-pub struct Queryable<E, R = E, O = Unordered> {
+/// [`translate`](Self::translate) and run it with a database library of your choice, or run it
+/// with `to_list_on` and the `db-sqlite` or `db-sqlite-async` feature.
+///
+/// `S` is the query's source, like the provider of an `IQueryable`: `()` for a query that is
+/// not bound to a database, or a connection or pool with the `dbctx` feature, which runs the
+/// query with `to_list()` or `first_async()`. Operators take `&self` and return a new query,
+/// like LINQ operators, so a query kept in a field can be queried many times.
+pub struct Queryable<E, R = E, O = Unordered, S = ()> {
     state: QueryModel,
+    source: S,
     _marker: Marker<E, R, O>,
 }
 
@@ -51,11 +58,7 @@ impl<E: Entity> Queryable<E> {
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users""#);
     /// ```
     pub fn new() -> Self {
-        Self::from_state(QueryModel::new(Source::Table {
-            name: E::TABLE,
-            columns: E::COLUMNS,
-            alias: None,
-        }))
+        Self::from_parts(table::<E>(), ())
     }
 }
 
@@ -65,21 +68,123 @@ impl<E: Entity> Default for Queryable<E> {
     }
 }
 
-impl<E, R, O> Queryable<E, R, O> {
-    pub(crate) fn from_state(state: QueryModel) -> Self {
-        Self { state, _marker: PhantomData }
+fn table<E: Entity>() -> QueryModel {
+    QueryModel::new(Source::Table {
+        name: E::TABLE,
+        columns: E::COLUMNS,
+        alias: None,
+    })
+}
+
+#[cfg(feature = "dbctx")]
+impl<E: Entity, S: super::DataSource> Queryable<E, E, Unordered, S> {
+    /// Starts a query over the table of `E` that runs on `source`, like a `DbSet<E>` of a
+    /// `DbContext`. [`Table`](super::Table) names its type.
+    ///
+    /// ```ignore
+    /// struct AppDb {
+    ///     user: Table<User, SqlitePool>,
+    /// }
+    ///
+    /// let db = AppDb { user: Table::from_source(pool) };
+    /// let user = query!(db.user.where_(|m| m.id == 1)).first_async().await?;
+    /// ```
+    pub fn from_source(source: S) -> Self {
+        Self::from_parts(table::<E>(), source)
     }
 }
 
-impl<E, R, O> Clone for Queryable<E, R, O> {
+impl<E, R, O, S> Queryable<E, R, O, S> {
+    pub(crate) fn from_parts(state: QueryModel, source: S) -> Self {
+        Self {
+            state,
+            source,
+            _marker: PhantomData,
+        }
+    }
+
+    /// The source the query runs on: `()` for a query that is not bound to a database.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// assert_eq!(User::query().source(), &());
+    /// ```
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    /// The same query on another source, such as `User::query().with_source(&connection)`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// let bound = User::query().with_source("any source");
+    /// assert_eq!(bound.source(), &"any source");
+    /// ```
+    pub fn with_source<S2>(&self, source: S2) -> Queryable<E, R, O, S2> {
+        Queryable::from_parts(self.state.clone(), source)
+    }
+
+    /// The query with a new state, on the same source.
+    fn with_state<R2, O2>(&self, state: QueryModel) -> Queryable<E, R2, O2, S>
+    where
+        S: Clone,
+    {
+        Queryable::from_parts(state, self.source.clone())
+    }
+
+    fn retype<R2, O2>(self) -> Queryable<E, R2, O2, S> {
+        Queryable::from_parts(self.state, self.source)
+    }
+}
+
+impl<E, R, O, S: Clone> Clone for Queryable<E, R, O, S> {
     fn clone(&self) -> Self {
-        Self::from_state(self.state.clone())
+        Self::from_parts(self.state.clone(), self.source.clone())
     }
 }
 
-impl<E, R, O> fmt::Debug for Queryable<E, R, O> {
+impl<E, R, O, S> fmt::Debug for Queryable<E, R, O, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Queryable").field("state", &self.state).finish()
+    }
+}
+
+/// A query passed to [`Queryable::join`], [`Queryable::union`] and the other operators that
+/// combine two queries: a `Queryable` or a reference to one, on any source.
+pub trait QueryOperand<E, R> {
+    /// The query's model.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// use linqrs::query::QueryOperand;
+    ///
+    /// let users = User::query();
+    /// assert_eq!((&users).into_model(), users.into_model());
+    /// ```
+    fn into_model(self) -> QueryModel;
+}
+
+impl<E, R, O, S> QueryOperand<E, R> for Queryable<E, R, O, S> {
+    fn into_model(self) -> QueryModel {
+        self.state
+    }
+}
+
+impl<E, R, O, S> QueryOperand<E, R> for &Queryable<E, R, O, S> {
+    fn into_model(self) -> QueryModel {
+        self.state.clone()
     }
 }
 
@@ -136,32 +241,28 @@ fn join_operand(state: QueryModel, position: u8) -> Source {
     }
 }
 
-impl<E: QuerySource, R, O> Queryable<E, R, O> {
+impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     fn columns() -> E::Columns {
         E::columns_at(None)
     }
 
-    fn retype<R2, O2>(self) -> Queryable<E, R2, O2> {
-        Queryable::from_state(self.state)
-    }
-
-    fn nested_if(self, nest: bool) -> QueryModel {
-        nested::<E>(self.state, nest)
+    fn nested_state(&self, nest: bool) -> QueryModel {
+        nested::<E>(self.state.clone(), nest)
     }
 
     fn is_grouped(&self) -> bool {
         !self.state.group_by.is_empty()
     }
 
-    fn filtered(self, condition: Node) -> Queryable<E, R> {
+    fn filtered(&self, condition: Node) -> Queryable<E, R, Unordered, S> {
         let nest = self.state.is_paged() || self.is_grouped();
-        let mut state = self.nested_if(nest);
+        let mut state = self.nested_state(nest);
         state.filter = and(state.filter.take(), Some(condition));
-        Queryable::from_state(state)
+        self.with_state(state)
     }
 
-    fn scalar<T>(self, kind: ScalarKind) -> Scalar<T> {
-        Scalar::new(self.state, kind)
+    fn scalar<T>(self, kind: ScalarKind) -> Scalar<T, S> {
+        Scalar::new(self.state, self.source, kind)
     }
 
     // Filtering and projection
@@ -182,7 +283,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "age" >= $1 AND "email" IS NOT NULL"#);
     /// assert_eq!(sql.params, [Value::Int(18)]);
     /// ```
-    pub fn where_<F>(self, predicate: F) -> Queryable<E, R>
+    pub fn where_<F>(&self, predicate: F) -> Queryable<E, R, Unordered, S>
     where
         F: FnOnce(&E::Columns) -> Expr<bool>,
     {
@@ -204,16 +305,16 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let names: Queryable<User, (i64, String)> = query!(User::query().select(|u| (u.id, u.name.to_uppercase())));
     /// assert_eq!(names.to_sql(&Postgres).sql, r#"SELECT "id", UPPER("name") FROM "users""#);
     /// ```
-    pub fn select<P, F>(self, selector: F) -> Queryable<E, P::Output, O>
+    pub fn select<P, F>(&self, selector: F) -> Queryable<E, P::Output, O, S>
     where
         P: Projection,
         F: FnOnce(&E::Columns) -> P,
     {
         let projection = selector(&Self::columns()).into_nodes();
         let nest = self.state.distinct || self.is_grouped();
-        let mut state = self.nested_if(nest);
+        let mut state = self.nested_state(nest);
         state.projection = Some(projection);
-        Queryable::from_state(state)
+        self.with_state(state)
     }
 
     // Ordering
@@ -232,7 +333,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().order_by(|u| u.name)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "name""#);
     /// ```
-    pub fn order_by<K, F>(self, key_selector: F) -> Queryable<E, R, Ordered>
+    pub fn order_by<K, F>(&self, key_selector: F) -> Queryable<E, R, Ordered, S>
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
@@ -254,7 +355,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().order_by_descending(|u| u.age)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" DESC"#);
     /// ```
-    pub fn order_by_descending<K, F>(self, key_selector: F) -> Queryable<E, R, Ordered>
+    pub fn order_by_descending<K, F>(&self, key_selector: F) -> Queryable<E, R, Ordered, S>
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
@@ -262,11 +363,11 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
         self.ordered(key, Direction::Descending)
     }
 
-    fn ordered(self, key: Node, direction: Direction) -> Queryable<E, R, Ordered> {
+    fn ordered(&self, key: Node, direction: Direction) -> Queryable<E, R, Ordered, S> {
         let nest = self.state.is_paged();
-        let mut state = self.nested_if(nest);
+        let mut state = self.nested_state(nest);
         state.ordering = vec![(key, direction)];
-        Queryable::from_state(state)
+        self.with_state(state)
     }
 
     /// Returns the rows in a random order, with `ORDER BY RANDOM()`, like `Shuffle` in
@@ -284,7 +385,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = User::query().shuffle().take(3).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY RANDOM() LIMIT 3"#);
     /// ```
-    pub fn shuffle(self) -> Queryable<E, R> {
+    pub fn shuffle(&self) -> Queryable<E, R, Unordered, S> {
         let random = Node::Function(Function::Random, Vec::new());
         self.ordered(random, Direction::Ascending).retype()
     }
@@ -305,11 +406,11 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().select(|u| u.age).distinct()).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT DISTINCT "age" FROM "users""#);
     /// ```
-    pub fn distinct(self) -> Queryable<E, R> {
+    pub fn distinct(&self) -> Queryable<E, R, Unordered, S> {
         let nest = self.state.is_paged();
-        let mut state = self.nested_if(nest);
+        let mut state = self.nested_state(nest);
         state.distinct = true;
-        Queryable::from_state(state)
+        self.with_state(state)
     }
 
     /// Skips the first `count` rows.
@@ -326,10 +427,11 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().order_by(|u| u.id).skip(20)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "id" OFFSET 20"#);
     /// ```
-    pub fn skip(mut self, count: u64) -> Queryable<E, R> {
-        self.state.skip = Some(self.state.skip.unwrap_or(0).saturating_add(count));
-        self.state.take = self.state.take.map(|take| take.saturating_sub(count));
-        self.retype()
+    pub fn skip(&self, count: u64) -> Queryable<E, R, Unordered, S> {
+        let mut state = self.state.clone();
+        state.skip = Some(state.skip.unwrap_or(0).saturating_add(count));
+        state.take = state.take.map(|take| take.saturating_sub(count));
+        self.with_state(state)
     }
 
     /// Returns at most `count` rows.
@@ -346,16 +448,17 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().order_by(|u| u.id).skip(20).take(10)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "id" LIMIT 10 OFFSET 20"#);
     /// ```
-    pub fn take(mut self, count: u64) -> Queryable<E, R> {
-        self.state.take = Some(self.state.take.map_or(count, |take| take.min(count)));
-        self.retype()
+    pub fn take(&self, count: u64) -> Queryable<E, R, Unordered, S> {
+        let mut state = self.state.clone();
+        state.take = Some(state.take.map_or(count, |take| take.min(count)));
+        self.with_state(state)
     }
 
-    fn compound<E2, O2>(self, operator: SetOperator, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
-        Queryable::from_state(QueryModel::new(Source::Compound {
+    fn compound(&self, operator: SetOperator, other: QueryModel) -> Queryable<E, R, Unordered, S> {
+        self.with_state(QueryModel::new(Source::Compound {
             operator,
-            left: Box::new(self.state),
-            right: Box::new(other.state),
+            left: Box::new(self.state.clone()),
+            right: Box::new(other),
         }))
     }
 
@@ -376,8 +479,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = young.union(old).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT * FROM (SELECT "id" FROM "users" WHERE "age" < $1 UNION SELECT "id" FROM "users" WHERE "age" > $2) AS "t0""#);
     /// ```
-    pub fn union<E2, O2>(self, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
-        self.compound(SetOperator::Union, other)
+    pub fn union<E2, Q: QueryOperand<E2, R>>(&self, other: Q) -> Queryable<E, R, Unordered, S> {
+        self.compound(SetOperator::Union, other.into_model())
     }
 
     /// The rows of both queries, duplicates included, with `UNION ALL`.
@@ -395,8 +498,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = names.clone().concat(names).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT * FROM (SELECT "name" FROM "users" UNION ALL SELECT "name" FROM "users") AS "t0""#);
     /// ```
-    pub fn concat<E2, O2>(self, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
-        self.compound(SetOperator::UnionAll, other)
+    pub fn concat<E2, Q: QueryOperand<E2, R>>(&self, other: Q) -> Queryable<E, R, Unordered, S> {
+        self.compound(SetOperator::UnionAll, other.into_model())
     }
 
     /// The distinct rows that both queries return, with `INTERSECT`.
@@ -415,8 +518,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = ages.intersect(with_email).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT * FROM (SELECT "age" FROM "users" INTERSECT SELECT "age" FROM "users" WHERE "email" IS NOT NULL) AS "t0""#);
     /// ```
-    pub fn intersect<E2, O2>(self, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
-        self.compound(SetOperator::Intersect, other)
+    pub fn intersect<E2, Q: QueryOperand<E2, R>>(&self, other: Q) -> Queryable<E, R, Unordered, S> {
+        self.compound(SetOperator::Intersect, other.into_model())
     }
 
     /// The distinct rows of this query that `other` does not return, with `EXCEPT`.
@@ -435,17 +538,17 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = ages.except(without_email).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT * FROM (SELECT "age" FROM "users" EXCEPT SELECT "age" FROM "users" WHERE "email" IS NULL) AS "t0""#);
     /// ```
-    pub fn except<E2, O2>(self, other: Queryable<E2, R, O2>) -> Queryable<E, R> {
-        self.compound(SetOperator::Except, other)
+    pub fn except<E2, Q: QueryOperand<E2, R>>(&self, other: Q) -> Queryable<E, R, Unordered, S> {
+        self.compound(SetOperator::Except, other.into_model())
     }
 
     // Joins
 
-    fn joined<I, R2>(self, kind: JoinKind, inner: QueryModel, on: Option<Node>) -> Queryable<(E, I), R2> {
+    fn joined<I, R2>(&self, kind: JoinKind, inner: QueryModel, on: Option<Node>) -> Queryable<(E, I), R2, Unordered, S> {
         let (left, filter, ordering) = if E::TABLES == 1 {
-            (join_operand(self.state, 0), None, Vec::new())
+            (join_operand(self.state.clone(), 0), None, Vec::new())
         } else {
-            let state = self.state;
+            let state = self.state.clone();
             assert!(
                 state.projection.is_none() && !state.distinct && !state.is_paged() && state.group_by.is_empty(),
                 "a joined query can be joined again only before select, distinct, skip, take or group_by"
@@ -467,7 +570,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
         });
         state.filter = filter;
         state.ordering = ordering;
-        Queryable::from_state(state)
+        Queryable::from_parts(state, self.source.clone())
     }
 
     fn join_condition<I, K, OK, IK>(outer_key: OK, inner_key: IK) -> Node
@@ -508,14 +611,15 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     ///     r#"SELECT "j0"."name", "j1"."total" FROM "users" AS "j0" INNER JOIN "orders" AS "j1" ON "j0"."id" = "j1"."user_id" WHERE "j1"."total" > $1"#
     /// );
     /// ```
-    pub fn join<I, K, O2, OK, IK>(self, inner: Queryable<I, I, O2>, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, I)>
+    pub fn join<I, K, Q, OK, IK>(&self, inner: Q, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, I), Unordered, S>
     where
         I: Entity,
+        Q: QueryOperand<I, I>,
         OK: FnOnce(&E::Columns) -> Expr<K>,
         IK: FnOnce(&I::Columns) -> Expr<K>,
     {
         let on = Self::join_condition::<I, K, OK, IK>(outer_key, inner_key);
-        self.joined(JoinKind::Inner, inner.state, Some(on))
+        self.joined(JoinKind::Inner, inner.into_model(), Some(on))
     }
 
     /// Pairs each row with every row of `inner` that has an equal key, or with `None`,
@@ -544,14 +648,15 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     ///     r#"SELECT "j0"."name", "j1"."id" FROM "users" AS "j0" LEFT JOIN "orders" AS "j1" ON "j0"."id" = "j1"."user_id""#
     /// );
     /// ```
-    pub fn left_join<I, K, O2, OK, IK>(self, inner: Queryable<I, I, O2>, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, Option<I>)>
+    pub fn left_join<I, K, Q, OK, IK>(&self, inner: Q, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, Option<I>), Unordered, S>
     where
         I: Entity,
+        Q: QueryOperand<I, I>,
         OK: FnOnce(&E::Columns) -> Expr<K>,
         IK: FnOnce(&I::Columns) -> Expr<K>,
     {
         let on = Self::join_condition::<I, K, OK, IK>(outer_key, inner_key);
-        self.joined(JoinKind::Left, inner.state, Some(on))
+        self.joined(JoinKind::Left, inner.into_model(), Some(on))
     }
 
     /// Pairs each row of `inner` with every row that has an equal key, or with `None`,
@@ -579,14 +684,15 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     ///     r#"SELECT "j0"."name", "j1"."id" FROM "users" AS "j0" RIGHT JOIN "orders" AS "j1" ON "j0"."id" = "j1"."user_id""#
     /// );
     /// ```
-    pub fn right_join<I, K, O2, OK, IK>(self, inner: Queryable<I, I, O2>, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (Option<R>, I)>
+    pub fn right_join<I, K, Q, OK, IK>(&self, inner: Q, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (Option<R>, I), Unordered, S>
     where
         I: Entity,
+        Q: QueryOperand<I, I>,
         OK: FnOnce(&E::Columns) -> Expr<K>,
         IK: FnOnce(&I::Columns) -> Expr<K>,
     {
         let on = Self::join_condition::<I, K, OK, IK>(outer_key, inner_key);
-        self.joined(JoinKind::Right, inner.state, Some(on))
+        self.joined(JoinKind::Right, inner.into_model(), Some(on))
     }
 
     /// Pairs each row with every row of `inner`, with `CROSS JOIN`, like a `SelectMany`
@@ -615,11 +721,12 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     ///     r#"SELECT "j0"."name", "j1"."total" FROM "users" AS "j0" CROSS JOIN "orders" AS "j1" WHERE "j0"."id" = "j1"."user_id""#
     /// );
     /// ```
-    pub fn select_many<I, O2>(self, inner: Queryable<I, I, O2>) -> Queryable<(E, I), (R, I)>
+    pub fn select_many<I, Q>(&self, inner: Q) -> Queryable<(E, I), (R, I), Unordered, S>
     where
         I: Entity,
+        Q: QueryOperand<I, I>,
     {
-        self.joined(JoinKind::Cross, inner.state, None)
+        self.joined(JoinKind::Cross, inner.into_model(), None)
     }
 
     // Grouping
@@ -640,19 +747,19 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().group_by(|u| u.age).where_(|g| g.count() > 1).select(|g| (g.key(), g.count()))).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "age", COUNT(*) FROM "users" GROUP BY "age" HAVING COUNT(*) > $1"#);
     /// ```
-    pub fn group_by<P, F>(self, key_selector: F) -> GroupedQueryable<E, P>
+    pub fn group_by<P, F>(&self, key_selector: F) -> GroupedQueryable<E, P, Unordered, S>
     where
         P: Projection + Clone,
         F: FnOnce(&E::Columns) -> P,
     {
         let key = key_selector(&Self::columns());
         let nest = self.state.is_paged() || self.state.distinct || self.is_grouped();
-        let mut state = self.nested_if(nest);
+        let mut state = self.nested_state(nest);
         let nodes = key.clone().into_nodes();
         state.ordering.clear();
         state.group_by = nodes.clone();
         state.projection = Some(nodes);
-        GroupedQueryable::new(state, key)
+        GroupedQueryable::new(state, key, self.source.clone())
     }
 
     /// Counts the rows of each key, like `CountBy`: `group_by` with a `select` of the key
@@ -670,7 +777,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let counts: Queryable<User, (i32, usize)> = query!(User::query().count_by(|u| u.age));
     /// assert_eq!(counts.to_sql(&Postgres).sql, r#"SELECT "age", COUNT(*) FROM "users" GROUP BY "age""#);
     /// ```
-    pub fn count_by<K, F>(self, key_selector: F) -> Queryable<E, (K, usize)>
+    pub fn count_by<K, F>(&self, key_selector: F) -> Queryable<E, (K, usize), Unordered, S>
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
@@ -693,8 +800,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().order_by(|u| u.age)).first().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" LIMIT 1"#);
     /// ```
-    pub fn first(self) -> Scalar<R> {
-        self.take(1).scalar(ScalarKind::Rows)
+    pub fn first(&self) -> Scalar<R, S> {
+        self.take(1).scalar(ScalarKind::Rows(Fetch::First))
     }
 
     /// The first row or nothing, with `LIMIT 1`. Same SQL as [`first`](Self::first).
@@ -711,8 +818,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().where_(|u| u.name == "Eve")).first_or_default().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "name" = $1 LIMIT 1"#);
     /// ```
-    pub fn first_or_default(self) -> Scalar<Option<R>> {
-        self.take(1).scalar(ScalarKind::Rows)
+    pub fn first_or_default(&self) -> Scalar<Option<R>, S> {
+        self.take(1).scalar(ScalarKind::Rows(Fetch::FirstOrDefault))
     }
 
     /// The only row, with `LIMIT 2` so that a second row can be detected.
@@ -729,8 +836,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().where_(|u| u.id == 7)).single().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "id" = $1 LIMIT 2"#);
     /// ```
-    pub fn single(self) -> Scalar<R> {
-        self.take(2).scalar(ScalarKind::Rows)
+    pub fn single(&self) -> Scalar<R, S> {
+        self.take(2).scalar(ScalarKind::Rows(Fetch::Single))
     }
 
     /// The only row or nothing, with `LIMIT 2`. Same SQL as [`single`](Self::single).
@@ -747,8 +854,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().select(|u| u.name).where_(|u| u.id == 7)).single_or_default().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" WHERE "id" = $1 LIMIT 2"#);
     /// ```
-    pub fn single_or_default(self) -> Scalar<Option<R>> {
-        self.take(2).scalar(ScalarKind::Rows)
+    pub fn single_or_default(&self) -> Scalar<Option<R>, S> {
+        self.take(2).scalar(ScalarKind::Rows(Fetch::SingleOrDefault))
     }
 
     /// The row at `index`, with `LIMIT 1 OFFSET index`.
@@ -765,8 +872,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().order_by(|u| u.id)).element_at(2).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "id" LIMIT 1 OFFSET 2"#);
     /// ```
-    pub fn element_at(self, index: u64) -> Scalar<R> {
-        self.skip(index).take(1).scalar(ScalarKind::Rows)
+    pub fn element_at(&self, index: u64) -> Scalar<R, S> {
+        self.skip(index).take(1).scalar(ScalarKind::Rows(Fetch::First))
     }
 
     /// The row at `index` or nothing. Same SQL as [`element_at`](Self::element_at).
@@ -783,8 +890,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().order_by(|u| u.id).select(|u| u.name)).element_at_or_default(5).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" ORDER BY "id" LIMIT 1 OFFSET 5"#);
     /// ```
-    pub fn element_at_or_default(self, index: u64) -> Scalar<Option<R>> {
-        self.skip(index).take(1).scalar(ScalarKind::Rows)
+    pub fn element_at_or_default(&self, index: u64) -> Scalar<Option<R>, S> {
+        self.skip(index).take(1).scalar(ScalarKind::Rows(Fetch::FirstOrDefault))
     }
 
     /// The row with the smallest key, with `ORDER BY key LIMIT 1`.
@@ -801,11 +908,11 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().select(|u| u.name).min_by(|u| u.age)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" ORDER BY "age" LIMIT 1"#);
     /// ```
-    pub fn min_by<K, F>(self, key_selector: F) -> Scalar<Option<R>>
+    pub fn min_by<K, F>(&self, key_selector: F) -> Scalar<Option<R>, S>
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.order_by(key_selector).take(1).scalar(ScalarKind::Rows)
+        self.order_by(key_selector).take(1).scalar(ScalarKind::Rows(Fetch::FirstOrDefault))
     }
 
     /// The row with the largest key, with `ORDER BY key DESC LIMIT 1`.
@@ -822,11 +929,11 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().select(|u| u.name).max_by(|u| u.age)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" ORDER BY "age" DESC LIMIT 1"#);
     /// ```
-    pub fn max_by<K, F>(self, key_selector: F) -> Scalar<Option<R>>
+    pub fn max_by<K, F>(&self, key_selector: F) -> Scalar<Option<R>, S>
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.order_by_descending(key_selector).take(1).scalar(ScalarKind::Rows)
+        self.order_by_descending(key_selector).take(1).scalar(ScalarKind::Rows(Fetch::FirstOrDefault))
     }
 
     // Quantifiers
@@ -845,8 +952,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().where_(|u| u.age >= 18)).count().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT COUNT(*) FROM "users" WHERE "age" >= $1"#);
     /// ```
-    pub fn count(self) -> Scalar<usize> {
-        self.scalar(ScalarKind::Count)
+    pub fn count(&self) -> Scalar<usize, S> {
+        self.clone().scalar(ScalarKind::Count)
     }
 
     /// Counts the rows as an `i64`, like `LongCount`. Same SQL as [`count`](Self::count).
@@ -863,8 +970,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = User::query().take(100).long_count().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT COUNT(*) FROM (SELECT "id", "name", "age", "email" FROM "users" LIMIT 100) AS "t0""#);
     /// ```
-    pub fn long_count(self) -> Scalar<i64> {
-        self.scalar(ScalarKind::Count)
+    pub fn long_count(&self) -> Scalar<i64, S> {
+        self.clone().scalar(ScalarKind::Count)
     }
 
     /// Checks whether any row exists instead of returning them. For `Any(predicate)`, call
@@ -882,8 +989,8 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().where_(|u| u.age > 60)).any().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT EXISTS (SELECT "id", "name", "age", "email" FROM "users" WHERE "age" > $1)"#);
     /// ```
-    pub fn any(self) -> Scalar<bool> {
-        self.scalar(ScalarKind::Exists)
+    pub fn any(&self) -> Scalar<bool, S> {
+        self.clone().scalar(ScalarKind::Exists)
     }
 
     /// Checks whether every row satisfies `predicate`, as `NOT EXISTS` of a row that does
@@ -901,7 +1008,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().all(|u| u.age >= 18)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT NOT EXISTS (SELECT "id", "name", "age", "email" FROM "users" WHERE NOT "age" >= $1)"#);
     /// ```
-    pub fn all<F>(self, predicate: F) -> Scalar<bool>
+    pub fn all<F>(&self, predicate: F) -> Scalar<bool, S>
     where
         F: FnOnce(&E::Columns) -> Expr<bool>,
     {
@@ -925,18 +1032,18 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// assert_eq!(sql.sql, r#"SELECT $1 IN (SELECT "name" FROM "users")"#);
     /// assert_eq!(sql.params, [Value::Text("Eve".into())]);
     /// ```
-    pub fn contains<V>(self, value: &V) -> Scalar<bool>
+    pub fn contains<V>(&self, value: &V) -> Scalar<bool, S>
     where
         V: SqlValue<R> + ?Sized,
     {
         let value = value.to_value();
-        self.scalar(ScalarKind::Contains(value))
+        self.clone().scalar(ScalarKind::Contains(value))
     }
 
     // Aggregation
 
-    fn aggregate<T>(self, function: AggregateFunction, argument: Node) -> Scalar<T> {
-        self.scalar(ScalarKind::Aggregate(Node::Aggregate(function, Some(Box::new(argument)))))
+    fn aggregate<T>(&self, function: AggregateFunction, argument: Node) -> Scalar<T, S> {
+        self.clone().scalar(ScalarKind::Aggregate(Node::Aggregate(function, Some(Box::new(argument)))))
     }
 
     /// The sum of `selector` over the rows, with `COALESCE(SUM(...), 0)` so that no rows
@@ -955,7 +1062,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// assert_eq!(sql.sql, r#"SELECT COALESCE(SUM("age"), $1) FROM "users""#);
     /// assert_eq!(sql.params, [Value::Int(0)]);
     /// ```
-    pub fn sum<T, F>(self, selector: F) -> Scalar<T>
+    pub fn sum<T, F>(&self, selector: F) -> Scalar<T, S>
     where
         T: Default + SqlValue<T>,
         F: FnOnce(&E::Columns) -> Expr<T>,
@@ -963,7 +1070,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
         let argument = selector(&Self::columns()).into_node();
         let sum = Node::Aggregate(AggregateFunction::Sum, Some(Box::new(argument)));
         let zero = Node::Value(T::default().to_value());
-        self.scalar(ScalarKind::Aggregate(Node::Coalesce(Box::new(sum), Box::new(zero))))
+        self.clone().scalar(ScalarKind::Aggregate(Node::Coalesce(Box::new(sum), Box::new(zero))))
     }
 
     /// The smallest value of `selector`, `None` when there are no rows.
@@ -980,7 +1087,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().min(|u| u.age)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT MIN("age") FROM "users""#);
     /// ```
-    pub fn min<T, F>(self, selector: F) -> Scalar<Option<T>>
+    pub fn min<T, F>(&self, selector: F) -> Scalar<Option<T>, S>
     where
         F: FnOnce(&E::Columns) -> Expr<T>,
     {
@@ -1002,7 +1109,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(Order::query().where_(|o| o.user_id == 1).max(|o| o.total)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT MAX("total") FROM "orders" WHERE "user_id" = $1"#);
     /// ```
-    pub fn max<T, F>(self, selector: F) -> Scalar<Option<T>>
+    pub fn max<T, F>(&self, selector: F) -> Scalar<Option<T>, S>
     where
         F: FnOnce(&E::Columns) -> Expr<T>,
     {
@@ -1024,7 +1131,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     /// let sql = query!(User::query().average(|u| u.age)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT AVG("age") FROM "users""#);
     /// ```
-    pub fn average<T, F>(self, selector: F) -> Scalar<Option<f64>>
+    pub fn average<T, F>(&self, selector: F) -> Scalar<Option<f64>, S>
     where
         F: FnOnce(&E::Columns) -> Expr<T>,
     {
@@ -1094,7 +1201,7 @@ impl<E: QuerySource, R, O> Queryable<E, R, O> {
     }
 }
 
-impl<E: QuerySource, R> Queryable<E, R, Ordered> {
+impl<E: QuerySource, R, S: Clone> Queryable<E, R, Ordered, S> {
     /// Sorts rows with equal keys by `key_selector`, ascending.
     ///
     /// ```no_run
@@ -1109,12 +1216,13 @@ impl<E: QuerySource, R> Queryable<E, R, Ordered> {
     /// let sql = query!(User::query().order_by_descending(|u| u.age).then_by(|u| u.name)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" DESC, "name""#);
     /// ```
-    pub fn then_by<K, F>(mut self, key_selector: F) -> Self
+    pub fn then_by<K, F>(&self, key_selector: F) -> Self
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.state.ordering.push((key_selector(&Self::columns()).into_node(), Direction::Ascending));
-        self
+        let mut state = self.state.clone();
+        state.ordering.push((key_selector(&Self::columns()).into_node(), Direction::Ascending));
+        self.with_state(state)
     }
 
     /// Sorts rows with equal keys by `key_selector`, descending.
@@ -1131,20 +1239,21 @@ impl<E: QuerySource, R> Queryable<E, R, Ordered> {
     /// let sql = query!(User::query().order_by(|u| u.age).then_by_descending(|u| u.id)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age", "id" DESC"#);
     /// ```
-    pub fn then_by_descending<K, F>(mut self, key_selector: F) -> Self
+    pub fn then_by_descending<K, F>(&self, key_selector: F) -> Self
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.state.ordering.push((key_selector(&Self::columns()).into_node(), Direction::Descending));
-        self
+        let mut state = self.state.clone();
+        state.ordering.push((key_selector(&Self::columns()).into_node(), Direction::Descending));
+        self.with_state(state)
     }
 
-    fn reversed(self) -> Queryable<E, R> {
+    fn reversed(&self) -> Queryable<E, R, Unordered, S> {
         let ordering = self.state.ordering.clone();
         let nest = self.state.is_paged();
-        let mut state = self.nested_if(nest);
+        let mut state = self.nested_state(nest);
         state.ordering = ordering.into_iter().map(|(key, direction)| (key, direction.reversed())).collect();
-        Queryable::from_state(state)
+        self.with_state(state)
     }
 
     /// Returns the rows in the opposite order, like `Reverse` after `OrderBy`.
@@ -1161,7 +1270,7 @@ impl<E: QuerySource, R> Queryable<E, R, Ordered> {
     /// let sql = query!(User::query().order_by(|u| u.age).then_by_descending(|u| u.id)).reverse().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" DESC, "id""#);
     /// ```
-    pub fn reverse(self) -> Queryable<E, R, Ordered> {
+    pub fn reverse(&self) -> Queryable<E, R, Ordered, S> {
         self.reversed().retype()
     }
 
@@ -1180,8 +1289,8 @@ impl<E: QuerySource, R> Queryable<E, R, Ordered> {
     /// let sql = query!(User::query().order_by(|u| u.age)).last().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" DESC LIMIT 1"#);
     /// ```
-    pub fn last(self) -> Scalar<R> {
-        self.reversed().take(1).scalar(ScalarKind::Rows)
+    pub fn last(&self) -> Scalar<R, S> {
+        self.reversed().take(1).scalar(ScalarKind::Rows(Fetch::First))
     }
 
     /// The last row or nothing. Same SQL as [`last`](Self::last).
@@ -1198,14 +1307,28 @@ impl<E: QuerySource, R> Queryable<E, R, Ordered> {
     /// let sql = query!(User::query().order_by(|u| u.id).select(|u| u.name)).last_or_default().to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" ORDER BY "id" DESC LIMIT 1"#);
     /// ```
-    pub fn last_or_default(self) -> Scalar<Option<R>> {
-        self.reversed().take(1).scalar(ScalarKind::Rows)
+    pub fn last_or_default(&self) -> Scalar<Option<R>, S> {
+        self.reversed().take(1).scalar(ScalarKind::Rows(Fetch::FirstOrDefault))
     }
+}
+
+/// How an element operator turns the rows it fetched into one value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fetch {
+    /// The first row; no row is an error.
+    First,
+    /// The first row, or `None`.
+    FirstOrDefault,
+    /// The only row; no row or a second row is an error.
+    Single,
+    /// The only row, or `None`; a second row is an error.
+    SingleOrDefault,
 }
 
 #[derive(Debug, Clone)]
 enum ScalarKind {
-    Rows,
+    // Read only when running the query, which needs the `sql` feature.
+    Rows(#[cfg_attr(not(feature = "sql"), allow(dead_code))] Fetch),
     Count,
     Exists,
     NotExists,
@@ -1215,35 +1338,80 @@ enum ScalarKind {
 
 /// A query that returns one value of type `T`, such as a count, an aggregate or a single
 /// row.
-pub struct Scalar<T> {
+pub struct Scalar<T, S = ()> {
     state: QueryModel,
+    source: S,
     kind: ScalarKind,
     _type: PhantomData<fn() -> T>,
 }
 
-impl<T> Clone for Scalar<T> {
+impl<T, S: Clone> Clone for Scalar<T, S> {
     fn clone(&self) -> Self {
-        Self::new(self.state.clone(), self.kind.clone())
+        Self::new(self.state.clone(), self.source.clone(), self.kind.clone())
     }
 }
 
-impl<T> fmt::Debug for Scalar<T> {
+impl<T, S> fmt::Debug for Scalar<T, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scalar").field("state", &self.state).field("kind", &self.kind).finish()
     }
 }
 
-impl<T> Scalar<T> {
-    fn new(state: QueryModel, kind: ScalarKind) -> Self {
-        Self { state, kind, _type: PhantomData }
+impl<T, S> Scalar<T, S> {
+    fn new(state: QueryModel, source: S, kind: ScalarKind) -> Self {
+        Self {
+            state,
+            source,
+            kind,
+            _type: PhantomData,
+        }
     }
 
-    pub(crate) fn count(state: QueryModel) -> Self {
-        Self::new(state, ScalarKind::Count)
+    pub(crate) fn count(state: QueryModel, source: S) -> Self {
+        Self::new(state, source, ScalarKind::Count)
     }
 
-    pub(crate) fn exists(state: QueryModel) -> Self {
-        Self::new(state, ScalarKind::Exists)
+    pub(crate) fn exists(state: QueryModel, source: S) -> Self {
+        Self::new(state, source, ScalarKind::Exists)
+    }
+
+    /// The source the query runs on: `()` for a query that is not bound to a database.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// assert_eq!(User::query().count().source(), &());
+    /// ```
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    /// Turns the rows the statement returned into the operator's value, failing as the
+    /// operator does in .NET.
+    #[cfg(feature = "sql")]
+    pub(crate) fn decode(&self, rows: Vec<Vec<Value>>) -> Result<T, QueryError>
+    where
+        T: FromRow,
+    {
+        let fetch = match self.kind {
+            ScalarKind::Rows(fetch) => fetch,
+            // Counts, quantifiers and aggregates return exactly one row of one column.
+            _ => Fetch::First,
+        };
+        let found = rows.len();
+        let mut rows = rows.into_iter();
+        if found > 1 && matches!(fetch, Fetch::Single | Fetch::SingleOrDefault) {
+            return Err(QueryError::MoreThanOneElement);
+        }
+        match (rows.next(), fetch) {
+            (Some(row), Fetch::First | Fetch::Single) => T::from_row(&mut RowReader::new(row)),
+            (Some(row), Fetch::FirstOrDefault | Fetch::SingleOrDefault) => T::from_found_row(&mut RowReader::new(row)),
+            (None, Fetch::First | Fetch::Single) => Err(QueryError::NoElements),
+            (None, Fetch::FirstOrDefault | Fetch::SingleOrDefault) => T::missing().ok_or(QueryError::NoElements),
+        }
     }
 
     /// The translator-independent form of the underlying query.
@@ -1282,7 +1450,7 @@ impl<T> Scalar<T> {
     /// ```
     pub fn statement(&self) -> Statement<'_> {
         match &self.kind {
-            ScalarKind::Rows => Statement::Select(&self.state),
+            ScalarKind::Rows(_) => Statement::Select(&self.state),
             ScalarKind::Count => Statement::Count(&self.state),
             ScalarKind::Exists => Statement::Exists(&self.state),
             ScalarKind::NotExists => Statement::NotExists(&self.state),
