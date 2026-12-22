@@ -4,6 +4,8 @@
 // Only the database drivers use the crate-private parts.
 #![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
 
+use super::entity::HISTORY_TABLE;
+use super::macro_support::check_table_name;
 use super::{Dialect, EntityValues, QueryError, SqlQuery, Sqlite, Value};
 
 /// The table of an entity, for `ensure_created` and `ensure_deleted`.
@@ -33,6 +35,8 @@ impl TableSchema {
     /// );
     /// ```
     pub fn of<E: EntityValues>() -> Self {
+        // For an entity written by hand: the derive has checked its own.
+        const { check_table_name(E::TABLE) };
         let quote = |name: &str| Sqlite.quote_identifier(name);
         let primary_key = quote(&format!("PK_{}", E::TABLE));
         let mut columns: Vec<String> = E::COLUMNS
@@ -157,17 +161,17 @@ impl Migration {
 
     /// Finds the record of the migration in the history.
     pub(crate) fn find_record(&self) -> SqlQuery {
-        self.query(r#"SELECT 1 FROM "__linqrs_migrations" WHERE "id" = ?"#)
+        self.query(format!(r#"SELECT 1 FROM "{HISTORY_TABLE}" WHERE "id" = ?"#))
     }
 
     /// Records the migration as applied.
     pub(crate) fn record(&self) -> SqlQuery {
-        self.query(r#"INSERT INTO "__linqrs_migrations" ("id", "applied_at") VALUES (?, datetime('now'))"#)
+        self.query(format!(r#"INSERT INTO "{HISTORY_TABLE}" ("id", "applied_at") VALUES (?, datetime('now'))"#))
     }
 
-    fn query(&self, sql: &str) -> SqlQuery {
+    fn query(&self, sql: String) -> SqlQuery {
         SqlQuery {
-            sql: sql.to_owned(),
+            sql,
             params: vec![Value::Text(self.id.to_owned())],
         }
     }
@@ -225,15 +229,22 @@ fn tokens(sql: &str) -> Vec<Token> {
     tokens
 }
 
-/// The table that records the applied migrations, like `__EFMigrationsHistory`.
-pub(crate) const HISTORY_TABLE: &str = "__linqrs_migrations";
+/// Finds the history: a row, or none before the first migration.
+pub(crate) fn find_history() -> SqlQuery {
+    find_table(HISTORY_TABLE)
+}
 
 /// Creates the history.
-pub(crate) const CREATE_HISTORY: &str =
-    r#"CREATE TABLE IF NOT EXISTS "__linqrs_migrations" ("id" TEXT NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#;
+pub(crate) fn create_history() -> SqlQuery {
+    plain(&format!(
+        r#"CREATE TABLE IF NOT EXISTS "{HISTORY_TABLE}" ("id" TEXT NOT NULL CONSTRAINT "PK_{HISTORY_TABLE}" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#
+    ))
+}
 
-/// The ids of the applied migrations, in the order they were applied.
-pub(crate) const APPLIED: &str = r#"SELECT "id" FROM "__linqrs_migrations" ORDER BY rowid"#;
+/// Reads the ids of the applied migrations, in the order they were applied.
+pub(crate) fn read_history() -> SqlQuery {
+    plain(&format!(r#"SELECT "id" FROM "{HISTORY_TABLE}" ORDER BY rowid"#))
+}
 
 /// A query without parameters.
 pub(crate) fn plain(sql: &str) -> SqlQuery {

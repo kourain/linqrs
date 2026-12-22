@@ -1,5 +1,5 @@
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Attribute, Data, DeriveInput, Fields, LitStr, Type};
@@ -19,8 +19,10 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let table = match struct_attributes(&input.attrs)? {
         Some(table) => table,
-        None => snake_case(&ident.unraw().to_string()),
+        None => LitStr::new(&snake_case(&ident.unraw().to_string()), ident.span()),
     };
+    // `linqrs` defines the name it refuses, and a constant is evaluated wherever the entity is.
+    let check_name = quote_spanned!(table.span()=> const _: () = ::linqrs::query::macro_support::check_table_name(#table););
     let columns_ident = format_ident!("{}Columns", ident);
     let vis = &input.vis;
 
@@ -135,6 +137,8 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             #(#handle_fields,)*
         }
 
+        #check_name
+
         impl ::linqrs::query::Entity for #ident {
             type Columns = #columns_ident;
 
@@ -219,12 +223,12 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
 }
 
 /// The table name of `#[entity(table = "...")]` on the struct.
-fn struct_attributes(attrs: &[Attribute]) -> syn::Result<Option<String>> {
+fn struct_attributes(attrs: &[Attribute]) -> syn::Result<Option<LitStr>> {
     let mut found = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("entity")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("table") {
-                found = Some(meta.value()?.parse::<LitStr>()?.value());
+                found = Some(meta.value()?.parse()?);
                 Ok(())
             } else {
                 Err(meta.error("expected `table = \"...\"`"))

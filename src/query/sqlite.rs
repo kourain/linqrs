@@ -121,7 +121,7 @@ mod shared {
     use rusqlite::Connection;
 
     use super::{each_row, execute, fetch};
-    use crate::query::schema::{self, APPLIED, CREATE_HISTORY, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, HISTORY_TABLE, find_table, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, plain};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::shared::{Scope, Sealed};
@@ -293,10 +293,10 @@ mod shared {
     /// The ids of the applied migrations, in the order they were applied: none before the first
     /// one, which creates the history.
     fn applied(connection: &Connection) -> Result<Vec<String>, QueryError> {
-        if fetch(connection, &find_table(HISTORY_TABLE))?.is_empty() {
+        if fetch(connection, &schema::find_history())?.is_empty() {
             return Ok(Vec::new());
         }
-        read_rows(fetch(connection, &plain(APPLIED))?)
+        read_rows(fetch(connection, &schema::read_history())?)
     }
 
     /// Applies `migration`, and returns whether it did: another process may have applied it since
@@ -311,7 +311,7 @@ mod shared {
             run(connection, FOREIGN_KEYS_OFF)?;
         }
         let applied = scoped(connection, if nested { &Scope::MIGRATION } else { &Scope::TRANSACTION }, || {
-            run(connection, CREATE_HISTORY)?;
+            execute(connection, &schema::create_history())?;
             if !fetch(connection, &migration.find_record())?.is_empty() {
                 return Ok(false);
             }

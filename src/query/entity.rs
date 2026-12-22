@@ -1,5 +1,10 @@
 use super::Queryable;
 
+/// The table that records the applied migrations, like `__EFMigrationsHistory`. Databases hold
+/// it under this name, so it must never change: `migrate` would find no history in them and run
+/// every migration again.
+pub(crate) const HISTORY_TABLE: &str = "__linqrs_migrations";
+
 /// A struct mapped to a table. Implement it with `#[derive(Entity)]`.
 pub trait Entity: Sized {
     /// The column handles that query closures receive.

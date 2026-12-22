@@ -187,6 +187,43 @@ async fn async_migrations_in_a_transaction_are_part_of_it() {
     assert_eq!(conn.applied_migrations_async().await.unwrap(), ["20240301_create_users"]);
 }
 
+/// The history as databases hold it.
+const HISTORY: &str =
+    r#"CREATE TABLE "__linqrs_migrations" ("id" TEXT NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#;
+
+#[tokio::test]
+async fn the_history_keeps_its_name_and_columns() {
+    let db = empty();
+    db.migrate(MIGRATIONS).unwrap();
+    let created: String = db.source().lock().query_row("SELECT sql FROM sqlite_master WHERE name = '__linqrs_migrations'", [], |row| row.get(0)).unwrap();
+    assert_eq!(created, HISTORY);
+
+    // Both drivers go on from the history another version left.
+    let file = TempFile::new("history");
+    let applied = "INSERT INTO __linqrs_migrations VALUES ('20240301_create_users', '2024-03-01 08:00:00')";
+    file.open().execute_batch(&format!("{}; {HISTORY}; {applied}", MIGRATIONS[0].sql())).unwrap();
+    assert_eq!(SharedConnection::new(file.open()).migrate(MIGRATIONS).unwrap(), ["20240302_add_email"]);
+    let conn = SharedConnection::connect(&file.url()).await.unwrap();
+    assert_eq!(conn.migrate_async(MORE).await.unwrap(), ["20240303_create_orders"]);
+}
+
+#[test]
+fn a_migration_cannot_rename_or_drop_the_history() {
+    for script in ["ALTER TABLE __linqrs_migrations RENAME TO history", "DROP TABLE __linqrs_migrations"] {
+        let db = empty();
+        db.migrate(MIGRATIONS).unwrap();
+        assert!(db.migrate(&[Migration::new("20240303_history", script)]).is_err(), "{script}");
+        assert_eq!(db.applied_migrations().unwrap(), ["20240301_create_users", "20240302_add_email"], "{script}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "reserved for the history")]
+fn no_entity_can_take_the_name_of_the_history() {
+    // `#[derive(Entity)]` calls it in a constant, where the panic is a compile error.
+    linqrs::query::macro_support::check_table_name("__LINQRS_Migrations");
+}
+
 /// A migration that fails when it runs twice.
 const ONCE: &[Migration] = &[Migration::new("1_create", "CREATE TABLE once (id INTEGER PRIMARY KEY); INSERT INTO once VALUES (1);")];
 

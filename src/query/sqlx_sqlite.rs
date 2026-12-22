@@ -131,7 +131,7 @@ mod shared {
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
-    use crate::query::schema::{self, APPLIED, CREATE_HISTORY, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, HISTORY_TABLE, find_table, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, plain};
     use crate::query::shared::{Scope, Sealed};
     use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
@@ -458,10 +458,10 @@ mod shared {
     /// The ids of the applied migrations, in the order they were applied: none before the first
     /// one, which creates the history.
     async fn applied(connection: &mut SqliteConnection) -> Result<Vec<String>, QueryError> {
-        if fetch_on(connection, find_table(HISTORY_TABLE)).await?.is_empty() {
+        if fetch_on(connection, schema::find_history()).await?.is_empty() {
             return Ok(Vec::new());
         }
-        read_rows(fetch_on(connection, plain(APPLIED)).await?)
+        read_rows(fetch_on(connection, schema::read_history()).await?)
     }
 
     /// Applies `migration`, and returns whether it did: another process may have applied it since
@@ -490,7 +490,7 @@ mod shared {
 
     /// Runs `migration` in the transaction that is open, unless the history has it.
     async fn run_migration(connection: &mut SqliteConnection, migration: &Migration, unchecked: bool) -> Result<bool, QueryError> {
-        run(connection, CREATE_HISTORY).await?;
+        execute_on(connection, schema::create_history()).await?;
         if !fetch_on(connection, migration.find_record()).await?.is_empty() {
             return Ok(false);
         }

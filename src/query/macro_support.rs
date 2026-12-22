@@ -1,7 +1,17 @@
-//! Functions the `expr!` and `query!` macros expand to. Not a stable API.
+//! Functions the macros expand to. Not a stable API.
 
+use super::entity::HISTORY_TABLE;
 use super::expr::{BinaryOp, Function, LikeKind, Node};
 use super::{Expr, Number, SqlValue};
+
+/// Panics for the name of the history, which no entity can take. In a constant, as
+/// `#[derive(Entity)]` calls it, that is a compile error. Names have no case in SQLite.
+pub const fn check_table_name(name: &str) {
+    assert!(
+        !name.eq_ignore_ascii_case(HISTORY_TABLE),
+        "this table name is reserved for the history of the migrations, which `applied_migrations` returns"
+    );
+}
 
 fn boxed<T>(expr: Expr<T>) -> Box<Node> {
     Box::new(expr.into_node())
