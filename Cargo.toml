@@ -22,7 +22,7 @@ sea-query = ["query", "dep:sea-query"]
 db-sqlite = ["sql", "dep:rusqlite"]
 # Runs queries on SQLite through `sqlx` on the Tokio runtime. SQLite is compiled into the crate.
 # rusqlite is used only to define the math functions that the bundled SQLite lacks.
-db-sqlite-async = ["sql", "dep:sqlx", "dep:tokio", "dep:rusqlite"]
+db-sqlite-async = ["sql", "dep:sqlx", "dep:tokio", "dep:rusqlite", "dep:futures-core", "dep:async-stream"]
 # Date and time columns of chrono, stored as text in the formats of Entity Framework on SQLite.
 chrono = ["query", "dep:chrono"]
 # GUID columns of uuid, stored as uppercase text as Entity Framework stores them on SQLite.
@@ -40,6 +40,8 @@ sea-query = { version = "1.0.2", optional = true, default-features = false, feat
 rusqlite = { version = "0.43.0", optional = true, features = ["bundled", "functions"] }
 sqlx = { version = "0.9.1", optional = true, default-features = false, features = ["sqlite", "runtime-tokio"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["sync"] }
+futures-core = { version = "0.3.34", optional = true }
+async-stream = { version = "0.3.6", optional = true }
 chrono = { version = "0.4.46", optional = true, default-features = false, features = ["alloc"] }
 uuid = { version = "1.29.3", optional = true, default-features = false, features = ["std"] }
 rust_decimal = { version = "1.43.0", optional = true, default-features = false, features = ["std"] }
@@ -100,6 +102,11 @@ required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 name = "tracking"
 required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 
+[[test]]
+name = "streaming"
+required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
+
 [dev-dependencies]
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }

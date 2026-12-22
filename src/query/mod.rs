@@ -72,6 +72,10 @@ pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
 pub use entity::{Entity, EntityValues, KeyValue, QuerySource};
 #[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};
+#[cfg(feature = "db-sqlite-async")]
+pub use execute::AsyncStreamExecutor;
+#[cfg(feature = "db-sqlite-async")]
+pub use futures_core::Stream;
 pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node, Setters};
 pub use group::{Group, GroupedQueryable};
 pub use linqrs_macros::Entity;

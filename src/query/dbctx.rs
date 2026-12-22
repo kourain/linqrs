@@ -101,6 +101,17 @@ where
     pub fn to_list(&self) -> Result<Vec<R>, QueryError> {
         self.to_list_on(self.source().target())
     }
+
+    /// Runs the query on its source and calls `each` with every row as it is read, without
+    /// holding all of them, like `foreach` over `AsEnumerable()`. On a `SharedConnection`,
+    /// other queries on the connection wait until it ends, so do not run one in `each`.
+    ///
+    /// ```ignore
+    /// query!(users.order_by(|u| u.id)).for_each(|user| println!("{}", user.name))?;
+    /// ```
+    pub fn for_each(&self, each: impl FnMut(R)) -> Result<(), QueryError> {
+        self.for_each_on(self.source().target(), each)
+    }
 }
 
 impl<T: FromRow, S> Scalar<T, S>
@@ -678,4 +689,42 @@ pub trait AsyncContext {
     fn save_async(&self) -> impl Future<Output = Result<usize, QueryError>>;
 
     fn begin_async(&self) -> impl Future<Output = Result<Self::Transaction, QueryError>>;
+}
+
+// Streaming
+
+#[cfg(feature = "db-sqlite-async")]
+impl<E, R, O, S> Queryable<E, R, O, S>
+where
+    E: QuerySource,
+    R: FromRow + Send,
+    S: DataSource + Send,
+    S::Target: Sync,
+    for<'a> &'a S::Target: super::AsyncStreamExecutor,
+{
+    /// Runs the query on its source and returns its rows as a stream, read one at a time as it
+    /// is polled, like `AsAsyncEnumerable()`. The stream owns a copy of the source, so it
+    /// borrows nothing. On a `SharedConnection`, other queries on the connection wait until the
+    /// stream ends or is dropped, so do not run one while reading it.
+    ///
+    /// ```ignore
+    /// use futures::StreamExt;
+    ///
+    /// let mut users = std::pin::pin!(query!(db.user.order_by(|u| u.id)).as_stream());
+    /// while let Some(user) = users.next().await {
+    ///     println!("{}", user?.name);
+    /// }
+    /// ```
+    pub fn as_stream(&self) -> impl futures_core::Stream<Item = Result<R, QueryError>> + Send + use<E, R, O, S> {
+        use super::AsyncStreamExecutor as _;
+
+        let query = self.to_sql(AsyncExecutor::dialect(&self.source().target()));
+        let source = self.source().clone();
+        async_stream::try_stream! {
+            let mut rows = std::pin::pin!(source.target().fetch_stream(query));
+            while let Some(values) = super::execute::next_item(rows.as_mut()).await {
+                yield R::from_row(&mut super::RowReader::new(values?))?;
+            }
+        }
+    }
 }

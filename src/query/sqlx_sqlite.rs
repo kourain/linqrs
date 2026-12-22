@@ -4,7 +4,8 @@ use sqlx::sqlite::{SqliteArguments, SqliteRow};
 use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool, TypeInfo, ValueRef};
 
 use super::sqlite_functions::{define_math_async, needs_math};
-use super::{AsyncExecutor, QueryError, Sqlite, SqlQuery, Value};
+use super::execute::next_item;
+use super::{AsyncExecutor, AsyncStreamExecutor, QueryError, Sqlite, SqlQuery, Value};
 
 impl AsyncExecutor for &SqlitePool {
     type Dialect = Sqlite;
@@ -37,6 +38,36 @@ impl AsyncExecutor for &mut SqliteConnection {
 
     async fn execute_non_query(self, query: SqlQuery) -> Result<u64, QueryError> {
         execute_on(self, query).await
+    }
+}
+
+/// Runs a query on `connection` and returns its rows as SQLite reads them.
+fn stream_on(connection: &mut SqliteConnection, query: SqlQuery) -> impl futures_core::Stream<Item = Result<Vec<Value>, QueryError>> + Send + '_ {
+    async_stream::try_stream! {
+        if needs_math(&query.sql) {
+            define_math_async(&mut *connection).await?;
+        }
+        let mut rows = statement(query).fetch(&mut *connection);
+        while let Some(found) = next_item(rows.as_mut()).await {
+            yield row(&found.map_err(QueryError::database)?)?;
+        }
+    }
+}
+
+impl AsyncStreamExecutor for &SqlitePool {
+    fn fetch_stream(self, query: SqlQuery) -> impl futures_core::Stream<Item = Result<Vec<Value>, QueryError>> + Send {
+        async_stream::try_stream! {
+            let mut connection = self.acquire().await.map_err(QueryError::database)?;
+            for await values in stream_on(&mut connection, query) {
+                yield values?;
+            }
+        }
+    }
+}
+
+impl AsyncStreamExecutor for &mut SqliteConnection {
+    fn fetch_stream(self, query: SqlQuery) -> impl futures_core::Stream<Item = Result<Vec<Value>, QueryError>> + Send {
+        stream_on(self, query)
     }
 }
 
@@ -103,10 +134,10 @@ mod shared {
     use sqlx::{Connection as _, SqliteConnection, SqlitePool};
     use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
-    use super::{execute_on, fetch_on};
+    use super::{execute_on, fetch_on, stream_on};
     use crate::query::execute::rows;
     use crate::query::shared::Sealed;
-    use crate::query::{AsyncContext, AsyncExecutor, Batch, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
+    use crate::query::{AsyncContext, AsyncExecutor, AsyncStreamExecutor, Batch, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
 
     /// A connection of its own, or one borrowed from a pool and given back when the last
     /// clone of the [`SharedConnection`] is dropped.
@@ -385,6 +416,18 @@ mod shared {
 
         async fn begin_async(&self) -> Result<SharedTransaction<SqliteConnection>, QueryError> {
             self.begin_transaction_async().await
+        }
+    }
+
+    /// The stream holds the connection until it ends or is dropped: other queries on it wait.
+    impl AsyncStreamExecutor for &SharedConnection<SqliteConnection> {
+        fn fetch_stream(self, query: SqlQuery) -> impl futures_core::Stream<Item = Result<Vec<Value>, QueryError>> + Send {
+            async_stream::try_stream! {
+                let mut connection = self.lock().await?;
+                for await values in stream_on(&mut connection, query) {
+                    yield values?;
+                }
+            }
         }
     }
 

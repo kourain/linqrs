@@ -20,6 +20,10 @@ impl Executor for Connection {
     fn execute_non_query(&self, query: &SqlQuery) -> Result<u64, QueryError> {
         execute(self, query)
     }
+
+    fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
+        each_row(self, query, each)
+    }
 }
 
 impl Executor for Transaction<'_> {
@@ -35,6 +39,10 @@ impl Executor for Transaction<'_> {
 
     fn execute_non_query(&self, query: &SqlQuery) -> Result<u64, QueryError> {
         execute(self, query)
+    }
+
+    fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
+        each_row(self, query, each)
     }
 }
 
@@ -55,19 +63,28 @@ fn execute(connection: &Connection, query: &SqlQuery) -> Result<u64, QueryError>
 }
 
 fn fetch(connection: &Connection, query: &SqlQuery) -> Result<Vec<Vec<Value>>, QueryError> {
+    let mut result = Vec::new();
+    each_row(connection, query, &mut |values| {
+        result.push(values);
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+/// Runs a query and calls `each` with every row as SQLite reads it.
+fn each_row(connection: &Connection, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
     prepare_functions(connection, query)?;
     let mut statement = connection.prepare_cached(&query.sql).map_err(QueryError::database)?;
     let width = statement.column_count();
     let params = rusqlite::params_from_iter(query.params.iter().map(Param));
     let mut rows = statement.query(params).map_err(QueryError::database)?;
-    let mut result = Vec::new();
     while let Some(row) = rows.next().map_err(QueryError::database)? {
         let values = (0..width)
             .map(|column| row.get_ref(column).map_err(QueryError::database).and_then(value))
             .collect::<Result<Vec<_>, _>>()?;
-        result.push(values);
+        each(values)?;
     }
-    Ok(result)
+    Ok(())
 }
 
 fn value(value: ValueRef<'_>) -> Result<Value, QueryError> {
@@ -103,7 +120,7 @@ mod shared {
 
     use rusqlite::Connection;
 
-    use super::{execute, fetch};
+    use super::{each_row, execute, fetch};
     use crate::query::shared::Sealed;
     use crate::query::{Batch, BlockingContext, Executor, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
 
@@ -264,6 +281,10 @@ mod shared {
 
         fn execute_non_query(&self, query: &SqlQuery) -> Result<u64, QueryError> {
             execute(&self.lock(), query)
+        }
+
+        fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
+            each_row(&self.lock(), query, each)
         }
     }
 

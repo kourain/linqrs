@@ -168,7 +168,7 @@ Current limits:
 
 - Only SQLite can run queries. Other databases only render SQL for now.
 - Change tracking is explicit: wrap an entity in `Tracked` to update only the columns that changed. `save_changes` writes one entity per statement.
-- A query reads every row into memory before it returns. There is no streaming iterator yet.
+- `to_list` reads every row into memory before it returns; `as_stream` and `for_each` read one row at a time.
 - The macros expand to paths under `::linqrs`, so the crate must be used under that name.
 - `len()` counts characters in SQL but bytes in Rust. Whether `LIKE` is case-sensitive depends on the database and its collation.
 - After a subquery, outer clauses refer to columns by name, so a column that an inner `select` computed or dropped cannot be used.
@@ -319,6 +319,28 @@ updated.assign_row_version(&mut document);     // the version the database gave 
 | The new row version, set by `SaveChanges` | `let updated = db.document.update(&document)`, then `updated.row_version()` or `updated.assign_row_version(&mut document)` |
 
 A plain entity, not tracked, checks the token it has, as Entity Framework checks a detached entity passed to `Update`. A key cannot be changed through a tracked entity: the update finds the row by the original key and leaves the key as it was. A `NULL` token is compared with `IS NULL`.
+
+### Streaming rows
+
+`to_list` reads every row before it returns. To handle rows one at a time without holding them all, stream them, like `AsAsyncEnumerable()` and `AsEnumerable()`:
+
+```rust
+use futures::StreamExt;
+
+let mut users = std::pin::pin!(query!(db.user.order_by(|u| u.id)).as_stream());   // await foreach
+while let Some(user) = users.next().await {
+    println!("{}", user?.name);
+}
+
+query!(users.order_by(|u| u.id)).for_each(|user| println!("{}", user.name))?;      // foreach, blocking
+```
+
+| Entity Framework | Async | Blocking |
+| --- | --- | --- |
+| `await foreach (var u in query.AsAsyncEnumerable())` | `as_stream()`, or `as_stream_on(&pool)` and `as_stream_on(&mut connection)` | |
+| `foreach (var u in query.AsEnumerable())` | | `for_each(\|user\| ...)`, or `for_each_on(&connection, ...)` |
+
+The stream returns a `Stream` of `Result<R, QueryError>` from `futures-core`, re-exported as `linqrs::query::Stream`; consume it with `StreamExt` of the `futures` crate. A bound stream owns a copy of its source, so it can be spawned. A stream or a `for_each` holds its connection until it ends: on a `SharedConnection`, other queries on the connection wait, so do not run one while reading. A row that does not read ends the stream with its error.
 
 ### Bulk updates and deletes
 

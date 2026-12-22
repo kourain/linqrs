@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use super::row::read_rows;
-use super::{Assignments, Dialect, EntityValues, FromRow, QueryError, QuerySource, Queryable, Scalar, SqlQuery, Value, sql};
+use super::{Assignments, Dialect, EntityValues, FromRow, QueryError, QuerySource, Queryable, RowReader, Scalar, SqlQuery, Value, sql};
 
 /// A database connection that runs a query and returns its rows, blocking until it is
 /// done. The `db-sqlite` feature implements it for `rusqlite::Connection` and
@@ -32,6 +32,37 @@ pub trait Executor {
     /// let changed = connection.execute_non_query(&query!(User::query().where_(|u| u.age < 18)).to_delete_sql(&Sqlite))?;
     /// ```
     fn execute_non_query(&self, query: &SqlQuery) -> Result<u64, QueryError>;
+
+    /// Runs `query` and calls `each` with every row as it is read, without holding all of
+    /// them, until `each` fails. The default reads every row first; the drivers of this crate
+    /// read one row at a time.
+    ///
+    /// ```ignore
+    /// connection.fetch_each(&User::query().to_sql(&Sqlite), &mut |row| { println!("{row:?}"); Ok(()) })?;
+    /// ```
+    fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
+        self.fetch(query)?.into_iter().try_for_each(each)
+    }
+}
+
+/// An [`AsyncExecutor`] that returns rows as the database reads them, for
+/// [`as_stream`](Queryable::as_stream_on). The `db-sqlite-async` feature implements it for the
+/// same types as `AsyncExecutor`.
+#[cfg(feature = "db-sqlite-async")]
+pub trait AsyncStreamExecutor: AsyncExecutor {
+    /// Runs `query` and returns its rows as a stream, one at a time.
+    ///
+    /// ```ignore
+    /// let mut rows = std::pin::pin!((&pool).fetch_stream(User::query().to_sql(&Sqlite)));
+    /// while let Some(row) = rows.next().await { println!("{:?}", row?); }
+    /// ```
+    fn fetch_stream(self, query: SqlQuery) -> impl futures_core::Stream<Item = Result<Vec<Value>, QueryError>> + Send;
+}
+
+/// The next item of `stream`, without a dependency on a stream library.
+#[cfg(feature = "db-sqlite-async")]
+pub(crate) async fn next_item<S: futures_core::Stream + ?Sized>(mut stream: std::pin::Pin<&mut S>) -> Option<S::Item> {
+    std::future::poll_fn(|context| stream.as_mut().poll_next(context)).await
 }
 
 /// A database connection that runs a query asynchronously. The `db-sqlite-async` feature
@@ -88,6 +119,44 @@ impl<E: QuerySource, R: FromRow, O, S: Clone> Queryable<E, R, O, S> {
     pub async fn to_list_on_async<X: AsyncExecutor>(&self, executor: X) -> Result<Vec<R>, QueryError> {
         let query = self.to_sql(executor.dialect());
         read_rows(executor.fetch(query).await?)
+    }
+
+    /// Runs the query on `executor` and calls `each` with every row as it is read, without
+    /// holding all of them, like `foreach` over `AsEnumerable()`.
+    ///
+    /// ```ignore
+    /// query!(User::query().order_by(|u| u.id)).for_each_on(&connection, |user| println!("{}", user.name))?;
+    /// ```
+    pub fn for_each_on<X: Executor + ?Sized>(&self, executor: &X, mut each: impl FnMut(R)) -> Result<(), QueryError> {
+        let query = self.to_sql(executor.dialect());
+        executor.fetch_each(&query, &mut |values| {
+            each(R::from_row(&mut RowReader::new(values))?);
+            Ok(())
+        })
+    }
+
+    /// Runs the query on `executor` and returns its rows as a stream, read one at a time as
+    /// the stream is polled, like `AsAsyncEnumerable()`. The stream holds the connection until
+    /// it ends or is dropped.
+    ///
+    /// ```ignore
+    /// let mut users = std::pin::pin!(query!(User::query().order_by(|u| u.id)).as_stream_on(&pool));
+    /// while let Some(user) = users.next().await {
+    ///     println!("{}", user?.name);
+    /// }
+    /// ```
+    #[cfg(feature = "db-sqlite-async")]
+    pub fn as_stream_on<X: AsyncStreamExecutor + Send>(&self, executor: X) -> impl futures_core::Stream<Item = Result<R, QueryError>> + Send + use<E, R, O, S, X>
+    where
+        R: Send,
+    {
+        let query = self.to_sql(executor.dialect());
+        async_stream::try_stream! {
+            let mut rows = std::pin::pin!(executor.fetch_stream(query));
+            while let Some(values) = next_item(rows.as_mut()).await {
+                yield R::from_row(&mut RowReader::new(values?))?;
+            }
+        }
     }
 }
 
