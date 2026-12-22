@@ -294,6 +294,20 @@ pub(crate) fn drop_script(tables: &[(String, String)]) -> String {
     format!("PRAGMA defer_foreign_keys = ON;\n{drops}PRAGMA defer_foreign_keys = OFF;")
 }
 
+/// Finds a new database: a row when it has no tables and the connection uses the journal that is
+/// SQLite's default. A database in memory has another one, and so has a connection for which one
+/// was chosen. `sqlite_sequence` stays when every table is dropped.
+pub(crate) const NEW_DATABASE: &str = "SELECT 1 FROM pragma_journal_mode WHERE journal_mode = 'delete' \
+     AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*')";
+
+/// Turns on write-ahead logging, which the file keeps. It fails when another connection is
+/// writing, and does not wait for it as a transaction does.
+pub(crate) const USE_WAL: &str = "PRAGMA main.journal_mode = WAL";
+
+/// How often [`USE_WAL`] is tried at most. Each try after the first one follows a wait for the
+/// other connections, so it hardly ever takes a third one.
+pub(crate) const WAL_TRIES: usize = 100;
+
 /// Whether foreign keys are enforced on the connection, as one integer.
 pub(crate) const FOREIGN_KEYS: &str = "PRAGMA foreign_keys";
 pub(crate) const FOREIGN_KEYS_OFF: &str = "PRAGMA foreign_keys = OFF";

@@ -764,6 +764,12 @@ pub trait DbContext {
     /// and returns whether it created one. Use it for tests and prototypes; a database that
     /// changes over time needs `migrate`.
     ///
+    /// Before the first table of a database, it turns on write-ahead logging, as Entity Framework
+    /// does in a database that it creates, so that a writer and the readers do not wait for each
+    /// other. It does not when a transaction is open, or when the connection uses a journal that
+    /// is not SQLite's default: run `PRAGMA journal_mode = TRUNCATE` before, for a database on a
+    /// network drive, where write-ahead logging does not work.
+    ///
     /// ```ignore
     /// db.ensure_created()?;
     /// ```
@@ -776,6 +782,9 @@ pub trait DbContext {
         let mut created = false;
         for table in Self::tables() {
             if target.fetch(&find_table(table.name()))?.is_empty() {
+                if !created {
+                    target.prepare_database()?;
+                }
                 target.execute_non_query(&plain(table.create_sql()))?;
                 created = true;
             }
@@ -803,7 +812,8 @@ pub trait DbContext {
     }
 
     /// Creates the tables of the context that do not exist, asynchronously, like
-    /// `Database.EnsureCreatedAsync()`.
+    /// `Database.EnsureCreatedAsync()`. It turns on write-ahead logging in a new database as
+    /// [`ensure_created`](Self::ensure_created) does.
     ///
     /// ```ignore
     /// db.ensure_created_async().await?;
@@ -817,6 +827,9 @@ pub trait DbContext {
             let mut created = false;
             for table in Self::tables() {
                 if self.source().target().fetch(find_table(table.name())).await?.is_empty() {
+                    if !created {
+                        self.source().target().prepare_database().await?;
+                    }
                     self.source().target().execute_non_query(plain(table.create_sql())).await?;
                     created = true;
                 }

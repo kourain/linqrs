@@ -5,11 +5,12 @@ mod db_common;
 mod query_common;
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use db_common::{File, TempFile, at_every_wait, cancel_after};
 use linqrs::query;
 use linqrs::query::sqlx::{Executor as _, Row as _, SqliteConnection, SqlitePool};
-use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
+use linqrs::query::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use linqrs::query::{DbContext, Entity, Migration, QueryError, SharedConnection, Table, TableSchema};
 use query_common::{Order, OrderLine, User};
 
@@ -427,10 +428,10 @@ const ONCE: &[Migration] = &[Migration::new("1_create", "CREATE TABLE once (id I
 
 #[test]
 fn several_processes_can_migrate_at_once() {
-    for journal in ["WAL", "DELETE"] {
+    for before in ["", "CREATE TABLE other (id INTEGER)", "PRAGMA journal_mode = WAL"] {
         for round in 0..5 {
             let file = TempFile::new("migrate");
-            file.open().execute_batch(&format!("PRAGMA journal_mode = {journal}")).unwrap();
+            file.open().execute_batch(before).unwrap();
             let start = std::sync::Barrier::new(3);
             let ran: usize = std::thread::scope(|scope| {
                 let processes: Vec<_> = (0..3)
@@ -444,19 +445,21 @@ fn several_processes_can_migrate_at_once() {
                     .collect();
                 processes.into_iter().map(|process| process.join().unwrap()).sum()
             });
-            assert_eq!(ran, 1, "{journal}, round {round}");
+            assert_eq!(ran, 1, "{before}, round {round}");
         }
     }
 }
 
 #[tokio::test]
 async fn several_processes_can_migrate_at_once_async() {
-    for round in 0..5 {
-        let file = TempFile::new("migrate_async");
-        file.open().execute_batch("PRAGMA journal_mode = WAL").unwrap();
-        let (first, second) = (SharedConnection::connect(&file.url()).await.unwrap(), SharedConnection::connect(&file.url()).await.unwrap());
-        let (first, second) = tokio::join!(first.migrate_async(ONCE), second.migrate_async(ONCE));
-        assert_eq!(first.unwrap().len() + second.unwrap().len(), 1, "round {round}");
+    for before in ["", "CREATE TABLE other (id INTEGER)", "PRAGMA journal_mode = WAL"] {
+        for round in 0..5 {
+            let file = TempFile::new("migrate_async");
+            file.open().execute_batch(before).unwrap();
+            let (first, second) = (SharedConnection::connect(&file.url()).await.unwrap(), SharedConnection::connect(&file.url()).await.unwrap());
+            let (first, second) = tokio::join!(first.migrate_async(ONCE), second.migrate_async(ONCE));
+            assert_eq!(first.unwrap().len() + second.unwrap().len(), 1, "{before}, round {round}");
+        }
     }
 }
 
@@ -623,6 +626,237 @@ async fn a_cancelled_migration_leaves_nothing_behind() {
         ended
     })
     .await;
+}
+
+// Write-ahead logging, which Entity Framework turns on in a database it creates
+
+/// The journal of the database, as a new connection finds it.
+fn journal(file: &TempFile) -> String {
+    file.open().query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap()
+}
+
+async fn create_pool(file: &TempFile) -> SqlitePool {
+    SqlitePool::connect(&format!("{}?mode=rwc", file.url())).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_new_database_gets_write_ahead_logging() {
+    let files: [TempFile; 6] = std::array::from_fn(|_| TempFile::new("new"));
+    assert!(Db::new(SharedConnection::new(files[0].open())).ensure_created().unwrap());
+    assert!(RcDb::new(Rc::new(files[1].open())).ensure_created().unwrap());
+    assert!(AsyncDb::new(SharedConnection::connect(&files[2].url()).await.unwrap()).ensure_created_async().await.unwrap());
+    let pool = create_pool(&files[3]).await;
+    assert!(PoolDb::new(pool.clone()).ensure_created_async().await.unwrap());
+    pool.close().await;
+    SharedConnection::new(files[4].open()).migrate(ONCE).unwrap();
+    SharedConnection::connect(&files[5].url()).await.unwrap().migrate_async(ONCE).await.unwrap();
+    assert_eq!(files.each_ref().map(journal), ["wal"; 6]);
+}
+
+#[tokio::test]
+async fn an_emptied_database_gets_write_ahead_logging_when_it_is_created_again() {
+    // Entity Framework deletes the file and creates another one.
+    let files = [tangled(), tangled()];
+    let db = Db::new(SharedConnection::new(files[0].open()));
+    assert!(db.ensure_deleted().unwrap());
+    assert_eq!(journal(&files[0]), "delete");
+    assert!(db.ensure_created().unwrap());
+    let db = AsyncDb::new(SharedConnection::connect(&files[1].url()).await.unwrap());
+    assert!(db.ensure_deleted_async().await.unwrap());
+    assert_eq!(db.migrate_async(ONCE).await.unwrap(), ["1_create"]);
+    assert_eq!(files.each_ref().map(journal), ["wal"; 2]);
+}
+
+#[tokio::test]
+async fn a_database_with_tables_keeps_its_journal() {
+    let files: [TempFile; 2] = std::array::from_fn(|_| TempFile::new("keeps"));
+    for file in &files {
+        file.open().execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY)").unwrap();
+    }
+    let db = Db::new(SharedConnection::new(files[0].open()));
+    assert!(db.ensure_created().unwrap(), "the orders were missing");
+    assert_eq!(db.migrate(ONCE).unwrap(), ["1_create"]);
+    let pool = SqlitePool::connect(&files[1].url()).await.unwrap();
+    assert!(PoolDb::new(pool.clone()).ensure_created_async().await.unwrap(), "the files were missing");
+    assert_eq!(SharedConnection::acquire(&pool).await.unwrap().migrate_async(ONCE).await.unwrap(), ["1_create"]);
+    pool.close().await;
+    assert_eq!(files.each_ref().map(journal), ["delete"; 2]);
+}
+
+#[test]
+fn only_the_database_of_the_connection_gets_write_ahead_logging() {
+    let (file, attached) = (TempFile::new("main"), TempFile::new("attached"));
+    let db = Db::new(SharedConnection::new(file.open()));
+    db.source().lock().execute("ATTACH ? AS other", [attached.0.to_str().unwrap()]).unwrap();
+    db.source().lock().execute_batch("CREATE TABLE other.notes (id INTEGER PRIMARY KEY)").unwrap();
+    assert!(db.ensure_created().unwrap());
+    assert_eq!((journal(&file), journal(&attached)), ("wal".to_owned(), "delete".to_owned()));
+
+    // A temporary database cannot have it.
+    let db = Db::new(SharedConnection::new(rusqlite::Connection::open("").unwrap()));
+    assert!(db.ensure_created().unwrap());
+    assert_eq!(db.migrate(ONCE).unwrap(), ["1_create"]);
+}
+
+#[tokio::test]
+async fn a_journal_that_was_chosen_stays() {
+    // For the connection, before the database is created. The file holds write-ahead logging only.
+    let files: [TempFile; 3] = std::array::from_fn(|_| TempFile::new("chosen"));
+    let connection = files[0].open();
+    connection.execute_batch("PRAGMA journal_mode = TRUNCATE").unwrap();
+    let db = Db::new(SharedConnection::new(connection));
+    assert!(db.ensure_created().unwrap());
+    assert_eq!(db.source().lock().query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)).unwrap(), "truncate");
+
+    let options = SqliteConnectOptions::new().filename(&files[1].0).create_if_missing(true).journal_mode(SqliteJournalMode::Truncate);
+    let pool = SqlitePoolOptions::new().max_connections(2).connect_with(options).await.unwrap();
+    assert!(PoolDb::new(pool.clone()).ensure_created_async().await.unwrap());
+    // Each connection chooses it again, which fails while another one uses write-ahead logging.
+    let both = (pool.acquire().await.unwrap(), pool.acquire().await.unwrap());
+    drop(both);
+    pool.close().await;
+
+    // In the file, after the database was created.
+    let db = Db::new(SharedConnection::new(files[2].open()));
+    assert!(db.ensure_created().unwrap());
+    db.source().lock().execute_batch("PRAGMA journal_mode = DELETE").unwrap();
+    assert_eq!(db.migrate(ONCE).unwrap(), ["1_create"]);
+    assert_eq!(files.each_ref().map(journal), ["delete"; 3]);
+}
+
+#[tokio::test]
+async fn a_database_created_in_a_transaction_keeps_its_journal() {
+    // SQLite changes the journal only outside a transaction. In one that has not written yet, it
+    // refuses to.
+    let files: [TempFile; 4] = std::array::from_fn(|_| TempFile::new("transaction"));
+    let db = Db::new(SharedConnection::new(files[0].open()));
+    let transaction = db.begin_transaction().unwrap();
+    assert!(db.ensure_created().unwrap());
+    transaction.commit().unwrap();
+    let conn = SharedConnection::new(files[1].open());
+    let transaction = conn.begin_deferred_transaction().unwrap();
+    conn.migrate(ONCE).unwrap();
+    transaction.commit().unwrap();
+
+    let db = AsyncDb::new(SharedConnection::connect(&files[2].url()).await.unwrap());
+    let transaction = db.begin_transaction_async().await.unwrap();
+    assert!(db.ensure_created_async().await.unwrap());
+    transaction.commit_async().await.unwrap();
+    let conn = SharedConnection::connect(&files[3].url()).await.unwrap();
+    let transaction = conn.begin_deferred_transaction_async().await.unwrap();
+    conn.migrate_async(ONCE).await.unwrap();
+    transaction.commit_async().await.unwrap();
+
+    assert_eq!(files.each_ref().map(|file| table_names(&file.open()).len()), [2, 2, 1, 2]);
+    assert_eq!(files.each_ref().map(journal), ["delete"; 4]);
+}
+
+#[test]
+fn several_processes_can_create_a_database_at_once() {
+    for round in 0..5 {
+        let file = TempFile::new("create");
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let db = Db::new(SharedConnection::new(file.open()));
+                    start.wait();
+                    db.ensure_created().unwrap();
+                    db.user.add(&User { id: 0, name: "Finn".into(), age: 30, email: None });
+                    db.save_changes().unwrap();
+                });
+            }
+        });
+        assert_eq!((number(&file.open(), "SELECT count(*) FROM users"), journal(&file)), (3, "wal".to_owned()), "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn several_processes_can_create_a_database_at_once_async() {
+    async fn start(file: &TempFile) {
+        let pool = create_pool(file).await;
+        PoolDb::new(pool.clone()).ensure_created_async().await.unwrap();
+        pool.close().await;
+    }
+    for round in 0..5 {
+        let file = TempFile::new("create_async");
+        tokio::join!(start(&file), start(&file), start(&file));
+        assert_eq!(table_names(&file.open()), ["files", "users"], "round {round}");
+        assert_eq!(journal(&file), "wal", "round {round}");
+    }
+}
+
+/// What another connection does while the database is created, which locks it.
+const LOCKS: [&str; 2] = ["BEGIN IMMEDIATE", "BEGIN; SELECT * FROM sqlite_schema"];
+
+#[test]
+fn creating_a_database_waits_for_other_connections() {
+    for lock in LOCKS {
+        let file = TempFile::new("waits");
+        let db = Db::new(SharedConnection::new(file.open()));
+        let other = file.open();
+        other.execute_batch(lock).unwrap();
+        // No longer than the connection waits for a lock.
+        db.source().lock().busy_timeout(Duration::from_millis(20)).unwrap();
+        assert!(db.ensure_created().unwrap_err().to_string().contains("database is locked"), "{lock}");
+        assert!(matches!(db.migrate(ONCE), Err(QueryError::Migration { .. })), "{lock}");
+        db.source().lock().busy_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::scope(|scope| {
+            let creating = scope.spawn(|| db.ensure_created().unwrap());
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!creating.is_finished(), "{lock}");
+            other.execute_batch("ROLLBACK").unwrap();
+            assert!(creating.join().unwrap(), "{lock}");
+        });
+        assert_eq!(journal(&file), "wal", "{lock}");
+    }
+}
+
+#[tokio::test]
+async fn creating_a_database_waits_for_other_connections_async() {
+    for lock in LOCKS {
+        let file = TempFile::new("waits_async");
+        let db = AsyncDb::new(SharedConnection::connect(&file.url()).await.unwrap());
+        let other = file.open();
+        other.execute_batch(lock).unwrap();
+        db.source().lock().await.unwrap().execute("PRAGMA busy_timeout = 20").await.unwrap();
+        assert!(db.ensure_created_async().await.unwrap_err().to_string().contains("database is locked"), "{lock}");
+        assert!(matches!(db.migrate_async(ONCE).await, Err(QueryError::Migration { .. })), "{lock}");
+        db.source().lock().await.unwrap().execute("PRAGMA busy_timeout = 5000").await.unwrap();
+        let unlock = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            other.execute_batch("ROLLBACK").unwrap();
+        };
+        let (created, ()) = tokio::join!(db.ensure_created_async(), unlock);
+        assert!(created.unwrap(), "{lock}");
+        assert_eq!(journal(&file), "wal", "{lock}");
+    }
+}
+
+#[tokio::test]
+async fn creating_a_database_leaves_no_transaction_open_when_it_is_cancelled_while_it_waits() {
+    for lock in LOCKS {
+        let file = TempFile::new("cancelled_create");
+        let pool = SqlitePoolOptions::new().max_connections(1).connect(&format!("{}?mode=rwc", file.url())).await.unwrap();
+        let db = PoolDb::new(pool.clone());
+        let other = file.open();
+        other.execute_batch(lock).unwrap();
+        tokio::time::timeout(Duration::from_millis(100), db.ensure_created_async()).await.unwrap_err();
+        // The connection gets the lock now, after nobody waits for it any more.
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(db.ensure_created_async().await.unwrap(), "{lock}");
+        assert_eq!((table_names(&file.open()).len(), journal(&file)), (2, "wal".to_owned()), "{lock}");
+        pool.close().await;
+
+        let file = TempFile::new("cancelled_first");
+        let conn = SharedConnection::connect(&file.url()).await.unwrap();
+        let other = file.open();
+        other.execute_batch(lock).unwrap();
+        tokio::time::timeout(Duration::from_millis(100), conn.migrate_async(ONCE)).await.unwrap_err();
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(conn.migrate_async(ONCE).await.unwrap(), ["1_create"], "{lock}");
+        assert_eq!((table_names(&file.open()).len(), journal(&file)), (2, "wal".to_owned()), "{lock}");
+    }
 }
 
 // Names that exist already

@@ -24,6 +24,11 @@ impl Executor for Connection {
     fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
         each_row(self, query, each)
     }
+
+    #[cfg(feature = "dbctx")]
+    fn prepare_database(&self) -> Result<(), QueryError> {
+        shared::use_wal(self)
+    }
 }
 
 impl Executor for Transaction<'_> {
@@ -118,10 +123,10 @@ mod shared {
     use std::path::Path;
     use std::sync::{Arc, Mutex, MutexGuard};
 
-    use rusqlite::{Connection, Transaction};
+    use rusqlite::{Connection, ErrorCode, Transaction};
 
     use super::{each_row, execute, fetch};
-    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, SchemaChange, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, plain};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::shared::{Scope, Sealed, row_of};
@@ -200,8 +205,9 @@ mod shared {
 
         /// Starts a transaction that takes the write lock only at its first write, like
         /// `BeginTransaction(deferred: true)` of Microsoft.Data.Sqlite. Use it to read several
-        /// times from one state of the database without blocking writers. A write in it fails
-        /// with "database is locked" when another connection wrote after its first read.
+        /// times from one state of the database, without blocking writers when the database has
+        /// write-ahead logging. A write in it fails with "database is locked" when another
+        /// connection wrote after its first read.
         ///
         /// ```ignore
         /// let snapshot = conn.begin_deferred_transaction()?;
@@ -299,9 +305,36 @@ mod shared {
         read_rows(fetch(connection, &schema::read_history())?)
     }
 
+    /// Whether a statement failed because another connection holds a lock.
+    fn is_busy(error: &QueryError) -> bool {
+        let QueryError::Database(error) = error else {
+            return false;
+        };
+        error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code) == Some(ErrorCode::DatabaseBusy)
+    }
+
+    /// Turns on write-ahead logging in a new database, as Entity Framework does in one that it
+    /// creates, so that a writer and the readers do not wait for each other. SQLite cannot do it
+    /// in a transaction.
+    pub(super) fn use_wal(connection: &Connection) -> Result<(), QueryError> {
+        let mut tries = 0;
+        while connection.is_autocommit() && !fetch(connection, &plain(NEW_DATABASE))?.is_empty() {
+            tries += 1;
+            match fetch(connection, &plain(USE_WAL)) {
+                // The transaction waits until no other connection uses the database.
+                Err(error) if tries < WAL_TRIES && is_busy(&error) => run(connection, "BEGIN EXCLUSIVE; ROLLBACK")?,
+                changed => return changed.map(drop),
+            }
+        }
+        Ok(())
+    }
+
     /// Changes the schema in a transaction, or in a savepoint of the one that is open, and
-    /// returns whether there was anything to change.
+    /// returns whether there was anything to change. The first migration creates the database.
     fn change_schema(connection: &Connection, change: &SchemaChange<'_>) -> Result<bool, QueryError> {
+        if matches!(change, SchemaChange::Migrate(_)) {
+            use_wal(connection)?;
+        }
         let nested = !connection.is_autocommit();
         let unchecked = change.turns_foreign_keys_off(nested) && fetch(connection, &plain(FOREIGN_KEYS))? == [[Value::Int(1)]];
         if unchecked && nested {
@@ -379,7 +412,8 @@ mod shared {
         /// it in `__linqrs_migrations`: one that fails is rolled back, the ones before it stay
         /// applied, and the error is [`QueryError::Migration`]. Several processes can migrate
         /// at once: each migration runs in one of them while the others wait. In a transaction
-        /// of yours, the migrations are part of it.
+        /// of yours, the migrations are part of it. The first migration of a new database turns
+        /// on write-ahead logging before it runs, as `ensure_created` does.
         ///
         /// ```ignore
         /// let ran = conn.migrate(MIGRATIONS)?;
@@ -441,6 +475,10 @@ mod shared {
 
         fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
             each_row(&self.lock(), query, each)
+        }
+
+        fn prepare_database(&self) -> Result<(), QueryError> {
+            use_wal(&self.lock())
         }
     }
 

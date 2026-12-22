@@ -43,6 +43,20 @@ pub trait Executor {
     fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
         self.fetch(query)?.into_iter().try_for_each(each)
     }
+
+    /// Prepares the database for its first table, before `ensure_created` creates one. The
+    /// connections of this crate turn on write-ahead logging in a database without tables, as
+    /// Entity Framework does in one that it creates. The default does nothing: an executor that
+    /// wraps such a connection calls its method.
+    ///
+    /// ```ignore
+    /// fn prepare_database(&self) -> Result<(), QueryError> {
+    ///     self.connection.prepare_database()
+    /// }
+    /// ```
+    fn prepare_database(&self) -> Result<(), QueryError> {
+        Ok(())
+    }
 }
 
 /// An [`AsyncExecutor`] that returns rows as the database reads them, for
@@ -94,6 +108,20 @@ pub trait AsyncExecutor: Sized {
     /// let changed = (&pool).execute_non_query(query!(User::query().where_(|u| u.age < 18)).to_delete_sql(&Sqlite)).await?;
     /// ```
     fn execute_non_query(self, query: SqlQuery) -> impl Future<Output = Result<u64, QueryError>> + Send;
+
+    /// Prepares the database for its first table, before `ensure_created_async` creates one. A
+    /// `SqlitePool` and a `SharedConnection` turn on write-ahead logging in a database without
+    /// tables, as Entity Framework does in one that it creates. The default does nothing: an
+    /// executor that wraps one of them calls its method.
+    ///
+    /// ```ignore
+    /// async fn prepare_database(self) -> Result<(), QueryError> {
+    ///     (&self.pool).prepare_database().await
+    /// }
+    /// ```
+    fn prepare_database(self) -> impl Future<Output = Result<(), QueryError>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
 
 impl<E: QuerySource, R: FromRow, O, S: Clone> Queryable<E, R, O, S> {

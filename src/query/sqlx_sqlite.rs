@@ -23,6 +23,14 @@ impl AsyncExecutor for &SqlitePool {
         let mut connection = self.acquire().await.map_err(QueryError::database)?;
         execute_on(&mut connection, query).await
     }
+
+    #[cfg(feature = "dbctx")]
+    async fn prepare_database(self) -> Result<(), QueryError> {
+        // It may wait in a transaction, which needs one connection that is closed when this is
+        // cancelled.
+        let connection = super::SharedConnection::acquire(self).await?;
+        (&connection).prepare_database().await
+    }
 }
 
 impl AsyncExecutor for &mut SqliteConnection {
@@ -131,7 +139,7 @@ mod shared {
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
-    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, SchemaChange, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, plain};
     use crate::query::shared::{Scope, Sealed, row_of};
     use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
@@ -331,8 +339,9 @@ mod shared {
 
         /// Starts a transaction that takes the write lock only at its first write, like
         /// `BeginTransaction(deferred: true)` of Microsoft.Data.Sqlite. Use it to read several
-        /// times from one state of the database without blocking writers. A write in it fails
-        /// with "database is locked" when another connection wrote after its first read.
+        /// times from one state of the database, without blocking writers when the database has
+        /// write-ahead logging. A write in it fails with "database is locked" when another
+        /// connection wrote after its first read.
         ///
         /// ```ignore
         /// let snapshot = conn.begin_deferred_transaction_async().await?;
@@ -464,9 +473,48 @@ mod shared {
         read_rows(fetch_on(connection, schema::read_history()).await?)
     }
 
+    /// Whether a statement failed because another connection holds a lock. The driver reports
+    /// the extended code, whose low byte is `SQLITE_BUSY`.
+    fn is_busy(error: &QueryError) -> bool {
+        let QueryError::Database(error) = error else {
+            return false;
+        };
+        let code = error.downcast_ref::<sqlx::Error>().and_then(sqlx::Error::as_database_error).and_then(|error| error.code());
+        code.and_then(|code| code.parse::<i32>().ok()).is_some_and(|code| code & 0xFF == 5)
+    }
+
+    /// Waits until no other connection uses the database.
+    async fn wait_for_others(shared: &SharedConnection<SqliteConnection>, connection: &mut SqliteConnection) -> Result<(), QueryError> {
+        let cleanup = Cleanup::new(shared, &["ROLLBACK"]);
+        let mut waited = run(connection, "BEGIN EXCLUSIVE").await;
+        if waited.is_ok() {
+            waited = run(connection, "ROLLBACK").await;
+        }
+        cleanup.disarm();
+        waited
+    }
+
+    /// Turns on write-ahead logging in a new database, as Entity Framework does in one that it
+    /// creates, so that a writer and the readers do not wait for each other. SQLite cannot do it
+    /// in a transaction.
+    async fn use_wal(shared: &SharedConnection<SqliteConnection>, connection: &mut SqliteConnection) -> Result<(), QueryError> {
+        let mut tries = 0;
+        while !in_transaction(connection).await? && !fetch_on(connection, plain(NEW_DATABASE)).await?.is_empty() {
+            tries += 1;
+            match run(connection, USE_WAL).await {
+                Err(error) if tries < WAL_TRIES && is_busy(&error) => wait_for_others(shared, connection).await?,
+                changed => return changed,
+            }
+        }
+        Ok(())
+    }
+
     /// Changes the schema in a transaction, or in a savepoint of the one that is open, and
-    /// returns whether there was anything to change.
+    /// returns whether there was anything to change. The first migration creates the database.
     async fn change_schema(shared: &SharedConnection<SqliteConnection>, connection: &mut SqliteConnection, change: &SchemaChange<'_>) -> Result<bool, QueryError> {
+        if matches!(change, SchemaChange::Migrate(_)) {
+            use_wal(shared, connection).await?;
+        }
         let nested = in_transaction(connection).await?;
         let unchecked = change.turns_foreign_keys_off(nested) && fetch_on(connection, plain(FOREIGN_KEYS)).await? == [[Value::Int(1)]];
         if unchecked && nested {
@@ -549,7 +597,9 @@ mod shared {
         /// of it in `__linqrs_migrations`: one that fails or is cancelled is rolled back, the
         /// ones before it stay applied, and the error is [`QueryError::Migration`]. Several
         /// processes can migrate at once: each migration runs in one of them while the others
-        /// wait. In a transaction of yours, the migrations are part of it.
+        /// wait. In a transaction of yours, the migrations are part of it. The first migration of
+        /// a new database turns on write-ahead logging before it runs, as `ensure_created_async`
+        /// does.
         ///
         /// ```ignore
         /// let ran = conn.migrate_async(MIGRATIONS).await?;
@@ -621,6 +671,11 @@ mod shared {
         async fn execute_non_query(self, query: SqlQuery) -> Result<u64, QueryError> {
             let mut connection = self.lock().await?;
             execute_on(&mut connection, query).await
+        }
+
+        async fn prepare_database(self) -> Result<(), QueryError> {
+            let mut connection = self.lock().await?;
+            use_wal(self, &mut connection).await
         }
     }
 
