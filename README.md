@@ -54,6 +54,8 @@ Operators that throw in .NET return a value instead. `first`, `element_at` and `
 | `db-sqlite` | no | Runs queries on SQLite with `rusqlite`: `to_list_on(&connection)` and `execute_on(&connection)`. Includes `sql`. |
 | `db-sqlite-async` | no | Runs queries on SQLite with `sqlx` and Tokio: `to_list_on_async(&pool)` and `execute_on_async(&pool)`. Includes `sql`. |
 | `dbctx` | no | Binds a query to a connection or pool, like `DbSet<T>`: `Table<E, S>`, `to_list()`, `first_async()`. Combine it with `db-sqlite` or `db-sqlite-async`. |
+| `chrono` | no | Date and time columns: `NaiveDateTime`, `DateTime<Utc>`, `DateTime<FixedOffset>`, `NaiveDate`, `NaiveTime`. |
+| `uuid` | no | GUID columns: `Uuid`. |
 
 With `default-features = false` and no feature, only the iterator operators remain. Every translator implements `linqrs::query::Translator`, and `Queryable::model()` exposes the query as a `QueryModel`, so another backend can be added outside this crate.
 
@@ -171,7 +173,7 @@ Current limits:
 - After a subquery, outer clauses refer to columns by name, so a column that an inner `select` computed or dropped cannot be used.
 - A joined query cannot be wrapped in a subquery, because the subquery would hide its table aliases: `where_`, `order_by`, `distinct`, `select` and `group_by` after `skip` or `take` panic on a join, and so does joining a join again after `select`, `distinct`, `skip`, `take` or `group_by`.
 - `right_join` needs SQLite 3.39 or later. `floor`, `ceil`, `sqrt`, `powi` and `powf` call SQLite's math functions, which the SQLite bundled with `rusqlite` and `sqlx` lacks: the executors of this crate define them on a connection before a statement that calls them. SQL from `to_sql` that runs elsewhere needs SQLite built with its math functions.
-- No date and time types yet: `Value` has no date variant.
+- Dates and times need the `chrono` feature, GUIDs the `uuid` feature. There are no `decimal` columns yet.
 
 The same query through sea-query:
 
@@ -339,6 +341,20 @@ let count: usize = User::query().count().execute_on_async(&mut *transaction).awa
 | A transaction | `&rusqlite::Transaction` | `&mut *transaction` |
 | A pool | | `&sqlx::SqlitePool` |
 
+### Dates, times and GUIDs
+
+With the `chrono` and `uuid` features, entities can have date, time and GUID fields. They are stored as text in the formats Entity Framework Core and Microsoft.Data.Sqlite use on SQLite, so a database written by an ASP.NET Core application reads back the same, and the reverse. The formats sort as text in time order, so `u.created_at > cutoff` and `order_by(|u| u.created_at)` work.
+
+| .NET | Rust | Stored as |
+| --- | --- | --- |
+| `DateTime` | `chrono::NaiveDateTime`, or `DateTime<Utc>` for a UTC time | `2024-03-01 12:34:56.1234567`, with up to seven digits of a second and no trailing zeros |
+| `DateTimeOffset` | `DateTime<FixedOffset>` | `2024-03-01 12:34:56.5+02:00` |
+| `DateOnly` | `NaiveDate` | `2024-03-01` |
+| `TimeOnly` | `NaiveTime` | `08:30:00`, or `08:30:00.2500000` with a fraction |
+| `Guid` | `uuid::Uuid` | `7E3A0F44-1B2C-4D5E-8F60-718293A4B5C6` |
+
+Reading also accepts ISO 8601 with `T` and `Z`, SQLite's `datetime()` format, GUIDs in lowercase, and GUIDs stored as the 16 bytes of .NET's `Guid.ToByteArray`. Like .NET, times keep ticks of 100 nanoseconds: finer digits are dropped when they are written.
+
 ### Rows and errors
 
 Rows are read in the order of the select list:
@@ -346,7 +362,7 @@ Rows are read in the order of the select list:
 - `#[derive(Entity)]` implements `FromRow`, so an entity reads its columns in field order.
 - A `select` reads one column type or a tuple of them.
 - A join reads a tuple of entities. The inner side of a `left_join` is `None` when all its columns are `NULL`.
-- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>` and `Option` of any of them. Implement `FromValue` to read your own. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
+- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>` and `Option` of any of them. With the `chrono` and `uuid` features, also dates, times and GUIDs, below. Implement `FromValue` to read your own. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
 
 Failures follow .NET and are returned as `QueryError`:
 

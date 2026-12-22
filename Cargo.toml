@@ -23,6 +23,10 @@ db-sqlite = ["sql", "dep:rusqlite"]
 # Runs queries on SQLite through `sqlx` on the Tokio runtime. SQLite is compiled into the crate.
 # rusqlite is used only to define the math functions that the bundled SQLite lacks.
 db-sqlite-async = ["sql", "dep:sqlx", "dep:tokio", "dep:rusqlite"]
+# Date and time columns of chrono, stored as text in the formats of Entity Framework on SQLite.
+chrono = ["query", "dep:chrono"]
+# GUID columns of uuid, stored as uppercase text as Entity Framework stores them on SQLite.
+uuid = ["query", "dep:uuid"]
 # Binds queries to a connection or pool, like `DbSet<T>` in Entity Framework, so that they run with
 # `to_list()` or `first_async()`. Combine it with `db-sqlite` or `db-sqlite-async`.
 dbctx = ["sql"]
@@ -34,6 +38,8 @@ sea-query = { version = "1.0.2", optional = true, default-features = false, feat
 rusqlite = { version = "0.43.0", optional = true, features = ["bundled", "functions"] }
 sqlx = { version = "0.9.1", optional = true, default-features = false, features = ["sqlite", "runtime-tokio"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["sync"] }
+chrono = { version = "0.4.46", optional = true, default-features = false, features = ["alloc"] }
+uuid = { version = "1.29.3", optional = true, default-features = false, features = ["std"] }
 
 [[test]]
 name = "query_translate"
@@ -78,6 +84,10 @@ required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 [[test]]
 name = "robustness"
 required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
+
+[[test]]
+name = "types"
+required-features = ["chrono", "uuid", "dbctx", "db-sqlite", "db-sqlite-async"]
 
 [dev-dependencies]
 rusqlite = { version = "0.43.0", features = ["bundled"] }

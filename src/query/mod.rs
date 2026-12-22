@@ -53,6 +53,8 @@ mod sql;
 mod sqlite;
 #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
 mod sqlite_functions;
+#[cfg(any(feature = "chrono", feature = "uuid"))]
+mod types;
 #[cfg(feature = "db-sqlite-async")]
 mod sqlx_sqlite;
 mod value;
