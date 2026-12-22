@@ -1,5 +1,5 @@
 use super::expr::{AggregateFunction, Assignment, BinaryOp, Function, LikeKind, Node};
-use super::{Dialect, Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value};
+use super::{Dialect, Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value, ValueKind};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,7 +113,49 @@ fn precedence(node: &Node) -> u8 {
         Node::Not(_) => NOT,
         Node::Like { .. } | Node::IsNull { .. } | Node::In { .. } => COMPARISON,
         Node::Neg(_) => UNARY,
+        Node::Typed { operand, .. } => precedence(operand),
         Node::Column { .. } | Node::Value(_) | Node::Function(..) | Node::Aggregate(..) | Node::Coalesce(..) | Node::Case { .. } => ATOM,
+    }
+}
+
+/// How the values of `node` compare: those of a column of another kind, and what is calculated
+/// from them.
+fn kind_of(node: &Node) -> ValueKind {
+    let first = |nodes: &mut dyn Iterator<Item = &Node>| nodes.map(kind_of).find(|kind| *kind != ValueKind::Plain).unwrap_or_default();
+    match node {
+        Node::Typed { kind, .. } => *kind,
+        Node::Binary(op, left, right) if binary_precedence(*op) >= ADDITIVE => first(&mut [&**left, &**right].into_iter()),
+        Node::Neg(operand) => kind_of(operand),
+        Node::Function(function, args) if decimal_function(*function).is_some() => first(&mut args.iter()),
+        Node::Aggregate(AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max, Some(argument)) => kind_of(argument),
+        Node::Coalesce(value, fallback) => first(&mut [&**value, &**fallback].into_iter()),
+        Node::Case { branches, otherwise } => first(&mut branches.iter().map(|(_, value)| value).chain([&**otherwise])),
+        _ => ValueKind::Plain,
+    }
+}
+
+/// The function that calculates `op` for decimals stored as text.
+fn decimal_operator(op: BinaryOp) -> Option<&'static str> {
+    match op {
+        BinaryOp::Add => Some("linqrs_add"),
+        BinaryOp::Sub => Some("linqrs_sub"),
+        BinaryOp::Mul => Some("linqrs_mul"),
+        BinaryOp::Div => Some("linqrs_div"),
+        BinaryOp::Rem => Some("linqrs_rem"),
+        _ => None,
+    }
+}
+
+/// The function that calculates `function` for a decimal stored as text.
+fn decimal_function(function: Function) -> Option<&'static str> {
+    match function {
+        Function::Abs => Some("linqrs_abs"),
+        Function::Round => Some("linqrs_round"),
+        Function::Floor => Some("linqrs_floor"),
+        Function::Ceiling => Some("linqrs_ceiling"),
+        Function::Sqrt => Some("linqrs_sqrt"),
+        Function::Power => Some("linqrs_power"),
+        _ => None,
     }
 }
 
@@ -241,6 +283,9 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Statement::Contains { model, value } => {
                 self.sql.push_str("SELECT ");
                 self.param(value.clone());
+                if let Some([item]) = model.projection.as_deref() {
+                    self.collation(self.kind(item));
+                }
                 self.sql.push_str(" IN (");
                 self.select(model);
                 self.sql.push(')');
@@ -269,6 +314,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             self.sql.push_str("DISTINCT ");
         }
         match &state.projection {
+            Some(nodes) if state.distinct => self.list(nodes, |writer, node| writer.collated(node)),
             Some(nodes) => self.list(nodes, |writer, node| writer.node(node)),
             None => self.all_columns(&state.source),
         }
@@ -277,7 +323,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         self.filter(state);
         if !state.group_by.is_empty() {
             self.sql.push_str(" GROUP BY ");
-            self.list(&state.group_by, |writer, node| writer.node(node));
+            self.list(&state.group_by, |writer, node| writer.collated(node));
         }
         if let Some(having) = &state.having {
             self.sql.push_str(" HAVING ");
@@ -294,7 +340,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         }
         self.sql.push_str(" ORDER BY ");
         self.list(ordering, |writer, (node, direction)| {
-            writer.node(node);
+            writer.collated(node);
             if *direction == Direction::Descending {
                 writer.sql.push_str(" DESC");
             }
@@ -321,7 +367,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             self.sql.push_str(", ");
         }
         self.sql.push_str("ROW_NUMBER() OVER (PARTITION BY ");
-        self.node(key);
+        self.collated(key);
         self.ordering(&model.ordering);
         self.sql.push_str(") AS ");
         self.identifier("row");
@@ -459,6 +505,54 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         }
     }
 
+    /// How the values of `node` compare, where the database stores them as text.
+    fn kind(&self, node: &Node) -> ValueKind {
+        if self.dialect.has_decimals() { ValueKind::Plain } else { kind_of(node) }
+    }
+
+    /// Writes the collation that sorts text of `kind` as the values it stands for.
+    fn collation(&mut self, kind: ValueKind) {
+        self.sql.push_str(match kind {
+            ValueKind::Plain => "",
+            ValueKind::Decimal => " COLLATE linqrs_decimal",
+            ValueKind::Instant => " COLLATE linqrs_instant",
+        });
+    }
+
+    /// `node` as a sort key, a group key or another operand that is compared with its like.
+    fn collated(&mut self, node: &Node) {
+        match self.kind(node) {
+            ValueKind::Plain => self.node(node),
+            kind => {
+                self.child(node, ATOM, false);
+                self.collation(kind);
+            }
+        }
+    }
+
+    fn call(&mut self, function: &str, args: &[&Node]) {
+        self.sql.push_str(function);
+        self.sql.push('(');
+        self.list(args, |writer, arg| writer.node(arg));
+        self.sql.push(')');
+    }
+
+    /// An operator between values that the database stores as text.
+    fn typed_operator(&mut self, kind: ValueKind, op: BinaryOp, left: &Node, right: &Node) {
+        if let Some(function) = decimal_operator(op) {
+            self.call(function, &[left, right]);
+        } else if kind == ValueKind::Decimal {
+            // The column may also hold numbers, which a collation does not compare with text.
+            self.call("linqrs_compare", &[left, right]);
+            self.sql.push_str(&format!(" {} 0", operator(op)));
+        } else {
+            self.child(left, COMPARISON, true);
+            self.sql.push_str(&format!(" {} ", operator(op)));
+            self.child(right, ATOM, false);
+            self.collation(kind);
+        }
+    }
+
     fn function_name(&self, function: Function) -> &'static str {
         match function {
             Function::Lower => "LOWER",
@@ -488,10 +582,15 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 }
                 self.identifier(name);
             }
+            Node::Typed { operand, .. } => self.node(operand),
             Node::Value(value) => self.param(value.clone()),
             Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if **null == Node::Value(Value::Null) => {
                 self.child(operand, COMPARISON, true);
                 self.sql.push_str(if *op == BinaryOp::Eq { " IS NULL" } else { " IS NOT NULL" });
+            }
+            Node::Binary(op, left, right) if binary_precedence(*op) >= COMPARISON && (self.kind(left), self.kind(right)) != (ValueKind::Plain, ValueKind::Plain) => {
+                let kind = if self.kind(left) == ValueKind::Plain { self.kind(right) } else { self.kind(left) };
+                self.typed_operator(kind, *op, left, right);
             }
             Node::Binary(op, left, right) => {
                 let own = binary_precedence(*op);
@@ -507,6 +606,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push_str("NOT ");
                 self.child(operand, NOT, false);
             }
+            Node::Neg(operand) if self.kind(operand) == ValueKind::Decimal => self.call("linqrs_neg", &[operand]),
             Node::Neg(operand) => {
                 self.sql.push('-');
                 self.child(operand, UNARY, true);
@@ -544,23 +644,29 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             }
             Node::In { values, .. } if values.is_empty() => self.sql.push_str("1 = 0"),
             Node::In { target, values } => {
-                self.child(target, COMPARISON, true);
+                match self.kind(target) {
+                    ValueKind::Plain => self.child(target, COMPARISON, true),
+                    _ => self.collated(target),
+                }
                 self.sql.push_str(" IN (");
                 self.list(values, |writer, value| writer.param(value.clone()));
                 self.sql.push(')');
             }
             Node::Function(function, args) => {
-                self.sql.push_str(self.function_name(*function));
+                let decimal = if self.kind(node) == ValueKind::Decimal { decimal_function(*function) } else { None };
+                self.sql.push_str(decimal.unwrap_or_else(|| self.function_name(*function)));
                 self.sql.push('(');
                 self.list(args, |writer, arg| writer.node(arg));
                 self.sql.push(')');
             }
+            Node::Aggregate(AggregateFunction::Sum, Some(argument)) if self.kind(argument) == ValueKind::Decimal => self.call("linqrs_sum", &[argument]),
             Node::Aggregate(function, argument) => {
                 self.sql.push_str(aggregate_name(*function));
                 self.sql.push('(');
-                match argument {
-                    Some(argument) => self.node(argument),
-                    None => self.sql.push('*'),
+                match (function, argument) {
+                    (AggregateFunction::Min | AggregateFunction::Max, Some(argument)) => self.collated(argument),
+                    (_, Some(argument)) => self.node(argument),
+                    (_, None) => self.sql.push('*'),
                 }
                 self.sql.push(')');
             }

@@ -2,7 +2,7 @@ use std::any::type_name;
 use std::error::Error;
 use std::fmt;
 
-use super::Value;
+use super::{Value, ValueKind};
 
 /// Failures of running a query, like the exceptions that `ToList` or `First` throw in
 /// Entity Framework.
@@ -161,6 +161,16 @@ impl RowReader {
 
 /// Rust types read from one column. Implement it to read your own column types.
 pub trait FromValue: Sized {
+    /// How values of the type compare in a query. Set it for a type that wraps a decimal or a
+    /// time with an offset, such as `struct Price(Decimal)`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{FromValue, ValueKind};
+    ///
+    /// assert_eq!(i64::KIND, ValueKind::Plain);
+    /// ```
+    const KIND: ValueKind = ValueKind::Plain;
+
     /// Converts a column's value, or returns it back when it does not convert.
     ///
     /// ```no_run
@@ -250,6 +260,10 @@ pub trait FromRow: Sized {
     /// The number of columns the type reads.
     const WIDTH: usize;
 
+    /// How the value compares in a query, for a row of one column.
+    #[doc(hidden)]
+    const KIND: ValueKind = ValueKind::Plain;
+
     /// Reads [`WIDTH`](Self::WIDTH) columns from `row`.
     ///
     /// ```no_run
@@ -286,6 +300,8 @@ pub trait FromRow: Sized {
 impl<T: FromValue> FromRow for T {
     const WIDTH: usize = 1;
 
+    const KIND: ValueKind = <T as FromValue>::KIND;
+
     fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
         row.read()
     }
@@ -295,6 +311,8 @@ impl<T: FromValue> FromRow for T {
 /// no match.
 impl<T: FromRow> FromRow for Option<T> {
     const WIDTH: usize = T::WIDTH;
+
+    const KIND: ValueKind = T::KIND;
 
     fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
         let columns = row.remaining();

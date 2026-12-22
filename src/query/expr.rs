@@ -1,7 +1,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::Value;
+use super::{Value, ValueKind};
 
 /// The untyped expression tree that a [`Dialect`](super::Dialect) renders as SQL.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +14,14 @@ pub enum Node {
         table: Option<u8>,
         /// The column's name in SQL.
         name: &'static str,
+    },
+    /// A column whose values compare as their `kind` says rather than as the text SQLite
+    /// stores, such as a decimal. A database with a type for them reads the column alone.
+    Typed {
+        /// How the values compare.
+        kind: ValueKind,
+        /// The column.
+        operand: Box<Node>,
     },
     /// A value captured from Rust, bound as a query parameter. A literal `None` becomes
     /// [`Value::Null`], and `==` or `!=` against it renders as `IS NULL` or `IS NOT NULL`.
@@ -276,6 +284,7 @@ impl LikeKind {
 pub struct Column<T> {
     name: &'static str,
     table: Option<u8>,
+    kind: ValueKind,
     _type: PhantomData<fn() -> T>,
 }
 
@@ -298,7 +307,12 @@ impl<T> Column<T> {
     /// assert_eq!((age.name(), age.table()), ("age", None));
     /// ```
     pub const fn new(name: &'static str) -> Self {
-        Self { name, table: None, _type: PhantomData }
+        Self {
+            name,
+            table: None,
+            kind: ValueKind::Plain,
+            _type: PhantomData,
+        }
     }
 
     /// The same column in the table at position `table` of a join, or unqualified for
@@ -320,6 +334,19 @@ impl<T> Column<T> {
     /// ```
     pub const fn in_table(self, table: Option<u8>) -> Self {
         Self { table, ..self }
+    }
+
+    /// The same column with values that compare as `kind` says. `#[derive(Entity)]` calls this
+    /// with the kind of the field's type.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Column, IntoExpr, Node, ValueKind};
+    ///
+    /// let price = Column::<String>::new("price").with_kind(ValueKind::Decimal);
+    /// assert!(matches!(price.into_expr().into_node(), Node::Typed { kind: ValueKind::Decimal, .. }));
+    /// ```
+    pub const fn with_kind(self, kind: ValueKind) -> Self {
+        Self { kind, ..self }
     }
 
     /// The column's name in SQL, unquoted.
@@ -417,7 +444,11 @@ impl<T> IntoExpr for Column<T> {
     type Type = T;
 
     fn into_expr(self) -> Expr<T> {
-        Expr::new(Node::Column { table: self.table, name: self.name })
+        let column = Node::Column { table: self.table, name: self.name };
+        Expr::new(match self.kind {
+            ValueKind::Plain => column,
+            kind => Node::Typed { kind, operand: Box::new(column) },
+        })
     }
 }
 

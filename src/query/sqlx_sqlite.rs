@@ -3,7 +3,7 @@
 use sqlx::sqlite::{SqliteArguments, SqliteRow};
 use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool, TypeInfo, ValueRef};
 
-use super::sqlite_functions::{define_math_async, needs_math};
+use super::sqlite_functions::define_functions_async;
 use super::execute::next_item;
 use super::{AsyncExecutor, AsyncStreamExecutor, QueryError, Sqlite, SqlQuery, Value};
 
@@ -44,9 +44,7 @@ impl AsyncExecutor for &mut SqliteConnection {
 /// Runs a query on `connection` and returns its rows as SQLite reads them.
 fn stream_on(connection: &mut SqliteConnection, query: SqlQuery) -> impl futures_core::Stream<Item = Result<Vec<Value>, QueryError>> + Send + '_ {
     async_stream::try_stream! {
-        if needs_math(&query.sql) {
-            define_math_async(&mut *connection).await?;
-        }
+        define_functions_async(&mut *connection, &query.sql).await?;
         let mut rows = statement(query).fetch(&mut *connection);
         while let Some(found) = next_item(rows.as_mut()).await {
             yield row(&found.map_err(QueryError::database)?)?;
@@ -73,17 +71,13 @@ impl AsyncStreamExecutor for &mut SqliteConnection {
 
 /// Runs a query on `connection` and returns its rows.
 async fn fetch_on(connection: &mut SqliteConnection, query: SqlQuery) -> Result<Vec<Vec<Value>>, QueryError> {
-    if needs_math(&query.sql) {
-        define_math_async(&mut *connection).await?;
-    }
+    define_functions_async(&mut *connection, &query.sql).await?;
     read(statement(query).fetch_all(connection).await)
 }
 
 /// Runs a statement without rows on `connection` and returns the number of rows it changed.
 async fn execute_on(connection: &mut SqliteConnection, query: SqlQuery) -> Result<u64, QueryError> {
-    if needs_math(&query.sql) {
-        define_math_async(&mut *connection).await?;
-    }
+    define_functions_async(&mut *connection, &query.sql).await?;
     statement(query).execute(connection).await.map(|done| done.rows_affected()).map_err(QueryError::database)
 }
 

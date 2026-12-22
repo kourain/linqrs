@@ -81,6 +81,20 @@ pub trait Dialect {
         true
     }
 
+    /// Whether the database has types for decimals and for times with an offset. SQLite has
+    /// neither and stores both as text, so queries compare, sort and calculate them with
+    /// functions that this crate defines on the connections it runs them on.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite};
+    ///
+    /// assert!(Postgres.has_decimals());
+    /// assert!(!Sqlite.has_decimals());
+    /// ```
+    fn has_decimals(&self) -> bool {
+        true
+    }
+
     /// The `LIMIT` and `OFFSET` clauses, with a leading space, or an empty string.
     ///
     /// ```no_run
@@ -130,6 +144,10 @@ impl Dialect for Sqlite {
 
     fn placeholder(&self, _index: usize) -> String {
         "?".to_owned()
+    }
+
+    fn has_decimals(&self) -> bool {
+        false
     }
 
     fn limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> String {

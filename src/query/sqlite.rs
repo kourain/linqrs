@@ -3,7 +3,7 @@
 use rusqlite::types::{ToSqlOutput, Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, ToSql, Transaction};
 
-use super::sqlite_functions::{define_math, needs_math};
+use super::sqlite_functions::{define_functions, needs_functions};
 use super::{Executor, QueryError, Sqlite, SqlQuery, Value};
 
 impl Executor for Connection {
@@ -46,10 +46,10 @@ impl Executor for Transaction<'_> {
     }
 }
 
-/// Defines the math functions the statement calls, which the bundled SQLite lacks.
+/// Defines the functions the statement calls and SQLite lacks.
 fn prepare_functions(connection: &Connection, query: &SqlQuery) -> Result<(), QueryError> {
-    if needs_math(&query.sql) {
-        define_math(connection).map_err(QueryError::database)?;
+    if needs_functions(&query.sql) {
+        define_functions(connection, &query.sql).map_err(QueryError::database)?;
     }
     Ok(())
 }

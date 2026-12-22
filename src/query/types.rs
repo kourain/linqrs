@@ -1,14 +1,16 @@
 //! Date, time and GUID columns, stored as text in the formats that Entity Framework Core and
 //! Microsoft.Data.Sqlite use on SQLite, so that a database either one wrote reads back the
-//! same. The formats sort as text in time order, so comparisons in a query work on SQLite.
+//! same. Dates and times without an offset sort as text in time order. Decimals and times with
+//! an offset do not: their [`ValueKind`] makes queries on SQLite compare what they stand for.
 
-use super::{FromValue, SqlValue, Value};
+use super::{FromValue, SqlValue, Value, ValueKind};
 
 /// The fraction of a second in .NET ticks of 100 nanoseconds: `.FFFFFFF` drops trailing
 /// zeros and is empty for a whole second, `.fffffff` always has seven digits.
 #[cfg(feature = "chrono")]
 fn fraction(nanoseconds: u32, trim: bool) -> String {
-    let ticks = nanoseconds / 100;
+    // A leap second counts its nanoseconds from 1,000,000,000 in chrono.
+    let ticks = nanoseconds % 1_000_000_000 / 100;
     if ticks == 0 && trim {
         return String::new();
     }
@@ -21,7 +23,7 @@ fn fraction(nanoseconds: u32, trim: bool) -> String {
 mod chrono_types {
     use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 
-    use super::{FromValue, SqlValue, Value, fraction};
+    use super::{FromValue, SqlValue, Value, ValueKind, fraction};
 
     /// `yyyy-MM-dd HH:mm:ss.FFFFFFF`, the format of a .NET `DateTime`.
     fn date_time_text(value: &NaiveDateTime) -> String {
@@ -38,7 +40,7 @@ mod chrono_types {
     }
 
     /// Reads a date and time with an offset such as `+02:00`, or `Z` for UTC.
-    fn parse_with_offset(text: &str) -> Option<DateTime<FixedOffset>> {
+    pub(crate) fn parse_with_offset(text: &str) -> Option<DateTime<FixedOffset>> {
         let text = text.trim();
         let text = match text.strip_suffix('Z') {
             Some(utc) => format!("{utc}+00:00"),
@@ -101,6 +103,8 @@ mod chrono_types {
     }
 
     impl FromValue for DateTime<FixedOffset> {
+        const KIND: ValueKind = ValueKind::Instant;
+
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, parse_with_offset)
         }
@@ -122,7 +126,7 @@ mod chrono_types {
     /// Stored as `HH:mm:ss`, or `HH:mm:ss.fffffff` with a fraction, like a `TimeOnly`.
     impl SqlValue<NaiveTime> for NaiveTime {
         fn to_value(&self) -> Value {
-            let fraction = if self.nanosecond() / 100 == 0 { String::new() } else { fraction(self.nanosecond(), false) };
+            let fraction = if fraction(self.nanosecond(), true).is_empty() { String::new() } else { fraction(self.nanosecond(), false) };
             Value::Text(format!("{}{fraction}", self.format("%H:%M:%S")))
         }
     }
@@ -135,6 +139,9 @@ mod chrono_types {
         }
     }
 }
+
+#[cfg(all(feature = "chrono", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+pub(crate) use chrono_types::parse_with_offset;
 
 #[cfg(feature = "uuid")]
 mod uuid_types {
@@ -171,27 +178,50 @@ mod decimal_types {
     use std::str::FromStr;
 
     use rust_decimal::Decimal;
+    use rust_decimal::prelude::FromPrimitive;
 
-    use super::{FromValue, SqlValue, Value};
+    use super::{FromValue, SqlValue, Value, ValueKind};
+
+    /// The text of a decimal in the database, with at least one digit after the point.
+    pub(crate) fn decimal_text(number: Decimal) -> String {
+        let text = number.normalize().to_string();
+        if text.contains('.') { text } else { format!("{text}.0") }
+    }
+
+    /// Reads a decimal, also with an exponent, as .NET does.
+    pub(crate) fn parse_decimal(text: &str) -> Option<Decimal> {
+        let text = text.trim();
+        Decimal::from_str(text).or_else(|_| Decimal::from_scientific(text)).ok()
+    }
+
+    /// The decimal that a floating-point number was written as: `0.1` and not the binary
+    /// fraction closest to it, as Microsoft.Data.Sqlite reads a `decimal` from a real.
+    pub(crate) fn decimal_from_f64(number: f64) -> Option<Decimal> {
+        Decimal::from_f64(number)
+    }
 
     /// Stored as text with at least one decimal, `0.0###…`, as Entity Framework stores a
     /// `decimal` on SQLite: `1.0`, `12.5`, `-0.25`.
     impl SqlValue<Decimal> for Decimal {
         fn to_value(&self) -> Value {
-            let text = self.normalize().to_string();
-            Value::Text(if text.contains('.') { text } else { format!("{text}.0") })
+            Value::Text(decimal_text(*self))
         }
     }
 
     /// Reads text, and also integers and reals for a column that stores numbers.
     impl FromValue for Decimal {
+        const KIND: ValueKind = ValueKind::Decimal;
+
         fn from_value(value: Value) -> Result<Self, Value> {
             match value {
-                Value::Text(text) => Decimal::from_str(text.trim()).map_err(|_| Value::Text(text)),
+                Value::Text(text) => parse_decimal(&text).ok_or(Value::Text(text)),
                 Value::Int(number) => Ok(Decimal::from(number)),
-                Value::Float(number) => Decimal::from_f64_retain(number).ok_or(Value::Float(number)),
+                Value::Float(number) => decimal_from_f64(number).ok_or(Value::Float(number)),
                 other => Err(other),
             }
         }
     }
 }
+
+#[cfg(all(feature = "rust_decimal", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+pub(crate) use decimal_types::{decimal_from_f64, decimal_text, parse_decimal};

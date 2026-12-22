@@ -286,6 +286,7 @@ fn expr(node: &Node) -> SeaExpr {
     match node {
         Node::Column { table: None, name } => SeaExpr::col(Alias::new(*name)),
         Node::Column { table: Some(table), name } => SeaExpr::col((join_alias(*table), Alias::new(*name))),
+        Node::Typed { operand, .. } => expr(operand),
         Node::Value(literal) => value(literal),
         Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if **null == Node::Value(Value::Null) => {
             if *op == BinaryOp::Eq { expr(operand).is_null() } else { expr(operand).is_not_null() }

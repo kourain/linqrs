@@ -447,6 +447,17 @@ async fn math_functions_run_on_the_bundled_sqlite_async() {
     assert_eq!(floors, [10.0, 4.0, 20.0, 7.0]);
 }
 
+#[test]
+fn a_query_with_functions_can_run_inside_another_one() {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(SCHEMA).unwrap();
+    let rounded = |id: i64| query!(Order::query().where_(|o| o.id == id).select(|o| o.total.floor())).first().execute_on(&connection).unwrap();
+    // The first query defines the functions, which SQLite does not let the second one replace.
+    let mut floors = Vec::new();
+    query!(Order::query().where_(|o| o.total.ceil() > 5.0).order_by(|o| o.id).select(|o| o.id)).for_each_on(&connection, |id| floors.push(rounded(id))).unwrap();
+    assert_eq!(floors, [10.0, 20.0, 7.0]);
+}
+
 // Async futures of bound queries
 
 #[tokio::test]

@@ -1,7 +1,8 @@
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use linqrs::query;
-use linqrs::query::sqlx::{Executor as _, SqliteConnection};
-use linqrs::query::{Entity, SharedConnection, SqlValue, Table, Value};
+use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
+use linqrs::query::sqlx::{Executor as _, SqliteConnection, SqlitePool};
+use linqrs::query::{Entity, MySql, Postgres, SharedConnection, SqlValue, Sqlite, Table, Value};
 use uuid::Uuid;
 
 const SCHEMA: &str = "
@@ -197,7 +198,249 @@ fn decimals_round_trip_and_compare_equal() {
     // A column that stores numbers reads too.
     assert_eq!(Decimal::from_value(Value::Int(7)), Ok(Decimal::from(7)));
     assert_eq!(Decimal::from_value(Value::Float(0.5)), Ok(Decimal::new(5, 1)));
+    assert_eq!(Decimal::from_value(Value::Float(0.1)).unwrap().to_string(), "0.1", "not the binary fraction closest to it");
+    assert_eq!(Decimal::from_value(Value::Text("1.25E+2".into())), Ok(Decimal::from(125)));
     assert!(Decimal::from_value(Value::Text("cheap".into())).is_err());
+}
+
+/// Prices whose text does not sort as their numbers do, in a column of `price_type`.
+fn shop(price_type: &str) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TABLE products (product_id INTEGER PRIMARY KEY, price {price_type} NOT NULL, discount {price_type});
+             INSERT INTO products VALUES (1, '9.5', NULL), (2, '10.0', '0.5'), (3, '100.0', '-3.25'), (4, '0.1', '0.2'), (5, '-2.0', '0.1');"
+        ))
+        .unwrap();
+    connection
+}
+
+#[test]
+fn decimals_are_text_only_on_sqlite() {
+    let limit = Decimal::new(95, 1);
+    let query = query!(Product::query().where_(|p| p.price * Decimal::from(2) > limit && p.discount.is_some()).order_by(|p| p.price).then_by_descending(|p| p.product_id).select(|p| -p.price));
+    assert_eq!(
+        query.to_sql(&Sqlite).sql,
+        r#"SELECT linqrs_neg("price") FROM "products" WHERE linqrs_compare(linqrs_mul("price", ?), ?) > 0 AND "discount" IS NOT NULL ORDER BY "price" COLLATE linqrs_decimal, "product_id" DESC"#
+    );
+    assert_eq!(
+        query.to_sql(&Postgres).sql,
+        r#"SELECT -"price" FROM "products" WHERE "price" * $1 > $2 AND "discount" IS NOT NULL ORDER BY "price", "product_id" DESC"#
+    );
+    let event = query!(Event::query().where_(|e| e.local < e.local && e.local != e.local).order_by_descending(|e| e.local).select(|e| e.name));
+    assert_eq!(
+        event.to_sql(&Sqlite).sql,
+        r#"SELECT "name" FROM "events" WHERE "local" < "local" COLLATE linqrs_instant AND "local" <> "local" COLLATE linqrs_instant ORDER BY "local" COLLATE linqrs_instant DESC"#
+    );
+    assert_eq!(event.to_sql(&MySql).sql, "SELECT `name` FROM `events` WHERE `local` < `local` AND `local` <> `local` ORDER BY `local` DESC");
+    // Other types are compared as they are stored.
+    assert_eq!(query!(Event::query().order_by(|e| e.at).select(|e| e.at)).to_sql(&Sqlite).sql, r#"SELECT "at" FROM "events" ORDER BY "at""#);
+}
+
+#[test]
+fn decimals_compare_and_sort_as_numbers() {
+    // The column of Entity Framework, one that turns the text into numbers, and one that keeps
+    // what it gets.
+    for price_type in ["TEXT", "NUMERIC", "DECIMAL(10, 2)", ""] {
+        let connection = shop(price_type);
+        let products: Table<Product, &rusqlite::Connection> = Table::from_source(&connection);
+        let ids = |query: Table<Product, &rusqlite::Connection>| query!(query.order_by(|p| p.product_id).select(|p| p.product_id)).to_list().unwrap();
+        let limit = Decimal::new(95, 1);
+        assert_eq!(ids(query!(products.where_(|p| p.price > limit))), [2, 3], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| p.price >= limit))), [1, 2, 3], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| limit > p.price))), [4, 5], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| p.price <= limit && p.price != Decimal::from(-2)))), [1, 4], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| p.price == Decimal::from(10)))), [2], "{price_type}");
+        // Two columns, and a nullable one, which `NULL` leaves out.
+        assert_eq!(ids(query!(products.where_(|p| Some(p.price) < p.discount))), [4, 5], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| p.discount.unwrap_or(Decimal::ZERO) >= p.price))), [4, 5], "{price_type}");
+        let wanted = [Decimal::from(10), Decimal::new(1, 1), Decimal::from(7)];
+        assert_eq!(ids(query!(products.where_(|p| wanted.contains(&p.price)))), [2, 4], "{price_type}");
+
+        let by_price = query!(products.order_by(|p| p.price).select(|p| p.product_id)).to_list().unwrap();
+        assert_eq!(by_price, [5, 4, 1, 2, 3], "{price_type}");
+        assert_eq!(query!(products.min_by(|p| p.price)).execute().unwrap().map(|product| product.product_id), Some(5), "{price_type}");
+        assert_eq!(query!(products.max_by(|p| p.price)).execute().unwrap().map(|product| product.product_id), Some(3), "{price_type}");
+        assert_eq!(query!(products.max(|p| p.price)).execute().unwrap(), Some(Decimal::from(100)), "{price_type}");
+        assert_eq!(query!(products.min(|p| p.price)).execute().unwrap(), Some(Decimal::from(-2)), "{price_type}");
+        // The page of an include that sorts by a decimal.
+        let dearest = query!(products.where_(|p| p.product_id == 1).include_many(products.order_by_descending(|p| p.price).take(2), |_p| true, |_p| true));
+        assert_eq!(dearest.first().execute().unwrap().1.iter().map(|product| product.product_id).collect::<Vec<_>>(), [3, 2], "{price_type}");
+    }
+}
+
+#[test]
+fn decimals_calculate_exactly() {
+    for price_type in ["TEXT", "NUMERIC"] {
+        let connection = shop(price_type);
+        let products: Table<Product, &rusqlite::Connection> = Table::from_source(&connection);
+        let of = |id: i64| query!(products.where_(|p| p.product_id == id));
+        let sum = query!(products.where_(|p| p.product_id > 3).sum(|p| p.discount.unwrap_or(Decimal::ZERO))).execute().unwrap();
+        assert_eq!(sum, Decimal::new(3, 1), "0.2 + 0.1 in {price_type}");
+        assert_eq!(query!(products.sum(|p| p.discount)).execute().unwrap(), Some(Decimal::new(-245, 2)), "`NULL` counts for nothing");
+        assert_eq!(query!(products.where_(|p| p.product_id > 9).sum(|p| p.price)).execute().unwrap(), Decimal::ZERO);
+        let calculated = query!(of(4).select(|p| (p.price + Decimal::new(2, 1), p.price - Decimal::from(1), p.price * p.price, Decimal::from(1) / Decimal::from(8) + p.price / Decimal::from(4), -p.price)));
+        assert_eq!(
+            calculated.first().execute().unwrap(),
+            (Decimal::new(3, 1), Decimal::new(-9, 1), Decimal::new(1, 2), Decimal::new(15, 2), Decimal::new(-1, 1)),
+            "{price_type}"
+        );
+        let functions = query!(of(3).select(|p| (p.discount.unwrap_or(Decimal::ZERO).abs(), p.discount.unwrap_or(Decimal::ZERO).floor(), p.discount.unwrap_or(Decimal::ZERO).ceil(), p.price.sqrt(), p.price % Decimal::from(7))));
+        assert_eq!(
+            functions.first().execute().unwrap(),
+            (Decimal::new(325, 2), Decimal::from(-4), Decimal::from(-3), Decimal::from(10), Decimal::from(2)),
+            "{price_type}"
+        );
+        assert_eq!(query!(of(1).select(|p| (p.price.round(), p.price.powi(2)))).first().execute().unwrap(), (Decimal::from(10), Decimal::new(9025, 2)));
+        // A division by zero is `NULL`, as for other numbers in SQLite.
+        assert_eq!(query!(of(1).select(|p| Some(p.price / (p.price - p.price)))).first().execute().unwrap(), None);
+        assert_eq!(query!(products.average(|p| p.price)).execute().unwrap(), Some(23.52));
+
+        // A calculated column of an update is stored as Entity Framework stores it.
+        query!(of(4).execute_update(|p| p.price.set(p.price + Decimal::new(2, 1)))).unwrap();
+        assert_eq!(of(4).first().execute().unwrap().price, Decimal::new(3, 1), "{price_type}");
+        let half: i64 = 8;
+        let prices = query!(products.where_(|p| p.product_id < half).select(|p| if p.price > Decimal::from(50) { p.price / Decimal::from(2) } else { p.price }).order_by_descending(|p| p.price)).to_list().unwrap();
+        assert_eq!(prices[0], Decimal::from(50));
+    }
+    let connection = shop("TEXT");
+    let products: Table<Product, &rusqlite::Connection> = Table::from_source(&connection);
+    query!(products.where_(|p| p.product_id == 4).execute_update(|p| p.price.set(p.price + Decimal::new(2, 1)))).unwrap();
+    let stored: String = connection.query_row("SELECT price FROM products WHERE product_id = 4", [], |row| row.get(0)).unwrap();
+    assert_eq!(stored, "0.3");
+}
+
+#[test]
+fn decimals_group_by_their_value() {
+    let connection = shop("TEXT");
+    // Text that this crate does not write, for a price that is there already.
+    connection.execute_batch("INSERT INTO products VALUES (6, '10.00', '1'), (7, '1e1', '1.0')").unwrap();
+    let products: Table<Product, &rusqlite::Connection> = Table::from_source(&connection);
+    let groups = query!(products.group_by(|p| p.price).where_(|g| g.max(|p| p.discount) > Some(Decimal::ZERO)).order_by(|g| g.key()).select(|g| (g.key(), g.count(), g.sum(|p| p.price)))).to_list().unwrap();
+    assert_eq!(
+        groups,
+        [(Decimal::from(-2), 1, Decimal::from(-2)), (Decimal::new(1, 1), 1, Decimal::new(1, 1)), (Decimal::from(10), 3, Decimal::from(30))]
+    );
+    assert_eq!(query!(products.select(|p| p.price).distinct()).count().execute().unwrap(), 5);
+    assert!(query!(products.select(|p| p.price)).contains(&Decimal::from(100)).execute().unwrap());
+}
+
+#[test]
+fn decimals_that_do_not_fit_or_read_fail() {
+    let connection = shop("TEXT");
+    let products: Table<Product, &rusqlite::Connection> = Table::from_source(&connection);
+    let error = query!(products.select(|p| p.price * Decimal::MAX)).to_list().unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+    connection.execute_batch("INSERT INTO products VALUES (6, 'cheap', NULL)").unwrap();
+    let error = query!(products.where_(|p| p.price > Decimal::ZERO)).to_list().unwrap_err();
+    assert!(error.to_string().contains("not a decimal"), "{error}");
+    // Sorting has no error: text that is no number comes last.
+    assert_eq!(query!(products.order_by_descending(|p| p.price).select(|p| p.product_id)).first().execute().unwrap(), 6);
+}
+
+#[tokio::test]
+async fn decimals_compare_and_calculate_asynchronously() {
+    let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    pool.execute("CREATE TABLE products (product_id INTEGER PRIMARY KEY, price TEXT NOT NULL, discount TEXT); INSERT INTO products VALUES (1, '9.5', NULL), (2, '10.0', '0.1'), (3, '100.0', '0.2')")
+        .await
+        .unwrap();
+    let products: Table<Product, SqlitePool> = Table::from_source(pool);
+    let limit = Decimal::new(95, 1);
+    let dear = query!(products.where_(|p| p.price > limit).order_by_descending(|p| p.price).select(|p| p.product_id)).to_list_async().await.unwrap();
+    assert_eq!(dear, [3, 2]);
+    assert_eq!(query!(products.sum_async(|p| p.discount)).await.unwrap(), Some(Decimal::new(3, 1)));
+    assert_eq!(query!(products.max_async(|p| p.price)).await.unwrap(), Some(Decimal::from(100)));
+    query!(products.where_(|p| p.product_id == 2).execute_update_async(|p| p.price.set(p.price * Decimal::new(11, 1)))).await.unwrap();
+    assert_eq!(products.find_async(2).await.unwrap().unwrap().price, Decimal::from(11));
+}
+
+/// A type of one's own that wraps a decimal compares as one when it says so.
+#[test]
+fn a_type_that_wraps_a_decimal_compares_as_one() {
+    use linqrs::query::{FromValue, ValueKind};
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Price(Decimal);
+
+    impl SqlValue<Price> for Price {
+        fn to_value(&self) -> Value {
+            self.0.to_value()
+        }
+    }
+
+    impl FromValue for Price {
+        const KIND: ValueKind = ValueKind::Decimal;
+
+        fn from_value(value: Value) -> Result<Self, Value> {
+            Decimal::from_value(value).map(Price)
+        }
+    }
+
+    #[derive(Entity, Debug)]
+    #[entity(table = "products")]
+    struct Item {
+        #[entity(key)]
+        product_id: i64,
+        price: Price,
+    }
+
+    let connection = shop("TEXT");
+    let limit = Price(Decimal::from(10));
+    let items = query!(Item::query().where_(|i| i.price >= limit).order_by(|i| i.price)).to_list_on(&connection).unwrap();
+    assert_eq!(items.iter().map(|item| item.product_id).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(items[1].price, Price(Decimal::from(100)));
+}
+
+// Times with an offset
+
+/// 8:00 UTC in one offset, 9:00 UTC in another, and 8:00 UTC again.
+const MOMENTS: &str = "
+    INSERT INTO events (id, name, at, day, time, stamp, local, guid) VALUES
+        (1, 'early', '', '', '', '', '2024-03-01 10:00:00+02:00', ''),
+        (2, 'late', '', '', '', '', '2024-03-01 09:00:00+00:00', ''),
+        (3, 'early too', '', '', '', '', '2024-03-01 03:00:00-05:00', '');
+";
+
+#[test]
+fn times_with_an_offset_compare_as_moments() {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(SCHEMA).unwrap();
+    connection.execute_batch(MOMENTS).unwrap();
+    let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
+    assert_eq!(query!(events.order_by(|e| e.local).then_by(|e| e.id).select(|e| e.id)).to_list().unwrap(), [1, 3, 2]);
+    let eight = Utc.from_utc_datetime(&at(8, 0, 0, 0)).fixed_offset();
+    assert_eq!(query!(events.where_(|e| e.local == eight).order_by(|e| e.id).select(|e| e.id)).to_list().unwrap(), [1, 3]);
+    assert_eq!(query!(events.where_(|e| e.local > eight).select(|e| e.id)).to_list().unwrap(), [2]);
+    assert_eq!(query!(events.where_(|e| [eight].contains(&e.local))).count().execute().unwrap(), 2);
+    assert_eq!(query!(events.max(|e| e.local)).execute().unwrap(), Some(Utc.from_utc_datetime(&at(9, 0, 0, 0)).fixed_offset()));
+    assert_eq!(query!(events.min_by(|e| e.local).source()).total_changes(), 3, "the query is bound to the connection");
+    let groups = query!(events.group_by(|e| e.local).order_by_descending(|g| g.key()).select(|g| (g.key(), g.count()))).to_list().unwrap();
+    assert_eq!(groups.iter().map(|(_, count)| *count).collect::<Vec<_>>(), [1, 2]);
+}
+
+#[tokio::test]
+async fn times_with_an_offset_compare_as_moments_async() {
+    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+    conn.lock().await.unwrap().execute(SCHEMA).await.unwrap();
+    conn.lock().await.unwrap().execute(MOMENTS).await.unwrap();
+    let events: Table<Event, SharedConnection<SqliteConnection>> = Table::from_source(conn);
+    let eight = Utc.from_utc_datetime(&at(8, 0, 0, 0)).fixed_offset();
+    assert_eq!(query!(events.where_(|e| e.local <= eight).order_by_descending(|e| e.local).select(|e| e.name)).to_list_async().await.unwrap().len(), 2);
+    assert_eq!(query!(events.order_by_descending(|e| e.local).select(|e| e.id)).first_async().await.unwrap(), 2);
+}
+
+#[test]
+fn a_leap_second_round_trips() {
+    use linqrs::query::FromValue;
+
+    let leap = NaiveTime::from_hms_milli_opt(23, 59, 59, 1_500).unwrap();
+    assert_eq!(text(leap), "23:59:60.5000000");
+    assert_eq!(NaiveTime::from_value(leap.to_value()), Ok(leap));
+    let moment = NaiveDate::from_ymd_opt(2016, 12, 31).unwrap().and_time(leap);
+    assert_eq!(text(moment), "2016-12-31 23:59:60.5");
+    assert_eq!(NaiveDateTime::from_value(moment.to_value()), Ok(moment));
+    let whole = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_000_000_000).unwrap();
+    assert_eq!(NaiveTime::from_value(whole.to_value()), Ok(whole));
 }
 
 // Key conventions

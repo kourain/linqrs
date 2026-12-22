@@ -16,6 +16,21 @@ pub enum Value {
     Blob(Vec<u8>),
 }
 
+/// How the values of a Rust type compare in a query, for a database that stores them as text.
+/// SQLite has no type for decimals and for times with an offset: queries on it compare, sort and
+/// calculate them with functions that this crate defines on the connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ValueKind {
+    /// As the database compares the stored value.
+    #[default]
+    Plain,
+    /// As decimal numbers: `rust_decimal::Decimal`.
+    Decimal,
+    /// As points in time, whatever their offsets: `chrono::DateTime<FixedOffset>`.
+    Instant,
+}
+
 /// Rust values that can be bound as a parameter of SQL type `T`.
 ///
 /// Values captured by a query closure are converted with this trait, so they reach the

@@ -174,7 +174,8 @@ Current limits:
 - After a subquery, outer clauses refer to columns by name, so a column that an inner `select` computed or dropped cannot be used.
 - A joined query cannot be wrapped in a subquery, because the subquery would hide its table aliases: `where_`, `order_by`, `distinct`, `select` and `group_by` after `skip` or `take` panic on a join, and so does joining a join again after `select`, `distinct`, `skip`, `take` or `group_by`.
 - `right_join` needs SQLite 3.39 or later. `floor`, `ceil`, `sqrt`, `powi` and `powf` call SQLite's math functions, which the SQLite bundled with `rusqlite` and `sqlx` lacks: the executors of this crate define them on a connection before a statement that calls them. SQL from `to_sql` that runs elsewhere needs SQLite built with its math functions.
-- Dates and times need the `chrono` feature, GUIDs the `uuid` feature and decimals the `rust_decimal` feature. Decimals do not sort in numeric order on SQLite.
+- Dates and times need the `chrono` feature, GUIDs the `uuid` feature and decimals the `rust_decimal` feature.
+- SQL for SQLite compares, sorts and calculates decimals and times with an offset with functions named `linqrs_...`, which the executors of this crate define on a connection. To run SQL from `to_sql` elsewhere, implement `Dialect` with `has_decimals` true, which compares them as the text they are. SQL from `SeaQuery` always does. An index on such a column is not used to compare or sort it.
 
 The same query through sea-query:
 
@@ -476,9 +477,9 @@ let count: usize = User::query().count().execute_on_async(&mut *transaction).awa
 | A transaction | `&rusqlite::Transaction` | `&mut *transaction` |
 | A pool | | `&sqlx::SqlitePool` |
 
-### Dates, times and GUIDs
+### Dates, times, GUIDs and decimals
 
-With the `chrono`, `uuid` and `rust_decimal` features, entities can have date, time, GUID and decimal fields. They are stored as text in the formats Entity Framework Core and Microsoft.Data.Sqlite use on SQLite, so a database written by an ASP.NET Core application reads back the same, and the reverse. The formats sort as text in time order, so `u.created_at > cutoff` and `order_by(|u| u.created_at)` work.
+With the `chrono`, `uuid` and `rust_decimal` features, entities can have date, time, GUID and decimal fields. They are stored as text in the formats Entity Framework Core and Microsoft.Data.Sqlite use on SQLite, so a database written by an ASP.NET Core application reads back the same, and the reverse.
 
 | .NET | Rust | Stored as |
 | --- | --- | --- |
@@ -489,7 +490,14 @@ With the `chrono`, `uuid` and `rust_decimal` features, entities can have date, t
 | `Guid` | `uuid::Uuid` | `7E3A0F44-1B2C-4D5E-8F60-718293A4B5C6` |
 | `decimal` | `rust_decimal::Decimal`, with the `rust_decimal` feature | `12.5`, `1.0`: at least one decimal and no trailing zeros |
 
-Reading also accepts ISO 8601 with `T` and `Z`, SQLite's `datetime()` format, GUIDs in lowercase, and GUIDs stored as the 16 bytes of .NET's `Guid.ToByteArray`. Like .NET, times keep ticks of 100 nanoseconds: finer digits are dropped when they are written. Decimals compare equal on SQLite, but as text they do not sort in numeric order, so order them in Rust or store them as integers of the smallest unit.
+Reading also accepts ISO 8601 with `T` and `Z`, SQLite's `datetime()` format, GUIDs in lowercase, and GUIDs stored as the 16 bytes of .NET's `Guid.ToByteArray`. Like .NET, times keep ticks of 100 nanoseconds: finer digits are dropped when they are written.
+
+Dates and times without an offset sort as text in time order. Decimals and times with an offset do not, and SQLite has no type for them, so queries use functions that the crate defines on the connection, as Entity Framework does for decimals with `ef_compare` and `EF_DECIMAL`:
+
+- Decimals compare, sort, group and calculate as numbers, without rounding to floating point: `query!(db.line.sum(|l| l.price * Decimal::from(l.quantity)))` is exact. `average` returns an `f64`. A result that does not fit a `Decimal`, or text that is not a number, is an error, and a division by zero is `NULL`, as for other numbers in SQLite.
+- Times with an offset compare, sort and group as moments, so `10:00+02:00` equals `08:00+00:00`. Entity Framework refuses these comparisons on SQLite.
+
+A type of your own that wraps one of them, such as `struct Price(Decimal)`, sets `const KIND: ValueKind = ValueKind::Decimal` in its `FromValue`.
 
 ### Rows and errors
 
@@ -498,7 +506,7 @@ Rows are read in the order of the select list:
 - `#[derive(Entity)]` implements `FromRow`, so an entity reads its columns in field order.
 - A `select` reads one column type or a tuple of them.
 - A join reads a tuple of entities. The inner side of a `left_join` is `None` when all its columns are `NULL`.
-- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>` and `Option` of any of them. With the `chrono` and `uuid` features, also dates, times and GUIDs, below. Implement `FromValue` to read your own. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
+- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>` and `Option` of any of them. With the `chrono`, `uuid` and `rust_decimal` features, also dates, times, GUIDs and decimals, above. Implement `FromValue` to read your own. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
 
 Failures follow .NET and are returned as `QueryError`:
 

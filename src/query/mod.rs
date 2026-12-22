@@ -99,7 +99,7 @@ pub use row::{FromRow, FromValue, QueryError, RowReader};
 pub use sea::SeaQuery;
 #[cfg(feature = "sql")]
 pub use sql::SqlQuery;
-pub use value::{SqlValue, Value};
+pub use value::{SqlValue, Value, ValueKind};
 
 /// The `rusqlite` crate that [`Executor`] is implemented for, version 0.43. A `rusqlite`
 /// dependency of your own must be the same version.
