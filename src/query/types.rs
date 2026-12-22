@@ -165,3 +165,33 @@ mod uuid_types {
         }
     }
 }
+
+#[cfg(feature = "rust_decimal")]
+mod decimal_types {
+    use std::str::FromStr;
+
+    use rust_decimal::Decimal;
+
+    use super::{FromValue, SqlValue, Value};
+
+    /// Stored as text with at least one decimal, `0.0###…`, as Entity Framework stores a
+    /// `decimal` on SQLite: `1.0`, `12.5`, `-0.25`.
+    impl SqlValue<Decimal> for Decimal {
+        fn to_value(&self) -> Value {
+            let text = self.normalize().to_string();
+            Value::Text(if text.contains('.') { text } else { format!("{text}.0") })
+        }
+    }
+
+    /// Reads text, and also integers and reals for a column that stores numbers.
+    impl FromValue for Decimal {
+        fn from_value(value: Value) -> Result<Self, Value> {
+            match value {
+                Value::Text(text) => Decimal::from_str(text.trim()).map_err(|_| Value::Text(text)),
+                Value::Int(number) => Ok(Decimal::from(number)),
+                Value::Float(number) => Decimal::from_f64_retain(number).ok_or(Value::Float(number)),
+                other => Err(other),
+            }
+        }
+    }
+}

@@ -118,9 +118,10 @@ pub trait EntityValues: Entity {
     /// fields, or `()` for an entity without a key. `find` takes a value of it.
     type Key;
 
-    /// The positions in [`COLUMNS`](Entity::COLUMNS) of the key columns: the field marked
-    /// `#[entity(key)]`, or else the field named `id`. Empty when the entity has no key, and
-    /// then it cannot be updated or removed.
+    /// The positions in [`COLUMNS`](Entity::COLUMNS) of the key columns: the fields marked
+    /// `#[entity(key)]`, or else the field named `id`, or else the one named after the type,
+    /// such as `user_id` for a `User`. Empty when the entity has no key, and then it cannot be
+    /// found, updated or removed.
     const KEY: &'static [usize];
 
     /// The positions of the columns that the database generates when the value is `0`: an

@@ -155,3 +155,75 @@ async fn entities_round_trip_asynchronously() {
     added.assign_key(&mut launch);
     assert_eq!(query!(events.where_(|e| e.name == "launch")).single_async().await.unwrap(), launch);
 }
+
+// Decimals
+
+use rust_decimal::Decimal;
+
+/// A price as an Entity Framework `decimal` property maps it on SQLite.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "products")]
+struct Product {
+    product_id: i64,
+    price: Decimal,
+    discount: Option<Decimal>,
+}
+
+#[test]
+fn decimals_use_the_format_of_entity_framework() {
+    assert_eq!(text(Decimal::new(15, 1)), "1.5");
+    assert_eq!(text(Decimal::from(12)), "12.0");
+    assert_eq!(text(Decimal::new(-25, 2)), "-0.25");
+    // Trailing zeros are dropped, so equal values have equal text.
+    assert_eq!(text(Decimal::new(1500, 3)), "1.5");
+}
+
+#[test]
+fn decimals_round_trip_and_compare_equal() {
+    use linqrs::query::FromValue;
+
+    let conn = SharedConnection::new(rusqlite::Connection::open_in_memory().unwrap());
+    conn.lock().execute_batch("CREATE TABLE products (product_id INTEGER PRIMARY KEY, price TEXT NOT NULL, discount TEXT)").unwrap();
+    let products: Table<Product, SharedConnection<rusqlite::Connection>> = Table::from_source(conn.clone());
+    let mut tea = Product { product_id: 0, price: Decimal::new(1250, 2), discount: Some(Decimal::new(5, 1)) };
+    let added = products.add(&tea);
+    products.add(&Product { product_id: 0, price: Decimal::from(3), discount: None });
+    conn.save_changes().unwrap();
+    added.assign_key(&mut tea);
+    let price = Decimal::new(125, 1);
+    assert_eq!(query!(products.where_(|p| p.price == price)).first().execute().unwrap(), tea);
+    assert_eq!(products.find(2).execute().unwrap().map(|product| product.price), Some(Decimal::from(3)));
+
+    // A column that stores numbers reads too.
+    assert_eq!(Decimal::from_value(Value::Int(7)), Ok(Decimal::from(7)));
+    assert_eq!(Decimal::from_value(Value::Float(0.5)), Ok(Decimal::new(5, 1)));
+    assert!(Decimal::from_value(Value::Text("cheap".into())).is_err());
+}
+
+// Key conventions
+
+#[test]
+fn the_key_is_named_after_the_type_without_an_id_field() {
+    use linqrs::query::EntityValues;
+
+    #[derive(Entity)]
+    #[entity(table = "tags")]
+    struct Tag {
+        tag_id: String,
+        label: String,
+    }
+
+    #[derive(Entity)]
+    #[entity(table = "both")]
+    struct Both {
+        both_id: i64,
+        id: i64,
+    }
+
+    // `product_id` is the key of a `Product`, generated because it is an integer.
+    assert_eq!((Product::KEY, Product::GENERATED), (&[0usize][..], &[0usize][..]));
+    assert_eq!((Tag::KEY, Tag::GENERATED), (&[0usize][..], &[][..]));
+    // A field named `id` comes first, as in Entity Framework.
+    assert_eq!(Both::KEY, [1]);
+    let _ = (Tag { tag_id: String::new(), label: String::new() }.label, Both { both_id: 0, id: 0 }.both_id);
+}

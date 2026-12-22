@@ -23,6 +23,7 @@
 - The `chrono` and `uuid` features add date, time and GUID columns, `NaiveDateTime`, `DateTime<Utc>`, `DateTime<FixedOffset>`, `NaiveDate`, `NaiveTime` and `Uuid`, stored as text in the formats of Entity Framework Core on SQLite, so that databases it wrote read back the same.
 - `find(key)` and `find_async(key)` look an entity up by its key, like `DbSet.Find` and `FindAsync`, with a tuple for a key of several fields. `EntityValues` gains the key's type, `Key`, and `KeyValue` converts the values `find` takes.
 - `#[derive(DbContext)]` turns a struct of `Table` fields on one source into a context, like an Entity Framework `DbContext`: `new(source)` binds every table, and the `DbContext` trait adds `save_changes`, `save_changes_async`, `begin_transaction` and `begin_transaction_async` on a `SharedConnection`.
+- The key of an entity without a marked key and without an `id` field is the field named after the type, such as `user_id` for a `User`, as Entity Framework's `UserId` convention. The `rust_decimal` feature adds `Decimal` columns, stored as text as Entity Framework stores them on SQLite.
 
 ## 0.1.0
 
