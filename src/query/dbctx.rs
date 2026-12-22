@@ -435,19 +435,21 @@ pub trait ChangeQueue: DataSource {
     /// ```
     fn queue(&self, change: Change);
 
-    /// The values the entity of `table` with `key` had when it was loaded or last saved, when
-    /// the source tracks it.
+    /// Queues an update of the row of `entity`: every column, or only those that changed for a
+    /// source that tracks its entities.
     #[doc(hidden)]
-    fn original(&self, table: &'static str, key: &[super::Value]) -> Option<Vec<super::Value>> {
-        let _ = (table, key);
-        None
+    fn queue_update<E: EntityValues>(&self, entity: &E) -> Updated<E> {
+        let change = Change::update(entity);
+        let updated = Updated::new(Some(&change));
+        self.queue(change);
+        updated
     }
-}
 
-/// The key of `entity`, as the change tracker keys it.
-fn key_of<E: EntityValues>(entity: &E) -> Vec<super::Value> {
-    let values = entity.values();
-    E::KEY.iter().map(|&position| values[position].clone()).collect()
+    /// Queues a delete of the row of `entity`.
+    #[doc(hidden)]
+    fn queue_remove<E: EntityValues>(&self, entity: &E) {
+        self.queue(Change::delete(entity));
+    }
 }
 
 impl<E, S> Queryable<E, E, Unordered, S>
@@ -501,15 +503,7 @@ where
     /// db.save_changes()?;
     /// ```
     pub fn update(&self, entity: &E) -> Updated<E> {
-        let change = match self.source().original(E::TABLE, &key_of(entity)) {
-            Some(original) => Change::update_from(&original, entity),
-            None => Some(Change::update(entity)),
-        };
-        let updated = Updated::new(change.as_ref());
-        if let Some(change) = change {
-            self.source().queue(change);
-        }
-        updated
+        self.source().queue_update(entity)
     }
 
     /// Queues an update of every entity, like `DbSet.UpdateRange`, and returns their
@@ -535,11 +529,7 @@ where
     /// db.user.remove(&user);
     /// ```
     pub fn remove(&self, entity: &E) {
-        let change = match self.source().original(E::TABLE, &key_of(entity)) {
-            Some(original) => Change::delete_from::<E>(&original),
-            None => Change::delete(entity),
-        };
-        self.source().queue(change);
+        self.source().queue_remove(entity);
     }
 
     /// Queues a delete of every entity, like `DbSet.RemoveRange`.

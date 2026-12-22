@@ -64,6 +64,19 @@ fn raw(db: &Db, sql: &str) {
     db.source().lock().execute_batch(sql).unwrap();
 }
 
+/// What the database holds, without tracking it.
+fn stored_user(db: &Db, id: i64) -> User {
+    db.user.as_no_tracking().find(id).execute().unwrap().unwrap()
+}
+
+fn stored_account(db: &Db) -> Account {
+    db.account.as_no_tracking().find(1).execute().unwrap().unwrap()
+}
+
+fn stored_document(db: &Db) -> Document {
+    db.document.as_no_tracking().find(1).execute().unwrap().unwrap()
+}
+
 // SQL
 
 #[test]
@@ -160,6 +173,27 @@ fn every_way_of_loading_tracks_its_entities() {
     db.source().discard_changes();
     query!(db.user.where_(|u| u.age > 30)).as_no_tracking().for_each(|_| ()).unwrap();
     assert_eq!(db.source().tracked_count(), 0);
+
+    // A batch tracks what each of its queries returns.
+    let (count, bob, orders, _untracked) = db
+        .source()
+        .batch((db.user.count(), db.user.find(2), query!(db.order.where_(|o| o.user_id == 1)), db.account.as_no_tracking()))
+        .unwrap();
+    assert_eq!((count, bob.is_some(), orders.len()), (5, true, 2));
+    assert_eq!(db.source().tracked_count(), 1 + 2);
+    db.source().discard_changes();
+    db.source().batch(vec![db.user.find(1), db.user.find(2), db.user.find(9)]).unwrap();
+    assert_eq!(db.source().tracked_count(), 2);
+}
+
+#[test]
+fn as_no_tracking_on_one_side_holds_for_the_whole_query() {
+    let db = open();
+    let orders = db.order.as_no_tracking();
+    query!(db.user.join(&orders, |u| u.id, |o| o.user_id)).to_list().unwrap();
+    query!(db.user.include_many(&orders, |u| u.id, |o| o.user_id)).to_list().unwrap();
+    db.user.concat(db.user.as_no_tracking()).to_list().unwrap();
+    assert_eq!(db.source().tracked_count(), 0);
 }
 
 #[test]
@@ -195,6 +229,413 @@ fn a_tracked_row_version_follows_every_save() {
     db.save_changes().unwrap();
     let saved = db.document.as_no_tracking().find(1).execute().unwrap().unwrap();
     assert_eq!((saved.title.as_str(), saved.version), ("Final", 3));
+}
+
+// Repeated changes of one entity
+
+#[test]
+fn the_last_update_before_a_save_wins() {
+    let db = open();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    bob.age = 26;
+    db.user.update(&bob);
+    // Taken back before the save: the row must end with the values of the entity.
+    bob.age = 25;
+    db.user.update(&bob);
+    db.save_changes().unwrap();
+    assert_eq!(stored_user(&db, 2).age, 25);
+}
+
+#[test]
+fn an_entity_with_a_token_can_change_twice_in_one_save() {
+    let db = open();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    document.title = "Review".into();
+    db.document.update(&document);
+    document.title = "Final".into();
+    let updated = db.document.update(&document);
+    let mut account = db.account.find(1).execute().unwrap().unwrap();
+    account.balance = 90;
+    account.stamp = Some("b".into());
+    db.account.update(&account);
+    account.balance = 80;
+    db.account.update(&account);
+    assert_eq!(db.save_changes().unwrap(), 4);
+    assert_eq!(stored_document(&db), Document { id: 1, title: "Final".into(), version: 3 });
+    assert_eq!(updated.row_version(), Some(3));
+    assert_eq!(stored_account(&db), Account { id: 1, balance: 80, stamp: Some("b".into()) });
+
+    // An update and then a delete in one save.
+    document.title = "Last".into();
+    db.document.update(&document);
+    db.document.remove(&document);
+    db.save_changes().unwrap();
+    assert_eq!(db.document.count().execute().unwrap(), 0);
+}
+
+#[test]
+fn an_added_entity_can_change_before_the_save() {
+    let db = open();
+    let mut account = Account { id: 9, balance: 1, stamp: Some("a".into()) };
+    db.account.add(&account);
+    account.balance = 2;
+    account.stamp = Some("b".into());
+    db.account.update(&account);
+    db.save_changes().unwrap();
+    assert_eq!(db.account.as_no_tracking().find(9).execute().unwrap(), Some(account));
+}
+
+#[test]
+fn the_last_of_a_remove_and_an_update_wins() {
+    let db = open();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    db.document.remove(&document);
+    db.document.remove(&document);
+    assert_eq!(db.source().pending_changes().len(), 1, "removing twice deletes once");
+    // An update after a remove keeps the row, as the last call sets the entity's state in
+    // Entity Framework.
+    document.title = "Kept".into();
+    db.document.update(&document);
+    db.save_changes().unwrap();
+    assert_eq!(stored_document(&db).title, "Kept");
+    // An unchanged entity is kept too, without a statement.
+    db.document.remove(&document);
+    db.document.update(&document);
+    assert!(!db.source().has_changes());
+
+    // A removed row can be added again with other values.
+    db.document.remove(&document);
+    db.document.add(&Document { id: 1, title: "New".into(), version: 7 });
+    db.save_changes().unwrap();
+    assert_eq!(stored_document(&db), Document { id: 1, title: "New".into(), version: 7 });
+}
+
+#[test]
+fn an_unchanged_entity_with_a_row_version_queues_nothing_after_a_save() {
+    let db = open();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    document.title = "Review".into();
+    let updated = db.document.update(&document);
+    db.save_changes().unwrap();
+    // Neither the entity with the old version nor the one with the new version differs.
+    db.document.update(&document);
+    updated.assign_row_version(&mut document);
+    db.document.update(&document);
+    assert!(!db.source().has_changes());
+}
+
+// Entities loaded again
+
+#[test]
+fn an_entity_loaded_again_with_other_values_is_written_as_it_is() {
+    let db = open();
+    let first = db.user.find(2).execute().unwrap().unwrap();
+    query!(db.user.where_(|u| u.id == 2).execute_update(|u| u.age.set(99))).unwrap();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    assert_eq!((first.age, bob.age), (25, 99));
+    bob.age = 25;
+    db.user.update(&bob);
+    db.save_changes().unwrap();
+    assert_eq!(stored_user(&db, 2).age, 25, "the age the entity was first loaded with is a change too");
+}
+
+#[test]
+fn other_values_found_after_an_update_was_queued_are_not_forgotten() {
+    let db = open();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    bob.name = "Robert".into();
+    db.user.update(&bob);
+    raw(&db, "UPDATE users SET age = 99 WHERE id = 2");
+    let mut again = db.user.find(2).execute().unwrap().unwrap();
+    assert_eq!((again.name.as_str(), again.age), ("Bob", 99));
+    db.save_changes().unwrap();
+    assert_eq!(stored_user(&db, 2).age, 99, "the update wrote only the name");
+    // The save did not write the age, so setting it back is still a change.
+    again.name = "Robert".into();
+    again.age = 25;
+    db.user.update(&again);
+    db.save_changes().unwrap();
+    assert_eq!(stored_user(&db, 2).age, 25);
+}
+
+/// The same table and columns as `Account`, with another key.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "accounts")]
+struct AccountByBalance {
+    id: i64,
+    #[entity(key)]
+    balance: i64,
+    stamp: Option<String>,
+}
+
+/// Some of the columns of `accounts`.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "accounts")]
+struct AccountStamp {
+    id: i64,
+    stamp: Option<String>,
+}
+
+#[test]
+fn entity_types_on_one_table_are_tracked_apart() {
+    let db = open();
+    raw(&db, "INSERT INTO accounts VALUES (7, 1, 'x')");
+    let stamps: Table<AccountStamp, SharedConnection<rusqlite::Connection>> = Table::from_source(db.source().clone());
+    let by_balance: Table<AccountByBalance, SharedConnection<rusqlite::Connection>> = Table::from_source(db.source().clone());
+    stamps.find(1).execute().unwrap().unwrap();
+    let mut account = db.account.find(1).execute().unwrap().unwrap();
+    // The key of this one is `balance`, which is 1 as the key of `account`.
+    let mut other = by_balance.find(1).execute().unwrap().unwrap();
+    assert_eq!(db.source().tracked_count(), 3);
+    account.balance = 95;
+    db.account.update(&account);
+    other.stamp = Some("y".into());
+    by_balance.update(&other);
+    db.save_changes().unwrap();
+    let saved = query!(db.account.as_no_tracking().order_by(|a| a.id)).to_list().unwrap();
+    let saved: Vec<_> = saved.iter().map(|account| (account.id, account.balance, account.stamp.as_deref())).collect();
+    assert_eq!(saved, [(1, 95, Some("a")), (2, 50, None), (7, 1, Some("y"))]);
+}
+
+// Transactions
+
+#[test]
+fn a_rollback_takes_back_what_is_tracked() {
+    let db = open();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    let transaction = db.begin_transaction().unwrap();
+    bob.age = 26;
+    db.user.update(&bob);
+    document.title = "Review".into();
+    let updated = db.document.update(&document);
+    db.save_changes().unwrap();
+    updated.assign_row_version(&mut document);
+    transaction.rollback().unwrap();
+    assert_eq!((stored_user(&db, 2).age, stored_document(&db).version), (25, 1));
+
+    // Trying again writes the same changes again, also with the row version rolled back.
+    db.user.update(&bob);
+    db.document.update(&document);
+    db.save_changes().unwrap();
+    assert_eq!((stored_user(&db, 2).age, stored_document(&db).title.as_str()), (26, "Review"));
+    assert_eq!(stored_document(&db).version, 2);
+}
+
+#[test]
+fn a_dropped_transaction_takes_back_what_is_tracked() {
+    let db = open();
+    let bob = db.user.find(2).execute().unwrap().unwrap();
+    {
+        let _transaction = db.begin_transaction().unwrap();
+        db.user.remove(&bob);
+        db.user.add(&User { id: 20, name: "Finn".into(), age: 30, email: None });
+        db.user.find(3).execute().unwrap();
+        db.save_changes().unwrap();
+        assert_eq!(db.source().tracked_count(), 2, "Alice and Finn");
+    }
+    assert_eq!(db.source().tracked_count(), 1, "only Bob, as before the transaction");
+    db.user.remove(&bob);
+    db.save_changes().unwrap();
+    assert_eq!(db.user.count().execute().unwrap(), 4);
+}
+
+#[test]
+fn a_change_queued_on_a_rolled_back_save_starts_again() {
+    let db = open();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    let transaction = db.begin_transaction().unwrap();
+    document.title = "Review".into();
+    db.document.update(&document);
+    db.save_changes().unwrap();
+    document.title = "Final".into();
+    db.document.update(&document);
+    transaction.rollback().unwrap();
+    // The queued update checks the version 2, which was rolled back.
+    assert!(matches!(db.save_changes(), Err(QueryError::RowNotFound { .. })));
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    document.title = "Final".into();
+    db.document.update(&document);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!(stored_document(&db), Document { id: 1, title: "Final".into(), version: 2 });
+}
+
+#[test]
+fn a_committed_transaction_keeps_what_is_tracked() {
+    let db = open();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    let transaction = db.begin_transaction().unwrap();
+    document.title = "Review".into();
+    db.document.update(&document);
+    db.save_changes().unwrap();
+    transaction.commit().unwrap();
+    db.document.update(&document);
+    assert!(!db.source().has_changes());
+    document.title = "Final".into();
+    db.document.update(&document);
+    db.save_changes().unwrap();
+    assert_eq!(stored_document(&db).version, 3);
+}
+
+// Saves that fail
+
+#[test]
+fn a_failed_save_can_be_corrected_and_retried() {
+    let db = open();
+    raw(&db, "CREATE UNIQUE INDEX users_email ON users (email)");
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    bob.name = "Robert".into();
+    bob.email = Some("eve@example.com".into());
+    db.user.update(&bob);
+    assert!(db.save_changes().is_err());
+    // The next update replaces the one that failed.
+    bob.email = Some("bob@example.com".into());
+    db.user.update(&bob);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    let saved = stored_user(&db, 2);
+    assert_eq!((saved.name.as_str(), saved.email.as_deref()), ("Robert", Some("bob@example.com")));
+    // Taking the change back leaves nothing to save.
+    bob.email = Some("eve@example.com".into());
+    db.user.update(&bob);
+    assert!(db.save_changes().is_err());
+    bob.email = Some("bob@example.com".into());
+    db.user.update(&bob);
+    assert!(!db.source().has_changes());
+}
+
+/// A team whose key the caller chooses, such as a GUID.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "teams")]
+struct Team {
+    #[entity(key)]
+    code: String,
+    size: i64,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "members")]
+struct Member {
+    #[entity(key)]
+    name: String,
+    team: String,
+}
+
+const TEAMS: &str = "
+    CREATE TABLE teams (code TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK (size > 0));
+    CREATE TABLE members (name TEXT PRIMARY KEY, team TEXT NOT NULL REFERENCES teams (code));
+";
+
+#[test]
+fn a_failed_insert_can_be_corrected_added_again_or_removed() {
+    let db = open();
+    raw(&db, TEAMS);
+    let teams: Table<Team, SharedConnection<rusqlite::Connection>> = Table::from_source(db.source().clone());
+    let members: Table<Member, SharedConnection<rusqlite::Connection>> = Table::from_source(db.source().clone());
+    let mut team = Team { code: "red".into(), size: 0 };
+    teams.add(&team);
+    members.add(&Member { name: "Ann".into(), team: "red".into() });
+    assert!(db.save_changes().is_err(), "the size must be positive");
+    // The corrected team is still inserted, and before its member.
+    team.size = 1;
+    teams.update(&team);
+    assert_eq!(db.save_changes().unwrap(), 2);
+
+    let mut team = Team { code: "blue".into(), size: -1 };
+    teams.add(&team);
+    members.add(&Member { name: "Ben".into(), team: "blue".into() });
+    assert!(db.save_changes().is_err());
+    team.size = 2;
+    teams.add(&team);
+    assert_eq!(db.save_changes().unwrap(), 2);
+
+    let team = Team { code: "green".into(), size: -1 };
+    teams.add(&team);
+    assert!(db.save_changes().is_err());
+    teams.remove(&team);
+    assert!(!db.source().has_changes(), "the team was never inserted");
+    assert_eq!(teams.as_no_tracking().to_list().unwrap().len(), 2);
+}
+
+#[test]
+fn a_failed_replacement_keeps_its_delete() {
+    let db = open();
+    raw(&db, "CREATE UNIQUE INDEX documents_title ON documents (title); INSERT INTO documents VALUES (2, 'Other', 1);");
+    let old = db.document.find(1).execute().unwrap().unwrap();
+    let mut new = Document { id: 1, title: "Other".into(), version: 5 };
+    db.document.remove(&old);
+    db.document.add(&new);
+    assert!(db.save_changes().is_err(), "the title is taken");
+    // Correcting the new entity must not bring the old one back.
+    new.title = "New".into();
+    db.document.update(&new);
+    assert_eq!(db.save_changes().unwrap(), 2);
+    assert_eq!(stored_document(&db), new);
+}
+
+// Conflicts with another context
+
+#[test]
+fn a_conflict_can_be_resolved_after_loading_the_row_again() {
+    let file = TempFile::seeded();
+    let (first, second) = (file.context(), file.context());
+    let mut mine = first.account.find(1).execute().unwrap().unwrap();
+    let mut theirs = second.account.find(1).execute().unwrap().unwrap();
+    theirs.balance -= 10;
+    theirs.stamp = Some("b".into());
+    second.account.update(&theirs);
+    second.save_changes().unwrap();
+    mine.balance -= 30;
+    mine.stamp = Some("c".into());
+    first.account.update(&mine);
+    assert!(matches!(first.save_changes(), Err(QueryError::RowNotFound { .. })));
+    // The same stale entity conflicts again, however often it is tried.
+    first.account.update(&mine);
+    assert!(matches!(first.save_changes(), Err(QueryError::RowNotFound { .. })));
+    // Load the row and apply the change to it, as after a DbUpdateConcurrencyException.
+    let mut fresh = first.account.find(1).execute().unwrap().unwrap();
+    assert_eq!(fresh.balance, 90);
+    fresh.balance -= 30;
+    fresh.stamp = Some("c".into());
+    first.account.update(&fresh);
+    assert_eq!(first.save_changes().unwrap(), 1);
+    assert_eq!(stored_account(&second).balance, 60);
+}
+
+#[test]
+fn a_conflicting_delete_can_be_retried_after_loading_the_row_again() {
+    let file = TempFile::seeded();
+    let (first, second) = (file.context(), file.context());
+    let mine = first.document.find(1).execute().unwrap().unwrap();
+    let mut theirs = second.document.find(1).execute().unwrap().unwrap();
+    theirs.title = "Theirs".into();
+    second.document.update(&theirs);
+    second.save_changes().unwrap();
+    first.document.remove(&mine);
+    assert!(matches!(first.save_changes(), Err(QueryError::RowNotFound { .. })));
+    let fresh = first.document.find(1).execute().unwrap().unwrap();
+    first.document.remove(&fresh);
+    assert_eq!(first.save_changes().unwrap(), 1);
+}
+
+#[test]
+fn a_copy_older_than_the_tracked_row_version_conflicts() {
+    let file = TempFile::seeded();
+    let (first, second) = (file.context(), file.context());
+    let mut stale = first.document.find(1).execute().unwrap().unwrap();
+    let mut theirs = second.document.find(1).execute().unwrap().unwrap();
+    theirs.title = "Theirs".into();
+    second.document.update(&theirs);
+    second.save_changes().unwrap();
+    // The first context now knows the new version, but the caller updates its old copy.
+    first.document.to_list().unwrap();
+    stale.title = "Stale".into();
+    first.document.update(&stale);
+    assert!(matches!(first.save_changes(), Err(QueryError::RowNotFound { .. })));
+    assert_eq!(stored_document(&second).title, "Theirs");
+    first.source().discard_changes();
+    first.document.to_list().unwrap();
+    first.document.remove(&stale);
+    assert!(matches!(first.save_changes(), Err(QueryError::RowNotFound { .. })));
 }
 
 // Concurrency between contexts, as between two requests
@@ -292,4 +733,83 @@ async fn async_queries_track_by_default() {
     conn.discard_changes();
     documents.as_no_tracking().to_list_async().await.unwrap();
     assert_eq!(conn.tracked_count(), 0);
+}
+
+#[tokio::test]
+async fn async_batches_and_transactions_track_like_blocking_ones() {
+    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+    conn.lock().await.unwrap().execute(TABLES).await.unwrap();
+    let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+    let (count, found, _untracked) = conn.batch_async((documents.count(), documents.find(1), documents.as_no_tracking().first())).await.unwrap();
+    assert_eq!((count, conn.tracked_count()), (1, 1));
+    let mut document = found.unwrap();
+
+    let transaction = conn.begin_transaction_async().await.unwrap();
+    document.title = "Review".into();
+    documents.update(&document);
+    document.title = "Final".into();
+    let updated = documents.update(&document);
+    assert_eq!(conn.save_changes_async().await.unwrap(), 2);
+    updated.assign_row_version(&mut document);
+    transaction.rollback_async().await.unwrap();
+    documents.update(&document);
+    assert_eq!(conn.save_changes_async().await.unwrap(), 1);
+    // Dropping a transaction rolls it back on the next use of the connection.
+    {
+        let _transaction = conn.begin_transaction_async().await.unwrap();
+        documents.remove(&document);
+        conn.save_changes_async().await.unwrap();
+    }
+    documents.update(&document);
+    assert!(!conn.has_changes(), "the document still is as it was saved");
+    let saved = documents.as_no_tracking().find_async(1).await.unwrap().unwrap();
+    assert_eq!((saved.title.as_str(), saved.version), ("Final", 2));
+}
+
+#[tokio::test]
+async fn an_async_save_that_fails_can_be_corrected() {
+    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+    conn.lock().await.unwrap().execute(TABLES).await.unwrap();
+    conn.lock().await.unwrap().execute("CREATE UNIQUE INDEX documents_title ON documents (title); INSERT INTO documents VALUES (2, 'Other', 1);").await.unwrap();
+    let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+    let mut document = documents.find_async(1).await.unwrap().unwrap();
+    document.title = "Other".into();
+    documents.update(&document);
+    assert!(conn.save_changes_async().await.is_err());
+    document.title = "New".into();
+    documents.update(&document);
+    assert_eq!(conn.save_changes_async().await.unwrap(), 1);
+    // A conflict forgets the row, so that loading it again starts afresh.
+    conn.lock().await.unwrap().execute("UPDATE documents SET version = 9, title = 'Theirs' WHERE id = 1").await.unwrap();
+    document.title = "Mine".into();
+    documents.update(&document);
+    assert!(matches!(conn.save_changes_async().await, Err(QueryError::RowNotFound { .. })));
+    let mut fresh = documents.find_async(1).await.unwrap().unwrap();
+    fresh.title = "Mine".into();
+    documents.update(&fresh);
+    assert_eq!(conn.save_changes_async().await.unwrap(), 1);
+    let saved = documents.as_no_tracking().find_async(1).await.unwrap().unwrap();
+    assert_eq!((saved.title.as_str(), saved.version), ("Mine", 10));
+}
+
+#[tokio::test]
+async fn a_cancelled_async_save_keeps_its_changes_replaceable() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+    conn.lock().await.unwrap().execute(TABLES).await.unwrap();
+    let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+    let mut document = documents.find_async(1).await.unwrap().unwrap();
+    document.title = "Review".into();
+    documents.update(&document);
+    let finished = {
+        let mut save = std::pin::pin!(conn.save_changes_async());
+        matches!(save.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(_))
+    };
+    document.title = "Final".into();
+    documents.update(&document);
+    conn.save_changes_async().await.unwrap();
+    let saved = documents.as_no_tracking().find_async(1).await.unwrap().unwrap();
+    assert_eq!((saved.title.as_str(), saved.version), ("Final", 3), "finished in one poll: {finished}");
 }

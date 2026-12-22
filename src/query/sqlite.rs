@@ -123,6 +123,7 @@ mod shared {
     use super::{each_row, execute, fetch};
     use crate::query::schema::{APPLIED, HISTORY, RECORD};
     use crate::query::shared::Sealed;
+    use crate::query::tracker::TransactionEnd;
     use crate::query::{Batch, BlockingContext, Migration, Executor, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
 
     impl Sealed for Connection {}
@@ -188,7 +189,8 @@ mod shared {
         /// transaction.commit()?;
         /// ```
         pub fn begin_transaction(&self) -> Result<SharedTransaction<Connection>, QueryError> {
-            self.lock().execute_batch("BEGIN").map_err(QueryError::database)?;
+            let connection = self.lock();
+            connection.execute_batch("BEGIN").map_err(QueryError::database)?;
             Ok(SharedTransaction::new(self.clone()))
         }
 
@@ -203,14 +205,15 @@ mod shared {
         /// ```
         pub fn save_changes(&self) -> Result<usize, QueryError> {
             let connection = self.lock();
-            let snapshot = self.snapshot();
-            if snapshot.changes.is_empty() {
+            let mut save = self.tracker().start_save();
+            if save.changes.is_empty() {
                 return Ok(0);
             }
             connection.execute_batch("SAVEPOINT linqrs_save_changes").map_err(QueryError::database)?;
             // The keys the database generated reach their `Added` only once the save commits.
             let mut keys = Vec::new();
-            let written = snapshot.changes.iter().try_fold(0, |written, change| {
+            let mut conflict = None;
+            let written = save.changes.iter().enumerate().try_fold(0, |written, (position, change)| {
                 let query = change.to_sql(&Sqlite);
                 let changed = match change.returning_slot() {
                     Some(slot) => {
@@ -223,18 +226,27 @@ mod shared {
                     None => execute(&connection, &query)? as usize,
                 };
                 if changed == 0 && change.needs_row() {
+                    conflict = Some(position);
                     return Err(QueryError::RowNotFound { sql: query.sql });
                 }
                 Ok(written + changed)
             });
-            end_savepoint(&connection, "linqrs_save_changes", written.is_ok())?;
-            let written = written?;
-            self.take_saved(&snapshot);
-            for (slot, key) in keys {
-                let _ = slot.set(key);
+            let ended = end_savepoint(&connection, "linqrs_save_changes", written.is_ok());
+            match written.and_then(|written| ended.map(|()| written)) {
+                Ok(written) => {
+                    let mut tracker = self.tracker();
+                    tracker.take_changes(&mut save);
+                    for (slot, key) in keys {
+                        let _ = slot.set(key);
+                    }
+                    tracker.finish_save(save);
+                    Ok(written)
+                }
+                Err(error) => {
+                    self.tracker().fail_save(save, conflict);
+                    Err(error)
+                }
             }
-            self.track_saved(&snapshot.changes);
-            Ok(written)
         }
 
         /// Runs several queries together and returns their results, in order. They run
@@ -254,7 +266,9 @@ mod shared {
             connection.execute_batch("SAVEPOINT linqrs_batch").map_err(QueryError::database)?;
             let results: Result<Vec<_>, _> = queries.iter().map(|query| fetch(&connection, query)).collect();
             end_savepoint(&connection, "linqrs_batch", true)?;
-            batch.batch_decode(results?)
+            let output = batch.batch_decode(results?)?;
+            self.tracker().load(batch.batch_snapshots(&output));
+            Ok(output)
         }
     }
 
@@ -360,7 +374,7 @@ mod shared {
             // The lock is released before `self` drops, which rolls back after a failed commit.
             let committed = self.connection().lock().execute_batch("COMMIT");
             committed.map_err(QueryError::database)?;
-            self.finish();
+            self.finish(TransactionEnd::Committed);
             Ok(())
         }
 
@@ -372,7 +386,7 @@ mod shared {
         pub fn rollback(mut self) -> Result<(), QueryError> {
             let rolled_back = self.connection().lock().execute_batch("ROLLBACK");
             rolled_back.map_err(QueryError::database)?;
-            self.finish();
+            self.finish(TransactionEnd::RolledBack);
             Ok(())
         }
     }

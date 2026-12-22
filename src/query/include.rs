@@ -2,42 +2,14 @@
 //! Framework: the parents first, then the related rows of all of them in a second query.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
+use super::value::ValueKey;
 use super::{AsyncExecutor, Dialect, Entity, Executor, Expr, FromRow, Node, QueryError, QueryModel, QueryOperand, Queryable, RowReader, SqlQuery, Statement, Translator, Unordered, Value};
 
 /// How many keys one query of related rows looks up, to stay under the parameter limit of
 /// SQLite.
 const KEYS_PER_QUERY: usize = 500;
-
-/// A key value that rows are grouped by. Floats compare by their bits, so that every value
-/// hashes.
-struct GroupKey(Value);
-
-impl PartialEq for GroupKey {
-    fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
-            (left, right) => left == right,
-        }
-    }
-}
-
-impl Eq for GroupKey {}
-
-impl Hash for GroupKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match &self.0 {
-            Value::Null => 0u8.hash(state),
-            Value::Bool(flag) => (1u8, flag).hash(state),
-            Value::Int(number) => (2u8, number).hash(state),
-            Value::Float(number) => (3u8, number.to_bits()).hash(state),
-            Value::Text(text) => (4u8, text).hash(state),
-            Value::Blob(bytes) => (5u8, bytes).hash(state),
-        }
-    }
-}
 
 /// The parents read by an include, with their keys, and the distinct keys to look up.
 type Parents<P> = (Vec<(P, Value)>, Vec<Value>);
@@ -59,6 +31,7 @@ impl Plan {
         let mut projection = columns(P::COLUMNS);
         projection.push(parent_key);
         parents.projection = Some(projection);
+        parents.no_tracking |= children.no_tracking;
         Plan {
             parents,
             parent_width: P::WIDTH,
@@ -94,7 +67,7 @@ impl Plan {
             let key = row.pop().unwrap_or(Value::Null);
             row.truncate(self.parent_width);
             let parent = P::from_row(&mut RowReader::new(row))?;
-            if key != Value::Null && seen.insert(GroupKey(key.clone())) {
+            if key != Value::Null && seen.insert(ValueKey(key.clone())) {
                 keys.push(key.clone());
             }
             parents.push((parent, key));
@@ -104,26 +77,26 @@ impl Plan {
 
     /// Adds the related rows of one query to the groups of their keys, in their order. They
     /// stay values until `assemble`, which reads them for each parent with their key.
-    fn read_children(&self, rows: Vec<Vec<Value>>, groups: &mut HashMap<GroupKey, Vec<Vec<Value>>>) {
+    fn read_children(&self, rows: Vec<Vec<Value>>, groups: &mut HashMap<ValueKey, Vec<Vec<Value>>>) {
         for mut row in rows {
             let key = row.pop().unwrap_or(Value::Null);
             row.truncate(self.child_width);
-            groups.entry(GroupKey(key)).or_default().push(row);
+            groups.entry(ValueKey(key)).or_default().push(row);
         }
     }
 
     /// Gives every parent the related rows of its key. Parents that share a key, such as
     /// orders of one user, each read the rows, as Entity Framework fixes up every parent, so
     /// that entities need not be `Clone`.
-    fn assemble<P, C: FromRow>(parents: Vec<(P, Value)>, mut groups: HashMap<GroupKey, Vec<Vec<Value>>>) -> Result<Vec<(P, Vec<C>)>, QueryError> {
-        let mut uses: HashMap<GroupKey, usize> = HashMap::new();
+    fn assemble<P, C: FromRow>(parents: Vec<(P, Value)>, mut groups: HashMap<ValueKey, Vec<Vec<Value>>>) -> Result<Vec<(P, Vec<C>)>, QueryError> {
+        let mut uses: HashMap<ValueKey, usize> = HashMap::new();
         for (_, key) in &parents {
-            *uses.entry(GroupKey(key.clone())).or_default() += 1;
+            *uses.entry(ValueKey(key.clone())).or_default() += 1;
         }
         parents
             .into_iter()
             .map(|(parent, key)| {
-                let key = GroupKey(key);
+                let key = ValueKey(key);
                 let remaining = uses.get_mut(&key).expect("every parent key was counted");
                 *remaining -= 1;
                 let rows = if *remaining == 0 { groups.remove(&key) } else { groups.get(&key).cloned() };

@@ -138,6 +138,7 @@ mod shared {
     use crate::query::execute::rows;
     use crate::query::schema::{APPLIED, HISTORY, RECORD};
     use crate::query::shared::Sealed;
+    use crate::query::tracker::TransactionEnd;
     use crate::query::{AsyncContext, AsyncExecutor, AsyncStreamExecutor, Batch, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
 
     /// A connection of its own, or one borrowed from a pool and given back when the last
@@ -287,12 +288,15 @@ mod shared {
         /// ```
         pub async fn begin_transaction_async(&self) -> Result<SharedTransaction<SqliteConnection>, QueryError> {
             let mut connection = self.lock().await?;
+            if self.is_transaction_open() {
+                return Err(QueryError::database("cannot start a transaction within a transaction"));
+            }
             // The transaction exists before `BEGIN` runs, so that cancelling here rolls back.
             let mut transaction = SharedTransaction::new(self.clone());
             self.set_transaction_open(true);
             if let Err(error) = run(&mut connection, "BEGIN").await {
                 // No transaction started, so there is nothing to roll back.
-                transaction.finish();
+                transaction.finish(TransactionEnd::RolledBack);
                 self.set_transaction_open(false);
                 return Err(error);
             }
@@ -310,8 +314,8 @@ mod shared {
         /// ```
         pub async fn save_changes_async(&self) -> Result<usize, QueryError> {
             let mut connection = self.lock().await?;
-            let snapshot = self.snapshot();
-            if snapshot.changes.is_empty() {
+            let mut save = self.tracker().start_save();
+            if save.changes.is_empty() {
                 return Ok(0);
             }
             // Cancelled while it writes, the save is rolled back and its changes stay queued.
@@ -321,7 +325,7 @@ mod shared {
             let mut failure = None;
             // The keys the database generated reach their `Added` only once the save commits.
             let mut keys = Vec::new();
-            for change in &snapshot.changes {
+            for (position, change) in save.changes.iter().enumerate() {
                 let query = change.to_sql(&Sqlite);
                 let result = match change.returning_slot() {
                     Some(slot) => fetch_on(&mut connection, query).await.map(|rows| {
@@ -334,33 +338,34 @@ mod shared {
                 };
                 match result {
                     Ok(0) if change.needs_row() => {
-                        failure = Some(QueryError::RowNotFound { sql: change.to_sql(&Sqlite).sql });
+                        failure = Some((QueryError::RowNotFound { sql: change.to_sql(&Sqlite).sql }, Some(position)));
                         break;
                     }
                     Ok(changed) => written += rows(changed),
                     Err(error) => {
-                        failure = Some(error);
+                        failure = Some((error, None));
                         break;
                     }
                 }
             }
-            if let Some(error) = failure {
+            if let Some((error, conflict)) = failure {
                 run(&mut connection, "ROLLBACK TO linqrs_save_changes").await?;
                 run(&mut connection, "RELEASE linqrs_save_changes").await?;
                 cleanup.disarm();
+                self.tracker().fail_save(save, conflict);
                 return Err(error);
             }
             // The changes leave the queue before the release, which commits them. Cancelled
             // during the release, the save is completed on the next use of the connection,
             // so a change is never written twice.
             cleanup.disarm();
-            self.take_saved(&snapshot);
+            self.tracker().take_changes(&mut save);
             let cleanup = Cleanup::new(self, &["RELEASE linqrs_save_changes", "ROLLBACK TO linqrs_save_changes", "RELEASE linqrs_save_changes"]);
             if let Err(error) = run(&mut connection, "RELEASE linqrs_save_changes").await {
                 // A deferred constraint failed: undo the save and queue its changes again.
                 let _ = run(&mut connection, "ROLLBACK TO linqrs_save_changes").await;
                 let _ = run(&mut connection, "RELEASE linqrs_save_changes").await;
-                self.restore(&snapshot);
+                self.tracker().restore_changes(save);
                 cleanup.disarm();
                 return Err(error);
             }
@@ -368,7 +373,7 @@ mod shared {
             for (slot, key) in keys {
                 let _ = slot.set(key);
             }
-            self.track_saved(&snapshot.changes);
+            self.tracker().finish_save(save);
             Ok(written)
         }
 
@@ -402,10 +407,12 @@ mod shared {
             run(&mut connection, "RELEASE linqrs_batch").await?;
             cleanup.disarm();
             drop(connection);
-            match failure {
-                Some(error) => Err(error),
-                None => batch.batch_decode(results),
+            if let Some(error) = failure {
+                return Err(error);
             }
+            let output = batch.batch_decode(results)?;
+            self.tracker().load(batch.batch_snapshots(&output));
+            Ok(output)
         }
     }
 
@@ -525,7 +532,7 @@ mod shared {
         /// transaction.commit_async().await?;
         /// ```
         pub async fn commit_async(mut self) -> Result<(), QueryError> {
-            self.end("COMMIT").await
+            self.end("COMMIT", TransactionEnd::Committed).await
         }
 
         /// Rolls the transaction back, like `RollbackAsync`. Dropping it rolls it back too,
@@ -535,19 +542,22 @@ mod shared {
         /// transaction.rollback_async().await?;
         /// ```
         pub async fn rollback_async(mut self) -> Result<(), QueryError> {
-            self.end("ROLLBACK").await
+            self.end("ROLLBACK", TransactionEnd::RolledBack).await
         }
 
         /// Runs `COMMIT` or `ROLLBACK`. Only success ends the transaction: otherwise dropping
         /// it rolls it back.
-        async fn end(&mut self, statement: &'static str) -> Result<(), QueryError> {
-            let ended = {
-                let mut connection = self.connection().lock().await?;
-                run(&mut connection, statement).await
-            };
+        async fn end(&mut self, statement: &'static str, end: TransactionEnd) -> Result<(), QueryError> {
+            let shared = self.connection().clone();
+            let mut connection = shared.lock().await?;
+            // Cancelled while it commits, the transaction may have been committed or not.
+            self.set_committing(end == TransactionEnd::Committed);
+            let ended = run(&mut connection, statement).await;
+            self.set_committing(false);
+            drop(connection);
             ended?;
-            self.connection().set_transaction_open(false);
-            self.finish();
+            shared.set_transaction_open(false);
+            self.finish(end);
             Ok(())
         }
     }

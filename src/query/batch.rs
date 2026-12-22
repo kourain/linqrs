@@ -1,7 +1,7 @@
 //! Several queries run together, for `SharedConnection::batch`.
 
 use super::row::read_rows;
-use super::{Dialect, FromRow, QueryError, QuerySource, Queryable, Scalar, SqlQuery, Value};
+use super::{Dialect, FromRow, QueryError, QuerySource, Queryable, Scalar, Snapshot, SqlQuery, Value};
 
 /// A query that can run in a batch: a [`Queryable`], which returns its rows, or a
 /// [`Scalar`], which returns its value, or a reference to either.
@@ -22,6 +22,13 @@ pub trait BatchItem {
     /// let count = User::query().count().batch_decode(vec![vec![Value::Int(5)]])?;
     /// ```
     fn batch_decode(&self, rows: Vec<Vec<Value>>) -> Result<Self::Output, QueryError>;
+
+    /// Adds the snapshots of the entities in `output`, for a context that tracks them, unless
+    /// the query is `as_no_tracking`.
+    #[doc(hidden)]
+    fn batch_snapshots(&self, output: &Self::Output, out: &mut Vec<Snapshot>) {
+        let _ = (output, out);
+    }
 }
 
 impl<T: FromRow, S> BatchItem for Scalar<T, S> {
@@ -33,6 +40,12 @@ impl<T: FromRow, S> BatchItem for Scalar<T, S> {
 
     fn batch_decode(&self, rows: Vec<Vec<Value>>) -> Result<T, QueryError> {
         self.decode(rows)
+    }
+
+    fn batch_snapshots(&self, output: &T, out: &mut Vec<Snapshot>) {
+        if !self.model().no_tracking {
+            output.snapshots(out);
+        }
     }
 }
 
@@ -46,6 +59,12 @@ impl<E: QuerySource, R: FromRow, O, S: Clone> BatchItem for Queryable<E, R, O, S
     fn batch_decode(&self, rows: Vec<Vec<Value>>) -> Result<Vec<R>, QueryError> {
         read_rows(rows)
     }
+
+    fn batch_snapshots(&self, output: &Vec<R>, out: &mut Vec<Snapshot>) {
+        if !self.model().no_tracking {
+            output.iter().for_each(|row| row.snapshots(out));
+        }
+    }
 }
 
 impl<B: BatchItem + ?Sized> BatchItem for &B {
@@ -57,6 +76,10 @@ impl<B: BatchItem + ?Sized> BatchItem for &B {
 
     fn batch_decode(&self, rows: Vec<Vec<Value>>) -> Result<B::Output, QueryError> {
         (**self).batch_decode(rows)
+    }
+
+    fn batch_snapshots(&self, output: &B::Output, out: &mut Vec<Snapshot>) {
+        (**self).batch_snapshots(output, out);
     }
 }
 
@@ -80,6 +103,13 @@ pub trait Batch {
     /// let (count,) = (User::query().count(),).batch_decode(vec![vec![vec![Value::Int(5)]]])?;
     /// ```
     fn batch_decode(&self, results: Vec<Vec<Vec<Value>>>) -> Result<Self::Output, QueryError>;
+
+    /// The snapshots of the entities in `output`, for a context that tracks them.
+    #[doc(hidden)]
+    fn batch_snapshots(&self, output: &Self::Output) -> Vec<Snapshot> {
+        let _ = output;
+        Vec::new()
+    }
 }
 
 impl<B: BatchItem> Batch for Vec<B> {
@@ -91,6 +121,12 @@ impl<B: BatchItem> Batch for Vec<B> {
 
     fn batch_decode(&self, results: Vec<Vec<Vec<Value>>>) -> Result<Vec<B::Output>, QueryError> {
         self.iter().zip(results).map(|(item, rows)| item.batch_decode(rows)).collect()
+    }
+
+    fn batch_snapshots(&self, output: &Vec<B::Output>) -> Vec<Snapshot> {
+        let mut snapshots = Vec::new();
+        self.iter().zip(output).for_each(|(item, output)| item.batch_snapshots(output, &mut snapshots));
+        snapshots
     }
 }
 
@@ -106,6 +142,12 @@ macro_rules! impl_batch {
             fn batch_decode(&self, results: Vec<Vec<Vec<Value>>>) -> Result<Self::Output, QueryError> {
                 let mut results = results.into_iter();
                 Ok(($(self.$index.batch_decode(results.next().unwrap_or_default())?,)+))
+            }
+
+            fn batch_snapshots(&self, output: &Self::Output) -> Vec<Snapshot> {
+                let mut snapshots = Vec::new();
+                $(self.$index.batch_snapshots(&output.$index, &mut snapshots);)+
+                snapshots
             }
         }
     };

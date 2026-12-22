@@ -135,7 +135,8 @@ impl<E, R, O, S> Queryable<E, R, O, S> {
 
     /// The same query, with a context leaving the entities it returns untracked, like
     /// `AsNoTracking()`: `update` then writes every column, and the concurrency tokens it checks
-    /// are those the entity has. Use it for entities that are only read.
+    /// are those the entity has. Use it for entities that are only read. On one side of a join,
+    /// a union or an include, it holds for the whole query.
     ///
     /// ```no_run
     /// # use linqrs::query;
@@ -481,12 +482,13 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     }
 
     fn compound(&self, operator: SetOperator, other: QueryModel) -> Queryable<E, R, Unordered, S> {
+        let no_tracking = self.state.no_tracking || other.no_tracking;
         let mut state = QueryModel::new(Source::Compound {
             operator,
             left: Box::new(self.state.clone()),
             right: Box::new(other),
         });
-        state.no_tracking = self.state.no_tracking;
+        state.no_tracking = no_tracking;
         self.with_state(state)
     }
 
@@ -583,6 +585,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
             );
             (state.source, state.filter, state.ordering)
         };
+        let no_tracking = self.state.no_tracking || inner.no_tracking;
         let right = join_operand(inner, E::TABLES);
         // A right join keeps every inner row, so a filter on the outer rows moves into the
         // join condition instead of the `WHERE` clause.
@@ -598,7 +601,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
         });
         state.filter = filter;
         state.ordering = ordering;
-        state.no_tracking = self.state.no_tracking;
+        state.no_tracking = no_tracking;
         Queryable::from_parts(state, self.source.clone())
     }
 

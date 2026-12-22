@@ -49,6 +49,8 @@ mod row;
 mod schema;
 #[cfg(feature = "dbctx")]
 mod shared;
+#[cfg(feature = "dbctx")]
+mod tracker;
 #[cfg(feature = "sea-query")]
 mod sea;
 #[cfg(feature = "sql")]

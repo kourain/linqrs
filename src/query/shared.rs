@@ -8,10 +8,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use std::collections::HashMap;
-
-use super::value::ValueKey;
-use super::{Change, DataSource, Snapshot, Value};
+use super::tracker::{Tracker, TransactionEnd};
+use super::{Change, DataSource, EntityValues, Snapshot, Updated};
 
 mod sealed {
     pub trait Sealed {}
@@ -71,10 +69,9 @@ pub struct SharedConnection<C: SharedDriver> {
 
 struct Inner<C: SharedDriver> {
     connection: C::Cell,
-    pending: Mutex<Pending>,
-    /// The original values of the entities the connection loaded or saved, by table and key,
-    /// like the change tracker of a `DbContext`.
-    tracked: Mutex<HashMap<(&'static str, ValueKey), Vec<Value>>>,
+    /// The pending changes and the rows the connection loaded and wrote. It is locked for a
+    /// moment only, and never while waiting for the connection.
+    tracker: Mutex<Tracker>,
     /// Statements to run before the next use of the connection: the rollbacks of the
     /// transactions and savepoints of async operations that were cancelled, since `Drop`
     /// cannot wait for the database.
@@ -83,20 +80,6 @@ struct Inner<C: SharedDriver> {
     /// Whether a transaction from `begin_transaction_async` may be open.
     #[cfg(feature = "db-sqlite-async")]
     transaction_open: AtomicBool,
-}
-
-/// The changes waiting for `save_changes`. `generation` changes when they are discarded, so
-/// that a save that ran meanwhile does not remove changes queued after the discard.
-#[derive(Default)]
-struct Pending {
-    changes: Vec<Change>,
-    generation: u64,
-}
-
-/// The changes a save is about to write, and the queue they came from.
-pub(crate) struct Queued {
-    pub(crate) changes: Vec<Change>,
-    generation: u64,
 }
 
 impl<C: SharedDriver> Drop for Inner<C> {
@@ -125,8 +108,7 @@ impl<C: SharedDriver> SharedConnection<C> {
         SharedConnection {
             inner: Arc::new(Inner {
                 connection,
-                pending: Mutex::new(Pending::default()),
-                tracked: Mutex::new(HashMap::new()),
+                tracker: Mutex::new(Tracker::default()),
                 #[cfg(feature = "db-sqlite-async")]
                 deferred: Mutex::new(Vec::new()),
                 #[cfg(feature = "db-sqlite-async")]
@@ -164,8 +146,13 @@ impl<C: SharedDriver> SharedConnection<C> {
         self.inner.transaction_open.store(open, Ordering::SeqCst);
     }
 
-    fn pending(&self) -> MutexGuard<'_, Pending> {
-        lock(&self.inner.pending)
+    #[cfg(feature = "db-sqlite-async")]
+    pub(crate) fn is_transaction_open(&self) -> bool {
+        self.inner.transaction_open.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn tracker(&self) -> MutexGuard<'_, Tracker> {
+        lock(&self.inner.tracker)
     }
 
     /// Queues `change` for the next `save_changes`. Tables call it from `add`, `update` and
@@ -176,7 +163,7 @@ impl<C: SharedDriver> SharedConnection<C> {
     /// assert!(conn.has_changes());
     /// ```
     pub fn queue(&self, change: Change) {
-        self.pending().changes.push(change);
+        self.tracker().queue(change);
     }
 
     /// The changes waiting for `save_changes`, in the order they were queued.
@@ -187,7 +174,7 @@ impl<C: SharedDriver> SharedConnection<C> {
     /// }
     /// ```
     pub fn pending_changes(&self) -> Vec<Change> {
-        self.pending().changes.clone()
+        self.tracker().changes().to_vec()
     }
 
     /// Whether changes are waiting for `save_changes`, like `ChangeTracker.HasChanges()`.
@@ -197,21 +184,18 @@ impl<C: SharedDriver> SharedConnection<C> {
     /// assert!(conn.has_changes());
     /// ```
     pub fn has_changes(&self) -> bool {
-        !self.pending().changes.is_empty()
+        !self.tracker().changes().is_empty()
     }
 
-    /// Drops the changes waiting for `save_changes`, like `ChangeTracker.Clear()`.
+    /// Drops the changes waiting for `save_changes` and forgets the tracked entities, like
+    /// `ChangeTracker.Clear()`.
     ///
     /// ```ignore
     /// conn.discard_changes();
     /// assert!(!conn.has_changes());
     /// ```
     pub fn discard_changes(&self) {
-        let mut pending = self.pending();
-        pending.changes.clear();
-        pending.generation += 1;
-        drop(pending);
-        lock(&self.inner.tracked).clear();
+        self.tracker().clear();
     }
 
     /// The number of entities the connection tracks: those it loaded without `as_no_tracking`
@@ -222,71 +206,7 @@ impl<C: SharedDriver> SharedConnection<C> {
     /// assert_eq!(conn.tracked_count(), 1);
     /// ```
     pub fn tracked_count(&self) -> usize {
-        lock(&self.inner.tracked).len()
-    }
-
-    /// Records the values of loaded entities as their original values. An entity tracked
-    /// already keeps the values it was first loaded or last saved with, as Entity Framework
-    /// keeps a tracked entity when a query returns it again, so that its concurrency tokens
-    /// are still checked against them.
-    pub(crate) fn track_snapshots(&self, snapshots: Vec<Snapshot>) {
-        let mut tracked = lock(&self.inner.tracked);
-        for snapshot in snapshots {
-            tracked.entry((snapshot.table, ValueKey(snapshot.key))).or_insert(snapshot.values);
-        }
-    }
-
-    /// The original values of the entity of `table` with `key`, when the connection tracks it.
-    pub(crate) fn original_values(&self, table: &'static str, key: &[Value]) -> Option<Vec<Value>> {
-        lock(&self.inner.tracked).get(&(table, ValueKey(key.to_vec()))).cloned()
-    }
-
-    /// Brings the tracked values up to date with changes that were saved: an insert or update
-    /// tracks what it wrote, with the key or row version the database gave it, and a delete
-    /// stops tracking the row.
-    pub(crate) fn track_saved(&self, changes: &[Change]) {
-        let mut tracked = lock(&self.inner.tracked);
-        for change in changes {
-            match change.after_save() {
-                Some(super::change::AfterSave::Track(snapshot)) => {
-                    tracked.insert((snapshot.table, ValueKey(snapshot.key)), snapshot.values);
-                }
-                Some(super::change::AfterSave::Forget { table, key }) => {
-                    tracked.remove(&(table, ValueKey(key)));
-                }
-                None => {}
-            }
-        }
-    }
-
-    /// The changes to write. A save takes it while it holds the connection, so that two
-    /// saves never write the same change.
-    pub(crate) fn snapshot(&self) -> Queued {
-        let pending = self.pending();
-        Queued {
-            changes: pending.changes.clone(),
-            generation: pending.generation,
-        }
-    }
-
-    /// Removes the changes of `snapshot` from the queue, once they are written. Changes
-    /// queued meanwhile stay queued.
-    pub(crate) fn take_saved(&self, snapshot: &Queued) {
-        let mut pending = self.pending();
-        if pending.generation == snapshot.generation {
-            let count = snapshot.changes.len().min(pending.changes.len());
-            pending.changes.drain(..count);
-        }
-    }
-
-    /// Puts the changes of `snapshot` back in front of the queue, when writing them failed
-    /// after [`take_saved`](Self::take_saved).
-    #[cfg(feature = "db-sqlite-async")]
-    pub(crate) fn restore(&self, snapshot: &Queued) {
-        let mut pending = self.pending();
-        if pending.generation == snapshot.generation {
-            pending.changes.splice(0..0, snapshot.changes.iter().cloned());
-        }
+        self.tracker().len()
     }
 }
 
@@ -303,7 +223,7 @@ impl<C: SharedDriver> Clone for SharedConnection<C> {
 
 impl<C: SharedDriver> fmt::Debug for SharedConnection<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SharedConnection").field("pending_changes", &self.pending().changes.len()).finish_non_exhaustive()
+        f.debug_struct("SharedConnection").field("pending_changes", &self.tracker().changes().len()).finish_non_exhaustive()
     }
 }
 
@@ -315,7 +235,7 @@ impl<C: SharedDriver> DataSource for SharedConnection<C> {
     }
 
     fn track(&self, snapshots: Vec<Snapshot>) {
-        self.track_snapshots(snapshots);
+        self.tracker().load(snapshots);
     }
 }
 
@@ -324,8 +244,12 @@ impl<C: SharedDriver> super::ChangeQueue for SharedConnection<C> {
         SharedConnection::queue(self, change);
     }
 
-    fn original(&self, table: &'static str, key: &[Value]) -> Option<Vec<Value>> {
-        self.original_values(table, key)
+    fn queue_update<E: EntityValues>(&self, entity: &E) -> Updated<E> {
+        self.tracker().update(entity)
+    }
+
+    fn queue_remove<E: EntityValues>(&self, entity: &E) {
+        self.tracker().remove(entity);
     }
 }
 
@@ -337,11 +261,19 @@ impl<C: SharedDriver> super::ChangeQueue for SharedConnection<C> {
 pub struct SharedTransaction<C: SharedDriver> {
     connection: SharedConnection<C>,
     finished: bool,
+    /// Whether a commit was started that has neither succeeded nor failed yet.
+    committing: bool,
 }
 
 impl<C: SharedDriver> SharedTransaction<C> {
+    /// The transaction that `BEGIN` starts on `connection`.
     pub(crate) fn new(connection: SharedConnection<C>) -> Self {
-        SharedTransaction { connection, finished: false }
+        connection.tracker().begin_transaction();
+        SharedTransaction {
+            connection,
+            finished: false,
+            committing: false,
+        }
     }
 
     /// The connection the transaction runs on.
@@ -349,9 +281,17 @@ impl<C: SharedDriver> SharedTransaction<C> {
         &self.connection
     }
 
-    /// Marks the transaction as ended, so that dropping it rolls nothing back.
-    pub(crate) fn finish(&mut self) {
+    /// Marks whether a commit is running. While it is, dropping the transaction leaves unknown
+    /// what the database kept.
+    #[cfg(feature = "db-sqlite-async")]
+    pub(crate) fn set_committing(&mut self, committing: bool) {
+        self.committing = committing;
+    }
+
+    /// Marks the transaction as ended by the database, so that dropping it rolls nothing back.
+    pub(crate) fn finish(&mut self, end: TransactionEnd) {
         self.finished = true;
+        self.connection.tracker().end_transaction(end);
     }
 }
 
@@ -364,7 +304,9 @@ impl<C: SharedDriver> fmt::Debug for SharedTransaction<C> {
 impl<C: SharedDriver> Drop for SharedTransaction<C> {
     fn drop(&mut self) {
         if !self.finished {
+            let end = if self.committing { TransactionEnd::Unknown } else { TransactionEnd::RolledBack };
             C::abandon_transaction(&self.connection);
+            self.finish(end);
         }
     }
 }

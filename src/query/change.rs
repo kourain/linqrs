@@ -9,7 +9,8 @@ use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
 use super::entity::assert_key;
-use super::{Dialect, EntityValues, Snapshot, SqlQuery, Value};
+use super::tracker::{KnownRow, RowId};
+use super::{Dialect, EntityValues, SqlQuery, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -35,28 +36,12 @@ pub struct Change {
     /// the new row version of an update, and where it puts the value once `save_changes`
     /// commits.
     returning: Option<(&'static str, KeySlot)>,
-    /// The row as it is once the change is saved, for the change tracker.
-    saved: Option<SavedRow>,
-}
-
-/// A row as a saved change leaves it, for the change tracker: the values written, the positions of
-/// the key, and those of the values the database generated.
-#[derive(Debug, Clone, PartialEq)]
-struct SavedRow {
-    table: &'static str,
-    values: Vec<Value>,
-    key: &'static [usize],
-    /// The position the returned value goes to: the generated key or the row version.
-    returned: Option<usize>,
-    deleted: bool,
-}
-
-/// What the change tracker does with a saved change.
-pub(crate) enum AfterSave {
-    /// Track the row with these values.
-    Track(Snapshot),
-    /// Stop tracking the row of a delete.
-    Forget { table: &'static str, key: Vec<Value> },
+    /// The row the change writes, for the change tracker: `None` for an entity without a key.
+    row: Option<RowId>,
+    /// What is known of the row once the change is written, `None` for a delete.
+    after: Option<KnownRow>,
+    /// The position of the key that an insert leaves to the database.
+    generated: Option<usize>,
 }
 
 /// Where `save_changes` puts a value the database generated: the key of an insert or the row
@@ -80,31 +65,21 @@ impl Change {
     /// assert_eq!(change.to_sql(&Sqlite).sql, r#"INSERT INTO "users" ("name", "age", "email") VALUES (?, ?, ?) RETURNING "id""#);
     /// ```
     pub fn insert<E: EntityValues>(entity: &E) -> Self {
-        let columns = E::COLUMNS
-            .iter()
-            .copied()
-            .zip(entity.values())
-            .enumerate()
-            .filter(|(position, (_, value))| !(E::GENERATED.contains(position) && *value == Value::Int(0)))
-            .map(|(_, column)| column)
-            .collect();
+        let values = entity.values();
+        let generated = |position: usize| E::GENERATED.contains(&position) && values[position] == Value::Int(0);
         Change {
             kind: Kind::Insert,
             table: E::TABLE,
-            columns,
+            columns: (0..E::COLUMNS.len())
+                .filter(|&position| !generated(position))
+                .map(|position| (E::COLUMNS[position], values[position].clone()))
+                .collect(),
             increment: None,
             conditions: Vec::new(),
-            returning: match E::GENERATED {
-                [position] => Some((E::COLUMNS[*position], KeySlot::default())),
-                _ => None,
-            },
-            saved: Some(SavedRow {
-                table: E::TABLE,
-                values: entity.values(),
-                key: E::KEY,
-                returned: E::GENERATED.first().copied(),
-                deleted: false,
-            }),
+            returning: E::GENERATED.first().map(|&position| (E::COLUMNS[position], KeySlot::default())),
+            row: RowId::of::<E>(&values),
+            generated: E::GENERATED.first().copied().filter(|&position| generated(position)),
+            after: Some(KnownRow::new(values, E::ROW_VERSION)),
         }
     }
 
@@ -126,8 +101,8 @@ impl Change {
     pub fn update<E: EntityValues>(entity: &E) -> Self {
         const { assert_key::<E>() };
         let values = entity.values();
-        let changed: Vec<usize> = (0..E::COLUMNS.len()).filter(|position| !E::KEY.contains(position)).collect();
-        Self::update_columns::<E>(&values, &values, &changed)
+        let written: Vec<usize> = (0..E::COLUMNS.len()).filter(|&position| is_written::<E>(position)).collect();
+        Self::update_columns::<E>(&KnownRow::new(values.clone(), E::ROW_VERSION), values, &written)
     }
 
     /// Updates the columns of `entity` whose value differs from `original`, the values it
@@ -151,43 +126,54 @@ impl Change {
     /// assert_eq!(change.to_sql(&Sqlite).sql, r#"UPDATE "users" SET "age" = ? WHERE "id" = ?"#);
     /// ```
     pub fn update_from<E: EntityValues>(original: &[Value], entity: &E) -> Option<Self> {
-        const { assert_key::<E>() };
-        let current = entity.values();
-        let changed: Vec<usize> = (0..E::COLUMNS.len()).filter(|&position| original.get(position) != current.get(position)).collect();
-        if changed.is_empty() {
-            return None;
-        }
-        Some(Self::update_columns::<E>(original, &current, &changed))
+        assert_eq!(original.len(), E::COLUMNS.len(), "the original values must be one for each column of the entity");
+        Self::update_known::<E>(&KnownRow::new(original.to_vec(), E::ROW_VERSION), entity.values())
     }
 
-    /// The update of the `changed` columns to their `current` values, for the row whose key
-    /// and concurrency tokens have their `original` values.
-    fn update_columns<E: EntityValues>(original: &[Value], current: &[Value], changed: &[usize]) -> Self {
-        let mut columns: Vec<(&'static str, Value)> = changed
-            .iter()
-            .filter(|position| Some(**position) != E::ROW_VERSION && !E::KEY.contains(position))
-            .map(|&position| (E::COLUMNS[position], current[position].clone()))
+    /// Updates the columns of an entity with `values` that differ from what is known of its row,
+    /// or that are not certain. `None` when there are none.
+    pub(crate) fn update_known<E: EntityValues>(known: &KnownRow, values: Vec<Value>) -> Option<Self> {
+        const { assert_key::<E>() };
+        let changed: Vec<usize> = (0..E::COLUMNS.len())
+            .filter(|&position| is_written::<E>(position) && (values[position] != known.values[position] || known.uncertain.contains(&position)))
             .collect();
+        (!changed.is_empty()).then(|| Self::update_columns::<E>(known, values, &changed))
+    }
+
+    /// The update of the `written` columns to `values`, for the row whose key and concurrency
+    /// tokens are those of `known`.
+    fn update_columns<E: EntityValues>(known: &KnownRow, mut values: Vec<Value>, written: &[usize]) -> Self {
+        let mut columns: Vec<(&'static str, Value)> = written.iter().map(|&position| (E::COLUMNS[position], values[position].clone())).collect();
         let row_version = E::ROW_VERSION.map(|position| E::COLUMNS[position]);
         // An entity made only of its key has nothing else to set: setting the key to itself
         // still checks that the row exists.
         if columns.is_empty() && row_version.is_none() {
-            columns = E::KEY.iter().map(|&position| (E::COLUMNS[position], original[position].clone())).collect();
+            columns = E::KEY.iter().map(|&position| (E::COLUMNS[position], known.values[position].clone())).collect();
+        }
+        // The update finds the row by its version and increases it by one, so the new version is
+        // known before the update runs.
+        let mut versions = known.versions;
+        if let Some(position) = E::ROW_VERSION
+            && let Value::Int(version) = known.values[position]
+        {
+            let version = version.saturating_add(1);
+            values[position] = Value::Int(version);
+            versions = versions.map(|(first, last)| (first, last.max(version)));
         }
         Change {
             kind: Kind::Update,
             table: E::TABLE,
             columns,
             increment: row_version,
-            conditions: Self::conditions::<E>(original),
+            conditions: conditions::<E>(&known.values),
             returning: row_version.map(|column| (column, KeySlot::default())),
-            saved: Some(SavedRow {
-                table: E::TABLE,
-                values: current.to_vec(),
-                key: E::KEY,
-                returned: E::ROW_VERSION,
-                deleted: false,
+            row: RowId::of::<E>(&values),
+            after: Some(KnownRow {
+                values: values.into(),
+                uncertain: Vec::new(),
+                versions,
             }),
+            generated: None,
         }
     }
 
@@ -206,8 +192,7 @@ impl Change {
     /// assert_eq!(change.to_sql(&Sqlite).sql, r#"DELETE FROM "users" WHERE "id" = ?"#);
     /// ```
     pub fn delete<E: EntityValues>(entity: &E) -> Self {
-        const { assert_key::<E>() };
-        Self::delete_row::<E>(&entity.values())
+        Self::delete_from::<E>(&entity.values())
     }
 
     /// Deletes the row of an entity that had the `original` values when it was loaded, by
@@ -219,34 +204,18 @@ impl Change {
     /// ```
     pub fn delete_from<E: EntityValues>(original: &[Value]) -> Self {
         const { assert_key::<E>() };
-        Self::delete_row::<E>(original)
-    }
-
-    fn delete_row<E: EntityValues>(original: &[Value]) -> Self {
+        assert_eq!(original.len(), E::COLUMNS.len(), "the original values must be one for each column of the entity");
         Change {
             kind: Kind::Delete,
             table: E::TABLE,
             columns: Vec::new(),
             increment: None,
-            conditions: Self::conditions::<E>(original),
+            conditions: conditions::<E>(original),
             returning: None,
-            saved: Some(SavedRow {
-                table: E::TABLE,
-                values: original.to_vec(),
-                key: E::KEY,
-                returned: None,
-                deleted: true,
-            }),
+            row: RowId::of::<E>(original),
+            after: None,
+            generated: None,
         }
-    }
-
-    /// The key, then the concurrency tokens, with their `original` values.
-    fn conditions<E: EntityValues>(original: &[Value]) -> Vec<(&'static str, Value)> {
-        E::KEY
-            .iter()
-            .chain(E::CONCURRENCY_TOKENS.iter().filter(|position| !E::KEY.contains(position)))
-            .map(|&position| (E::COLUMNS[position], original[position].clone()))
-            .collect()
     }
 
     /// The table the change writes to.
@@ -271,21 +240,51 @@ impl Change {
         self.kind != Kind::Insert
     }
 
-    /// What the change tracker does once the change is saved: track the row with the values
-    /// written, completed with the key or row version the database returned, or forget the
-    /// row of a delete. `None` for an entity without a key, which is not tracked.
-    pub(crate) fn after_save(&self) -> Option<AfterSave> {
-        let saved = self.saved.as_ref().filter(|saved| !saved.key.is_empty())?;
-        let mut values = saved.values.clone();
-        if let (Some(position), Some(returned)) = (saved.returned, self.returning_slot().and_then(|slot| slot.get())) {
-            values[position] = Value::Int(*returned);
+    pub(crate) fn is_insert(&self) -> bool {
+        self.kind == Kind::Insert
+    }
+
+    /// Whether the change writes `row`. An insert whose key the database generates writes a row
+    /// that no one knows yet.
+    pub(crate) fn writes(&self, row: &RowId) -> bool {
+        self.generated.is_none() && self.row.as_ref() == Some(row)
+    }
+
+    /// The row the change writes, for the change tracker. `None` for an entity without a key,
+    /// and for an insert until the database has generated its key.
+    pub(crate) fn row(&self) -> Option<RowId> {
+        let row = self.row.clone()?;
+        match self.generated {
+            Some(position) => Some(row.with_key(position, self.generated_key()?)),
+            None => Some(row),
         }
-        let key = saved.key.iter().map(|&position| values[position].clone()).collect();
-        Some(if saved.deleted {
-            AfterSave::Forget { table: saved.table, key }
-        } else {
-            AfterSave::Track(Snapshot { table: saved.table, key, values })
-        })
+    }
+
+    /// What is known of the row once the change is written, when `known` was known of it:
+    /// `None` for a deleted row. Columns that were not certain stay so unless the change writes
+    /// them.
+    pub(crate) fn after(&self, known: Option<&KnownRow>) -> Option<KnownRow> {
+        let mut after = self.after.clone()?;
+        if let Some((position, key)) = self.generated.zip(self.generated_key()) {
+            let mut values = after.values.to_vec();
+            values[position] = Value::Int(key);
+            after.values = values.into();
+        }
+        if let (Kind::Update, Some(row), Some(known)) = (self.kind, &self.row, known) {
+            let is_written = |position: usize| self.columns.iter().any(|(name, _)| *name == row.column(position));
+            after.uncertain = known.uncertain.iter().copied().filter(|&position| !is_written(position)).collect();
+        }
+        Some(after)
+    }
+
+    /// The key the database generated for an insert, once it did.
+    fn generated_key(&self) -> Option<i64> {
+        self.returning_slot()?.get().copied()
+    }
+
+    /// The new row version, for an update of an entity with one.
+    pub(crate) fn version_slot(&self) -> Option<&KeySlot> {
+        self.returning_slot().filter(|_| self.kind == Kind::Update)
     }
 
     /// Where the statement puts the value it reads back with `RETURNING`: the generated key
@@ -357,6 +356,18 @@ impl Change {
             .collect();
         conditions.join(" AND ")
     }
+}
+
+/// Whether an update of an entity writes the column at `position`: any but the key, which finds
+/// the row, and the row version, which the database increases.
+fn is_written<E: EntityValues>(position: usize) -> bool {
+    Some(position) != E::ROW_VERSION && !E::KEY.contains(&position)
+}
+
+/// The key, then the concurrency tokens, with their `original` values.
+fn conditions<E: EntityValues>(original: &[Value]) -> Vec<(&'static str, Value)> {
+    let tokens = E::CONCURRENCY_TOKENS.iter().filter(|position| !E::KEY.contains(position));
+    E::KEY.iter().chain(tokens).map(|&position| (E::COLUMNS[position], original[position].clone())).collect()
 }
 
 /// An entity that `add` queued. Once `save_changes` committed it, it holds the key the
@@ -439,7 +450,7 @@ pub struct Updated<E> {
 impl<E> Updated<E> {
     pub(crate) fn new(change: Option<&Change>) -> Self {
         Updated {
-            version: change.and_then(Change::returning_slot).cloned(),
+            version: change.and_then(Change::version_slot).cloned(),
             _entity: PhantomData,
         }
     }
