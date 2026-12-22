@@ -311,6 +311,47 @@ fn decimals_calculate_exactly() {
 }
 
 #[test]
+fn numbers_convert_to_decimals() {
+    #[derive(Entity, Debug)]
+    #[entity(table = "lines")]
+    struct Line {
+        id: i64,
+        price: Decimal,
+        quantity: i32,
+        weight: f64,
+    }
+
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE lines (id INTEGER PRIMARY KEY, price TEXT NOT NULL, quantity INTEGER NOT NULL, weight REAL NOT NULL);
+             INSERT INTO lines VALUES (1, '0.1', 3, 0.1), (2, '19.99', 2, 2.5), (3, '7.0', 10, -2.7);",
+        )
+        .unwrap();
+    let lines: Table<Line, &rusqlite::Connection> = Table::from_source(&connection);
+    let totals = query!(lines.order_by_descending(|l| l.price * Decimal::from(l.quantity)).select(|l| (l.id, l.price * Decimal::from(l.quantity))));
+    assert_eq!(
+        totals.to_sql(&Sqlite).sql,
+        r#"SELECT "id", linqrs_mul("price", linqrs_decimal("quantity")) FROM "lines" ORDER BY (linqrs_mul("price", linqrs_decimal("quantity"))) COLLATE linqrs_decimal DESC"#
+    );
+    assert_eq!(totals.to_sql(&Postgres).sql, r#"SELECT "id", "price" * CAST("quantity" AS DECIMAL) FROM "lines" ORDER BY "price" * CAST("quantity" AS DECIMAL) DESC"#);
+    assert_eq!(totals.to_list().unwrap(), [(3, Decimal::from(70)), (2, Decimal::new(3998, 2)), (1, Decimal::new(3, 1))]);
+    assert_eq!(query!(lines.sum(|l| l.price * Decimal::from(l.quantity))).execute().unwrap(), Decimal::new(11028, 2));
+    // Integers compare and divide as decimals once they are converted.
+    let thirds = query!(lines.where_(|l| Decimal::from(l.quantity) / Decimal::from(4) > Decimal::new(5, 1)).order_by(|l| l.id).select(|l| Decimal::from(l.quantity) / Decimal::from(4)));
+    assert_eq!(thirds.to_list().unwrap(), [Decimal::new(75, 2), Decimal::new(25, 1)]);
+    // Rust has no operator for these, as C# has with `(decimal)` and `(double)`.
+    assert_eq!(query!(lines.order_by(|l| l.id).select(|l| l.weight as Decimal)).first().execute().unwrap(), Decimal::new(1, 1));
+    assert_eq!(query!(lines.order_by(|l| l.id).select(|l| l.price as f64 * l.weight)).last().execute().unwrap(), 7.0 * -2.7);
+    // `as` cuts a fraction off.
+    assert_eq!(query!(lines.order_by(|l| l.id).select(|l| l.weight as i64)).to_list().unwrap(), [0, 2, -2]);
+    assert_eq!(query!(lines.order_by(|l| l.id).select(|l| l.price as i32)).to_list().unwrap(), [0, 19, 7]);
+    query!(lines.where_(|l| l.id == 1).execute_update(|l| l.price.set(Decimal::from(l.quantity)))).unwrap();
+    let stored: String = connection.query_row("SELECT price FROM lines WHERE id = 1", [], |row| row.get(0)).unwrap();
+    assert_eq!(stored, "3.0", "in the format of the other prices");
+}
+
+#[test]
 fn decimals_group_by_their_value() {
     let connection = shop("TEXT");
     // Text that this crate does not write, for a price that is there already.

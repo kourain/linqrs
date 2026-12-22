@@ -1,7 +1,7 @@
 //! Functions the `expr!` and `query!` macros expand to. Not a stable API.
 
 use super::expr::{BinaryOp, Function, LikeKind, Node};
-use super::{Expr, SqlValue};
+use super::{Expr, Number, SqlValue};
 
 fn boxed<T>(expr: Expr<T>) -> Box<Node> {
     Box::new(expr.into_node())
@@ -166,6 +166,20 @@ pub fn powi<T>(base: Expr<T>, exponent: Expr<i32>) -> Expr<T> {
 
 pub fn powf<T>(base: Expr<T>, exponent: Expr<T>) -> Expr<T> {
     call(Function::Power, vec![base.into_node(), exponent.into_node()])
+}
+
+/// `operand as T`.
+pub fn cast<F: Number, T: Number>(operand: Expr<F>) -> Expr<T> {
+    Expr::new(Node::Cast {
+        operand: boxed(operand),
+        from: F::TYPE,
+        to: T::TYPE,
+    })
+}
+
+/// `T::from(operand)`, for the types that Rust converts without loss.
+pub fn from<F: Number, T: Number + From<F>>(operand: Expr<F>) -> Expr<T> {
+    cast(operand)
 }
 
 pub fn unwrap_or<T>(operand: Expr<Option<T>>, fallback: Expr<T>) -> Expr<T> {

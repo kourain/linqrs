@@ -284,6 +284,21 @@ fn is_some(function: &Expr) -> bool {
     path.qself.is_none() && names.next().as_deref() == Some("Some") && names.next().is_none_or(|parent| parent == "Option")
 }
 
+/// The type `T` when `function` is `T::from` for a type of numbers, such as `f64::from` or
+/// `Decimal::from`. A function `from` of a module stays a function call.
+fn converts_to(function: &Expr) -> Option<TokenStream> {
+    const NUMBERS: &[&str] = &["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64"];
+    let Expr::Path(path) = function else {
+        return None;
+    };
+    let mut ty = path.path.clone();
+    let from = ty.segments.pop()?;
+    ty.segments.pop_punct();
+    let name = ty.segments.last()?.ident.to_string();
+    let is_type = NUMBERS.contains(&name.as_str()) || name.starts_with(char::is_uppercase);
+    (path.qself.is_none() && from.ident == "from" && from.arguments.is_none() && is_type).then(|| ty.to_token_stream())
+}
+
 struct Translator {
     params: Vec<Ident>,
 }
@@ -388,6 +403,14 @@ impl Translator {
             }
             // `Some(m.id)` compares a column with a nullable one, like a cast to `int?` in C#.
             Expr::Call(call) if call.args.len() == 1 && is_some(&call.func) => Ok(support("some", span, &[self.expr(&call.args[0])?])),
+            Expr::Call(call) if call.args.len() == 1 && converts_to(&call.func).is_some() => {
+                let (ty, operand) = (converts_to(&call.func), self.expr(&call.args[0])?);
+                Ok(quote_spanned!(span=> ::linqrs::query::macro_support::from::<_, #ty>(#operand)))
+            }
+            Expr::Cast(cast) => {
+                let (ty, operand) = (&cast.ty, self.expr(&cast.expr)?);
+                Ok(quote_spanned!(span=> ::linqrs::query::macro_support::cast::<_, #ty>(#operand)))
+            }
             Expr::Call(call) => {
                 let function = &call.func;
                 let args = call.args.iter().map(|arg| self.expr(arg)).collect::<syn::Result<Vec<_>>>()?;

@@ -117,11 +117,12 @@ let sql = users.to_sql(&Postgres);
 | `if c { a } else if d { b } else { e }` | `CASE WHEN c THEN a WHEN d THEN b ELSE e END` |
 | `trim()`, `trim_start()`, `trim_end()`, `replace(a, b)`, `is_empty()` | `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `= ''` |
 | `abs()`, `round()`, `floor()`, `ceil()`, `sqrt()`, `powi(n)`, `powf(n)` | `ABS`, `ROUND`, `FLOOR`, `CEILING`, `SQRT`, `POWER` |
+| `u.age as f64`, `f64::from(u.age)`, `Decimal::from(u.age)` | `CAST(... AS ...)`, which cuts a fraction off as `as` does in Rust |
 | `functions::like(u.name, "A_%")` | `LIKE` with the pattern as written, like `EF.Functions.Like` |
 | `functions::substring(u.name, start, length)` | `SUBSTR`, with `start` counted from 0 as in .NET |
 | any other function call with a column argument | the function called with the arguments as expressions |
 
-Anything else that uses `u`, such as a cast or an unknown method, is a compile error that points at the expression.
+Anything else that uses `u`, such as an unknown method, is a compile error that points at the expression.
 
 A comparison with a missing value is true or false, as in Rust and C#, and not unknown as in SQL. `u.email != Some("a")` and `!(u.email == Some("a"))` keep the users without an email, `![Some("a"), None].contains(&u.email)` leaves them out, and two missing values are equal. Like Entity Framework, the query adds the checks for `NULL` that this takes, `"email" <> ? OR "email" IS NULL`, and only for a column that can be `NULL`: an `Option`, or one on the side of an outer join that has no match. `<` and the other order comparisons with a missing value are false, as in C#; in Rust, `None` comes before every value.
 
@@ -177,8 +178,8 @@ Current limits:
 - A joined query cannot be wrapped in a subquery, because the subquery would hide its table aliases: `where_`, `order_by`, `distinct`, `select` and `group_by` after `skip` or `take` panic on a join, and so does joining a join again after `select`, `distinct`, `skip`, `take` or `group_by`.
 - `right_join` needs SQLite 3.39 or later. `floor`, `ceil`, `sqrt`, `powi` and `powf` call SQLite's math functions, which the SQLite bundled with `rusqlite` and `sqlx` lacks: the executors of this crate define them on a connection before a statement that calls them. SQL from `to_sql` that runs elsewhere needs SQLite built with its math functions.
 - Dates and times need the `chrono` feature, GUIDs the `uuid` feature and decimals the `rust_decimal` feature.
-- MySQL has `INTERSECT` and `EXCEPT` from version 8.0.31, and `contains(&None)` on a query uses `INTERSECT`.
 - SQL for SQLite compares, sorts and calculates decimals and times with an offset with functions named `linqrs_...`, which the executors of this crate define on a connection. To run SQL from `to_sql` elsewhere, implement `Dialect` with `has_decimals` true, which compares them as the text they are. SQL from `SeaQuery` always does. An index on such a column is not used to compare or sort it.
+- `SeaQuery` writes number conversions with the type names of the SQL standard, which MySQL does not accept in a `CAST`. MySQL has `INTERSECT` and `EXCEPT` from version 8.0.31, and `contains(&None)` on a query uses `INTERSECT`.
 
 The same query through sea-query:
 

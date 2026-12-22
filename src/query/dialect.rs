@@ -1,3 +1,5 @@
+use super::NumberType;
+
 /// SQL syntax that differs between databases.
 pub trait Dialect {
     /// Quotes a table or column name, doubling any quote character inside it.
@@ -42,6 +44,34 @@ pub trait Dialect {
     /// ```
     fn like_escape(&self) -> &'static str {
         " ESCAPE '\\'"
+    }
+
+    /// The SQL expression `operand`, a number of type `from`, as a number of type `to`, or
+    /// `None` when the database has one type for both. A fraction is cut off, as `as` does in
+    /// Rust, where the database would round it.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, NumberType, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Postgres.cast("a", NumberType::Integer, NumberType::Double).unwrap(), "CAST(a AS DOUBLE PRECISION)");
+    /// assert_eq!(Postgres.cast("a", NumberType::Double, NumberType::BigInt).unwrap(), "CAST(TRUNC(a) AS BIGINT)");
+    /// assert_eq!(MySql.cast("a", NumberType::Integer, NumberType::Double).unwrap(), "CAST(a AS DOUBLE)");
+    /// assert_eq!(Sqlite.cast("a", NumberType::Integer, NumberType::BigInt), None);
+    /// ```
+    fn cast(&self, operand: &str, from: NumberType, to: NumberType) -> Option<String> {
+        let name = match to {
+            NumberType::SmallInt => "SMALLINT",
+            NumberType::Integer => "INTEGER",
+            NumberType::BigInt => "BIGINT",
+            NumberType::Real => "REAL",
+            NumberType::Double => "DOUBLE PRECISION",
+            NumberType::Decimal => "DECIMAL",
+        };
+        match (from.is_integer(), to.is_integer()) {
+            _ if from == to => None,
+            (false, true) => Some(format!("CAST(TRUNC({operand}) AS {name})")),
+            _ => Some(format!("CAST({operand} AS {name})")),
+        }
     }
 
     /// The function that counts the characters of a string.
@@ -150,6 +180,16 @@ impl Dialect for Sqlite {
         false
     }
 
+    fn cast(&self, operand: &str, from: NumberType, to: NumberType) -> Option<String> {
+        match (from.is_integer(), to.is_integer()) {
+            _ if from == to => None,
+            (true, true) => None,
+            (false, false) if from != NumberType::Decimal => None,
+            (_, true) => Some(format!("CAST({operand} AS INTEGER)")),
+            (_, false) => Some(format!("CAST({operand} AS REAL)")),
+        }
+    }
+
     fn limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> String {
         match (limit, offset) {
             (None, Some(offset)) => format!(" LIMIT -1 OFFSET {offset}"),
@@ -177,6 +217,17 @@ impl Dialect for MySql {
 
     fn like_escape(&self) -> &'static str {
         " ESCAPE '\\\\'"
+    }
+
+    fn cast(&self, operand: &str, from: NumberType, to: NumberType) -> Option<String> {
+        match (from.is_integer(), to) {
+            _ if from == to || (from.is_integer() && to.is_integer()) => None,
+            (_, NumberType::Real) => Some(format!("CAST({operand} AS FLOAT)")),
+            (_, NumberType::Double) => Some(format!("CAST({operand} AS DOUBLE)")),
+            // The scale of a `decimal` in Entity Framework's provider.
+            (_, NumberType::Decimal) => Some(format!("CAST({operand} AS DECIMAL(65, 30))")),
+            _ => Some(format!("CAST(TRUNCATE({operand}, 0) AS SIGNED)")),
+        }
     }
 
     fn length_function(&self) -> &'static str {

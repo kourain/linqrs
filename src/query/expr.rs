@@ -57,6 +57,16 @@ pub enum Node {
     /// A call to an aggregate function over the rows of a query or a group. `None` as the
     /// argument means `*`, as in `COUNT(*)`.
     Aggregate(AggregateFunction, Option<Box<Node>>),
+    /// `CAST(operand AS type)`, from `operand as f64`, `f64::from(operand)` and other
+    /// conversions between numbers.
+    Cast {
+        /// The number to convert.
+        operand: Box<Node>,
+        /// Its type.
+        from: NumberType,
+        /// The type to convert it to.
+        to: NumberType,
+    },
     /// `COALESCE(value, fallback)`, from `unwrap_or(fallback)` on an `Option` column.
     Coalesce(Box<Node>, Box<Node>),
     /// `CASE WHEN condition THEN value ... ELSE otherwise END`, from `if` and `else if`.
@@ -88,7 +98,7 @@ impl Node {
                 left.walk(visit);
                 right.walk(visit);
             }
-            Node::Not(operand) | Node::Neg(operand) | Node::Aggregate(_, Some(operand)) => operand.walk(visit),
+            Node::Not(operand) | Node::Neg(operand) | Node::Cast { operand, .. } | Node::Aggregate(_, Some(operand)) => operand.walk(visit),
             Node::IsNull { target, .. } | Node::In { target, .. } => target.walk(visit),
             Node::Function(_, args) => args.iter().for_each(|arg| arg.walk(visit)),
             Node::Case { branches, otherwise } => {
@@ -133,6 +143,64 @@ pub enum BinaryOp {
     /// `%`, from `%`.
     Rem,
 }
+
+/// The types of numbers that SQL tells apart, for the conversion of a [`Node::Cast`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NumberType {
+    /// 16 bits, for `i8`, `u8` and `i16`.
+    SmallInt,
+    /// 32 bits, for `u16` and `i32`.
+    Integer,
+    /// 64 bits, for `u32`, `i64`, `u64` and `usize`.
+    BigInt,
+    /// A 32-bit floating-point number, for `f32`.
+    Real,
+    /// A 64-bit floating-point number, for `f64`.
+    Double,
+    /// A decimal number, for `rust_decimal::Decimal`.
+    Decimal,
+}
+
+impl NumberType {
+    /// Whether the numbers have no fraction.
+    ///
+    /// ```no_run
+    /// use linqrs::query::NumberType;
+    ///
+    /// assert!(NumberType::BigInt.is_integer());
+    /// assert!(!NumberType::Double.is_integer());
+    /// ```
+    pub fn is_integer(self) -> bool {
+        matches!(self, NumberType::SmallInt | NumberType::Integer | NumberType::BigInt)
+    }
+}
+
+/// Rust types of numbers that a query closure can convert into each other, with `u.age as f64`
+/// or `f64::from(u.age)`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a number that a query can convert",
+    note = "convert an `Option` after `unwrap_or`, as in `u.age.unwrap_or(0) as f64`"
+)]
+pub trait Number {
+    /// The type of the number in SQL.
+    const TYPE: NumberType;
+}
+
+macro_rules! impl_number {
+    ($($ty:ty => $number:ident),+ $(,)?) => {
+        $(
+            impl Number for $ty {
+                const TYPE: NumberType = NumberType::$number;
+            }
+        )+
+    };
+}
+
+impl_number!(i8 => SmallInt, u8 => SmallInt, i16 => SmallInt, u16 => Integer, i32 => Integer);
+impl_number!(u32 => BigInt, i64 => BigInt, u64 => BigInt, usize => BigInt, f32 => Real, f64 => Double);
+#[cfg(feature = "rust_decimal")]
+impl_number!(rust_decimal::Decimal => Decimal);
 
 /// The `LIKE` pattern built from `starts_with`, `ends_with` or `contains`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

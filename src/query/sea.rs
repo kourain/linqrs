@@ -5,7 +5,7 @@ use sea_query::{
 };
 
 use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, Node};
-use super::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value, semantics};
+use super::{Direction, JoinKind, NumberType, QueryModel, SetOperator, Source, Statement, Translator, Value, semantics};
 
 /// Translates queries into [`sea_query::SelectStatement`]. Build the statement with any
 /// sea-query backend, such as `PostgresQueryBuilder`, or hand it to SeaORM or
@@ -329,6 +329,19 @@ fn expr(node: &Node) -> SeaExpr {
         Node::In { target, values } => expr(target).is_in(values.iter().map(value)),
         Node::Function(name, args) => function(*name, args),
         Node::Aggregate(function, argument) => aggregate(*function, argument.as_deref()),
+        Node::Cast { operand, from, to } if from == to => expr(operand),
+        Node::Cast { operand, to, .. } => {
+            // The names of the SQL standard, since the backend is not known yet.
+            let name = match to {
+                NumberType::SmallInt => "SMALLINT",
+                NumberType::Integer => "INTEGER",
+                NumberType::BigInt => "BIGINT",
+                NumberType::Real => "REAL",
+                NumberType::Double => "DOUBLE PRECISION",
+                NumberType::Decimal => "DECIMAL",
+            };
+            expr(operand).cast_as(Alias::new(name))
+        }
         Node::Coalesce(node, fallback) => Func::coalesce([expr(node), expr(fallback)]).into(),
         Node::Case { branches, otherwise } => {
             let mut case = CaseStatement::new();

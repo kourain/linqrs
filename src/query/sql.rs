@@ -1,5 +1,5 @@
 use super::expr::{AggregateFunction, Assignment, BinaryOp, Function, LikeKind, Node};
-use super::{Dialect, Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value, ValueKind, semantics};
+use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, SetOperator, Source, Statement, Translator, Value, ValueKind, semantics};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,7 +113,7 @@ fn precedence(node: &Node) -> u8 {
         Node::Not(_) => NOT,
         Node::Like { .. } | Node::IsNull { .. } | Node::In { .. } => COMPARISON,
         Node::Neg(_) => UNARY,
-        Node::Column { .. } | Node::Value(_) | Node::Function(..) | Node::Aggregate(..) | Node::Coalesce(..) | Node::Case { .. } => ATOM,
+        Node::Column { .. } | Node::Value(_) | Node::Function(..) | Node::Aggregate(..) | Node::Cast { .. } | Node::Coalesce(..) | Node::Case { .. } => ATOM,
     }
 }
 
@@ -125,6 +125,7 @@ fn kind_of(node: &Node) -> ValueKind {
         Node::Column { kind, .. } => *kind,
         Node::Binary(op, left, right) if binary_precedence(*op) >= ADDITIVE => first(&mut [&**left, &**right].into_iter()),
         Node::Neg(operand) => kind_of(operand),
+        Node::Cast { to: NumberType::Decimal, .. } => ValueKind::Decimal,
         Node::Function(function, args) if decimal_function(*function).is_some() => first(&mut args.iter()),
         Node::Aggregate(AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max, Some(argument)) => kind_of(argument),
         Node::Coalesce(value, fallback) => first(&mut [&**value, &**fallback].into_iter()),
@@ -681,6 +682,17 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                     (_, None) => self.sql.push('*'),
                 }
                 self.sql.push(')');
+            }
+            Node::Cast { operand, .. } if self.kind(node) == ValueKind::Decimal => self.call("linqrs_decimal", &[operand]),
+            Node::Cast { operand, from, to } => {
+                let before = std::mem::take(&mut self.sql);
+                self.node(operand);
+                let text = std::mem::replace(&mut self.sql, before);
+                match self.dialect.cast(&text, *from, *to) {
+                    Some(cast) => self.sql.push_str(&cast),
+                    None if precedence(operand) == ATOM => self.sql.push_str(&text),
+                    None => self.sql.push_str(&format!("({text})")),
+                }
             }
             Node::Coalesce(value, fallback) => {
                 self.sql.push_str("COALESCE(");

@@ -66,6 +66,12 @@ fn negation_and_column_patterns_are_portable() {
 }
 
 #[test]
+fn numbers_convert_to_the_types_of_the_standard() {
+    let sql = query!(User::query().select(|u| (u.id as f64 / 2.0, u.age as i64))).translate(&SeaQuery).to_string(PostgresQueryBuilder);
+    assert_eq!(sql, r#"SELECT CAST("id" AS DOUBLE PRECISION) / 2, CAST("age" AS BIGINT) FROM "users""#);
+}
+
+#[test]
 fn missing_values_differ_from_any_value() {
     let sql = query!(User::query().where_(|u| u.email != Some("a")).select(|u| u.id)).translate(&SeaQuery).to_string(PostgresQueryBuilder);
     assert_eq!(sql, r#"SELECT "id" FROM "users" WHERE "email" <> 'a' OR "email" IS NULL"#);

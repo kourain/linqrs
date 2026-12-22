@@ -216,6 +216,10 @@ impl Nulls {
                 let (operand, nullable) = self.value(*operand);
                 (Node::Neg(Box::new(operand)), nullable)
             }
+            Node::Cast { operand, from, to } => {
+                let (operand, nullable) = self.value(*operand);
+                (Node::Cast { operand: Box::new(operand), from, to }, nullable)
+            }
             Node::Function(function, args) => {
                 let (args, nulls): (Vec<_>, Vec<_>) = args.into_iter().map(|arg| self.value(arg)).unzip();
                 (Node::Function(function, args), nulls.contains(&true))

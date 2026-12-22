@@ -129,6 +129,7 @@ mod decimals {
         binary(connection, "linqrs_div", |left, right| left.checked_div(right))?;
         binary(connection, "linqrs_rem", |left, right| left.checked_rem(right))?;
         binary(connection, "linqrs_power", |base, exponent| decimal_from_f64(base.to_f64()?.powf(exponent.to_f64()?)))?;
+        unary(connection, "linqrs_decimal", Some)?;
         unary(connection, "linqrs_neg", |number| Some(-number))?;
         unary(connection, "linqrs_abs", |number| Some(number.abs()))?;
         unary(connection, "linqrs_round", |number| Some(number.round()))?;
