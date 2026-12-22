@@ -102,19 +102,12 @@ impl KnownRow {
         })
     }
 
-    /// Adds to this row, which the rollback of a transaction puts back, what the transaction
-    /// learned about it: the context knows the row as `known` in the transaction. A column found
-    /// with another value stays uncertain, since another writer may have committed that value. The
-    /// caller's copy may have a row version that the transaction wrote, but one that it loaded is
-    /// from another writer, and is not a copy of this row.
-    fn learn(&mut self, known: &KnownRow) {
-        for &position in &known.uncertain {
-            if !self.uncertain.contains(&position) {
-                self.uncertain.push(position);
-            }
-        }
-        if let (Some((first, last)), Some((known_first, reached))) = (&mut self.versions, known.versions)
-            && *first == known_first
+    /// Adds the row versions that the caller's copies of this row may have now that a save made
+    /// `written` of it, for a rollback that puts this row back. With another first version, the
+    /// save wrote a copy of what another writer made of the row, not a copy of this one.
+    fn add_versions_of(&mut self, written: &KnownRow) {
+        if let (Some((first, last)), Some((written_first, reached))) = (&mut self.versions, written.versions)
+            && *first == written_first
         {
             *last = reached.max(*last);
         }
@@ -146,6 +139,8 @@ pub(crate) struct Save {
     /// The keys and row versions the database returned for them. They reach the `Added` and
     /// `Updated` of the changes only once the save commits.
     pub(crate) returned: Vec<(KeySlot, i64)>,
+    /// Whether it writes in a transaction from `begin_transaction`.
+    in_transaction: bool,
     generation: u64,
     _running: Arc<()>,
 }
@@ -175,8 +170,8 @@ pub(crate) struct Tracker {
     pending: HashMap<RowId, Option<KnownRow>>,
     /// The rows that queries loaded and saves wrote.
     rows: HashMap<RowId, KnownRow>,
-    /// While a transaction is open, what was known of each row before the transaction first
-    /// loaded or wrote it, for a rollback.
+    /// While a transaction is open, what was known of each row before a save of the transaction
+    /// first wrote it, for a rollback: `None` when it was not known, or was forgotten since.
     before: Option<HashMap<RowId, Option<KnownRow>>>,
     /// The save that is running, if any: a cancelled one is dropped.
     saving: Weak<()>,
@@ -204,27 +199,29 @@ impl Tracker {
         self.pending.clear();
         self.rows.clear();
         if let Some(before) = &mut self.before {
-            before.clear();
+            before.values_mut().for_each(|known| *known = None);
         }
     }
 
     // Rows
 
-    /// Sets what is known of `row`. A rollback puts back what was known before the transaction.
-    fn set(&mut self, row: RowId, known: Option<KnownRow>) {
+    /// Records what a save made of `row`, `None` when it deleted it. A rollback puts back what was
+    /// known before.
+    fn record_write(&mut self, row: RowId, written: Option<KnownRow>) {
         let previous = self.rows.remove(&row);
         if let Some(before) = &mut self.before {
             let before = before.entry(row.clone()).or_insert(previous);
-            if let (Some(before), Some(known)) = (before, &known) {
-                before.learn(known);
+            if let (Some(before), Some(written)) = (before, &written) {
+                before.add_versions_of(written);
             }
         }
-        if let Some(known) = known {
-            self.rows.insert(row, known);
+        if let Some(written) = written {
+            self.rows.insert(row, written);
         }
     }
 
-    /// Records the rows that a query loaded.
+    /// Records the rows that a query loaded. They stay known after a rollback, as in Entity
+    /// Framework.
     pub(crate) fn load(&mut self, loaded: Vec<Snapshot>) {
         let mut changed_pending = false;
         for snapshot in loaded {
@@ -235,9 +232,9 @@ impl Tracker {
                 Some(known) => known.reloaded(snapshot.values, snapshot.row_version),
                 None => Some(KnownRow::new(snapshot.values, snapshot.row_version)),
             };
-            if known.is_some() {
+            if let Some(known) = known {
                 changed_pending |= self.pending.contains_key(&row);
-                self.set(row, known);
+                self.rows.insert(row, known);
             }
         }
         if changed_pending {
@@ -400,6 +397,7 @@ impl Tracker {
         Save {
             changes: self.changes.clone(),
             returned: Vec::new(),
+            in_transaction: self.before.is_some(),
             generation: self.generation,
             _running: running,
         }
@@ -415,10 +413,12 @@ impl Tracker {
             self.changes.drain(..save.changes.len());
             self.failed = 0;
         }
-        for change in &save.changes {
+        // A transaction that was dropped while the save ran rolls back what the save wrote.
+        let rolled_back = save.in_transaction && self.before.is_none();
+        for change in save.changes.iter().filter(|_| !rolled_back) {
             if let Some(row) = change.row() {
                 let after = change.after(self.rows.get(&row));
-                self.set(row, after);
+                self.record_write(row, after);
             }
         }
         self.refresh_pending();
@@ -433,9 +433,6 @@ impl Tracker {
         }
         if let Some(row) = conflict.and_then(|position| save.changes[position].row()) {
             self.rows.remove(&row);
-            if let Some(before) = &mut self.before {
-                before.insert(row, None);
-            }
             self.refresh_pending();
         }
     }

@@ -433,7 +433,7 @@ fn a_dropped_transaction_takes_back_what_is_tracked() {
         db.save_changes().unwrap();
         assert_eq!(db.source().tracked_count(), 2, "Alice and Finn");
     }
-    assert_eq!(db.source().tracked_count(), 1, "only Bob, as before the transaction");
+    assert_eq!(db.source().tracked_count(), 2, "Bob, as before the transaction, and Alice, whom it only loaded");
     db.user.remove(&bob);
     db.save_changes().unwrap();
     assert_eq!(db.user.count().execute().unwrap(), 4);
@@ -509,6 +509,82 @@ fn a_row_version_loaded_in_a_transaction_stays_valid_after_a_rollback() {
     first.document.update(&document);
     assert_eq!(first.save_changes().unwrap(), 1);
     assert_eq!(stored_document(&second), Document { id: 1, title: "Draft".into(), version: 3 });
+}
+
+#[test]
+fn an_entity_loaded_in_a_dropped_transaction_stays_tracked() {
+    let db = open();
+    let (mut account, mut bob) = {
+        let _transaction = db.begin_transaction().unwrap();
+        (db.account.find(1).execute().unwrap().unwrap(), db.user.find(2).execute().unwrap().unwrap())
+    };
+    // The update checks the stamp the account was loaded with, not the new one.
+    account.balance = 90;
+    account.stamp = Some("b".into());
+    db.account.update(&account);
+    bob.age = 26;
+    db.user.update(&bob);
+    assert_eq!(db.source().pending_changes()[1].to_sql(&Sqlite).sql, r#"UPDATE "users" SET "age" = ? WHERE "id" = ?"#);
+    assert_eq!(db.save_changes().unwrap(), 2);
+    assert_eq!(stored_account(&db), account);
+}
+
+#[test]
+fn a_rollback_takes_back_what_was_written_of_a_forgotten_row() {
+    let db = open();
+    let mut bob = db.user.find(2).execute().unwrap().unwrap();
+    let transaction = db.begin_transaction().unwrap();
+    bob.age = 26;
+    db.user.update(&bob);
+    db.save_changes().unwrap();
+    db.source().discard_changes();
+    let bob = db.user.find(2).execute().unwrap().unwrap();
+    transaction.rollback().unwrap();
+    // The query loaded an age that was rolled back.
+    db.user.update(&bob);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!(stored_user(&db, 2).age, 26);
+}
+
+#[test]
+fn a_rollback_tells_the_copy_of_another_version_from_the_tracked_one() {
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
+    first.document.find(1).execute().unwrap().unwrap();
+    let mut theirs = second.document.find(1).execute().unwrap().unwrap();
+    theirs.title = "Theirs".into();
+    second.document.update(&theirs);
+    second.save_changes().unwrap();
+    // The first context still knows the version 1 and is given a copy with the version 2.
+    let mut document = first.document.as_no_tracking().find(1).execute().unwrap().unwrap();
+    let transaction = first.begin_transaction().unwrap();
+    document.title = "Mine".into();
+    first.document.update(&document);
+    assert_eq!(first.save_changes().unwrap(), 1);
+    transaction.rollback().unwrap();
+    first.document.update(&document);
+    assert_eq!(first.save_changes().unwrap(), 1);
+    assert_eq!(stored_document(&second), Document { id: 1, title: "Mine".into(), version: 3 });
+}
+
+#[test]
+fn a_rollback_takes_back_the_save_before_a_conflict() {
+    let db = open();
+    let mut document = db.document.find(1).execute().unwrap().unwrap();
+    let transaction = db.begin_transaction().unwrap();
+    document.title = "Review".into();
+    let updated = db.document.update(&document);
+    db.save_changes().unwrap();
+    updated.assign_row_version(&mut document);
+    raw(&db, "UPDATE documents SET version = 9");
+    document.title = "Final".into();
+    db.document.update(&document);
+    assert!(matches!(db.save_changes(), Err(QueryError::RowNotFound { .. })));
+    transaction.rollback().unwrap();
+    // The entity has the version 2, which was rolled back with the save that wrote it.
+    db.document.update(&document);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!(stored_document(&db), Document { id: 1, title: "Final".into(), version: 2 });
 }
 
 #[test]
@@ -850,6 +926,31 @@ async fn an_entity_can_change_again_after_a_cancelled_save() {
         assert_eq!(saved, [(1, "Final", 3), (2, "New", 1)], "after {polls} polls");
         assert_eq!((updated.row_version(), added.key()), (Some(2), Some(2)), "after {polls} polls");
         assert!(!conn.has_changes(), "after {polls} polls");
+        ended
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_save_whose_transaction_is_dropped_while_it_runs_is_written_again() {
+    at_every_wait(async |polls| {
+        let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+        conn.lock().await.unwrap().execute(TABLES).await.unwrap();
+        let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        let mut document = documents.find_async(1).await.unwrap().unwrap();
+        let transaction = conn.begin_transaction_async().await.unwrap();
+        document.title = "Review".into();
+        documents.update(&document);
+        let mut save = std::pin::pin!(conn.save_changes_async());
+        let ended = cancel_after(polls, save.as_mut()).await;
+        drop(transaction);
+        if !ended {
+            assert_eq!(save.await.unwrap(), 1, "after {polls} polls");
+        }
+        let saved = documents.as_no_tracking().find_async(1).await.unwrap().unwrap();
+        assert_eq!(saved.title, "Draft", "the transaction rolled the save back, after {polls} polls");
+        documents.update(&document);
+        assert_eq!(conn.save_changes_async().await.unwrap(), 1, "after {polls} polls");
         ended
     })
     .await;
