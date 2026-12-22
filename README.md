@@ -277,10 +277,25 @@ let sql = query!(User::query().order_by(|u| u.age).take(2)).to_delete_sql(&Sqlit
 // DELETE FROM "users" WHERE "id" IN (SELECT "id" FROM "users" ORDER BY "age" LIMIT 2)
 ```
 
+Like `ExecuteUpdate` of Entity Framework 10, the closure may also take a setter builder as its second parameter, `|u, s| { ... }`. Only the value of each `s.set(column, value)` is translated to SQL; the rest of the body is ordinary Rust that runs when the query is built, so `if`, `match` and loops choose the assignments:
+
+```rust
+let changed = query!(db.user.where_(|u| u.id == 1).execute_update_async(|u, s| {
+    s.set(u.name, u.name.trim());
+    if reset_email {
+        s.set(u.email, None);
+    }
+    if let Some(years) = bump {
+        s.set(u.age, u.age + years);
+    }
+})).await?;
+```
+
 | Entity Framework | linqrs |
 | --- | --- |
 | `ExecuteDelete()`, `ExecuteDeleteAsync()` | `execute_delete()`, `execute_delete_async()`, or `execute_delete_on(&connection)` |
 | `ExecuteUpdate(s => s.SetProperty(u => u.Age, u => u.Age + 1))` | `execute_update(\|u\| u.age.set(u.age + 1))`, `_async`, `_on` |
+| `ExecuteUpdate(s => { if (c) s.SetProperty(...); })` (EF 10) | `execute_update(\|u, s\| { if c { s.set(u.age, ...); } })` |
 | `ToQueryString()` | `to_delete_sql(&dialect)`, `to_update_sql(&dialect, setters)` |
 
 A query that only filters uses its `WHERE` clause. A query with `skip`, `take` or `distinct` finds its rows by key, `WHERE "id" IN (SELECT "id" ...)`, and panics for an entity without a key.

@@ -38,6 +38,99 @@ const QUERY_METHODS: &[&str] = &[
     "execute_update_on_async",
 ];
 
+/// The methods whose closure may also take a setter builder, `|u, s| { s.set(u.age, 1); }`.
+const UPDATE_METHODS: &[&str] = &["execute_update", "execute_update_on", "execute_update_async", "execute_update_on_async", "to_update_sql"];
+
+/// Translates an update closure written as statements, `|u, s| { s.set(u.age, u.age + 1); }`,
+/// like the setter builder of `ExecuteUpdate` in Entity Framework 10. Only the value of each
+/// `s.set(column, value)` is translated; the rest of the body stays Rust, so `if`, `match`
+/// and loops choose the assignments when the query is built. The result is a closure of one
+/// parameter that returns the `Setters`.
+fn update_closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
+    if let Some(asyncness) = &closure.asyncness {
+        return Err(syn::Error::new(asyncness.span(), "a query closure cannot be async"));
+    }
+    let mut params = Vec::new();
+    let pattern = parameter(&closure.inputs[0], &mut params)?;
+    let setter = match &closure.inputs[1] {
+        Pat::Ident(ident) if ident.by_ref.is_none() && ident.subpat.is_none() => ident.ident.clone(),
+        other => return Err(syn::Error::new(other.span(), "the second parameter of an update closure must be a name, such as `|u, s| ...`")),
+    };
+    let translator = Translator { params };
+    let mut body = (*closure.body).clone();
+    let mut rewriter = SetterRewriter {
+        setter: &setter,
+        translator: &translator,
+        errors: Vec::new(),
+    };
+    rewriter.visit_expr_mut(&mut body);
+    if let Some(error) = rewriter.errors.into_iter().reduce(|mut first, next| {
+        first.combine(next);
+        first
+    }) {
+        return Err(error);
+    }
+    // The statements of a block body go into the new closure as they are, and a single
+    // expression, such as a chain of `set` calls, becomes a statement.
+    let statements = match &body {
+        Expr::Block(block) if block.label.is_none() && block.attrs.is_empty() => {
+            let stmts = &block.block.stmts;
+            quote!(#(#stmts)*)
+        }
+        _ => quote!(#body;),
+    };
+    let capture = &closure.capture;
+    Ok(quote_spanned!(closure.span()=> #capture |#pattern| {
+        #[allow(unused_mut)]
+        let mut #setter = ::linqrs::query::Setters::new();
+        #statements
+        #setter
+    }))
+}
+
+/// Translates the value of every `s.set(column, value)` in an update closure.
+struct SetterRewriter<'a> {
+    setter: &'a Ident,
+    translator: &'a Translator,
+    errors: Vec<syn::Error>,
+}
+
+impl SetterRewriter<'_> {
+    /// Whether `expr` is the setter, or a call of `set` on it, as in `s.set(a, 1).set(b, 2)`.
+    fn is_setter(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Path(path) => path.qself.is_none() && path.path.is_ident(self.setter),
+            Expr::Paren(paren) => self.is_setter(&paren.expr),
+            Expr::MethodCall(call) => call.method == "set" && self.is_setter(&call.receiver),
+            _ => false,
+        }
+    }
+}
+
+impl VisitMut for SetterRewriter<'_> {
+    fn visit_expr_method_call_mut(&mut self, call: &mut ExprMethodCall) {
+        self.visit_expr_mut(&mut call.receiver);
+        if call.method != "set" || !self.is_setter(&call.receiver) {
+            for arg in call.args.iter_mut() {
+                self.visit_expr_mut(arg);
+            }
+            return;
+        }
+        if call.args.len() != 2 {
+            self.errors.push(syn::Error::new(call.span(), "`set` takes a column and its value, as in `s.set(u.age, u.age + 1)`"));
+            return;
+        }
+        if !self.translator.is_column(&call.args[0]) {
+            self.errors.push(syn::Error::new(call.args[0].span(), "the first argument of `set` must be a column, such as `u.age`"));
+            return;
+        }
+        match self.translator.expr(&call.args[1]) {
+            Ok(value) => call.args[1] = Expr::Verbatim(value),
+            Err(error) => self.errors.push(error),
+        }
+    }
+}
+
 pub fn closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
     if closure.inputs.len() != 1 {
         return Err(syn::Error::new(closure.span(), "a query closure takes exactly one parameter, the entity's columns"));
@@ -71,9 +164,15 @@ struct Rewriter {
 impl VisitMut for Rewriter {
     fn visit_expr_method_call_mut(&mut self, call: &mut ExprMethodCall) {
         self.visit_expr_mut(&mut call.receiver);
-        let translate = QUERY_METHODS.contains(&call.method.to_string().as_str());
+        let method = call.method.to_string();
+        let translate = QUERY_METHODS.contains(&method.as_str());
+        let update = UPDATE_METHODS.contains(&method.as_str());
         for arg in call.args.iter_mut() {
             match arg {
+                Expr::Closure(setters) if update && setters.inputs.len() == 2 => match update_closure(setters) {
+                    Ok(tokens) => *arg = Expr::Verbatim(tokens),
+                    Err(error) => self.errors.push(error),
+                },
                 Expr::Closure(query_closure) if translate => match closure(query_closure) {
                     Ok(tokens) => *arg = Expr::Verbatim(tokens),
                     Err(error) => self.errors.push(error),

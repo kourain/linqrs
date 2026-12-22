@@ -68,7 +68,7 @@ pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
 pub use entity::{Entity, EntityValues, QuerySource};
 #[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};
-pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node};
+pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node, Setters};
 pub use group::{Group, GroupedQueryable};
 pub use linqrs_macros::Entity;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};

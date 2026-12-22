@@ -520,3 +520,79 @@ impl_assignments!(a, b, c, d, e);
 impl_assignments!(a, b, c, d, e, f);
 impl_assignments!(a, b, c, d, e, f, g);
 impl_assignments!(a, b, c, d, e, f, g, h);
+
+/// The assignments of an `execute_update` written as statements, like the setter builder of
+/// `ExecuteUpdate` in Entity Framework 10. In `query!`, a closure with two parameters,
+/// `|u, s| { ... }`, receives one; only the values of `s.set(column, value)` are translated
+/// to SQL, so the rest of the body is ordinary Rust, with `if`, `match` and loops:
+///
+/// ```ignore
+/// query!(db.user.where_(|u| u.id == 1).execute_update(|u, s| {
+///     s.set(u.age, u.age + 1);
+///     if reset_email {
+///         s.set(u.email, None);
+///     }
+/// }))?;
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Setters {
+    assignments: Vec<Assignment>,
+}
+
+impl Setters {
+    /// No assignments yet.
+    ///
+    /// ```no_run
+    /// use linqrs::query::Setters;
+    ///
+    /// assert!(Setters::new().is_empty());
+    /// ```
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets `column` to `value`, like `SetProperty`. It returns the builder, so that calls can
+    /// be chained.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Column, IntoExpr, Setters};
+    ///
+    /// let (age, name) = (Column::<i32>::new("age"), Column::<String>::new("name"));
+    /// let mut setters = Setters::new();
+    /// setters.set(age, age.into_expr()).set(name, name.into_expr());
+    /// assert_eq!(setters.len(), 2);
+    /// ```
+    pub fn set<T>(&mut self, column: Column<T>, value: Expr<T>) -> &mut Self {
+        self.assignments.push(column.set(value));
+        self
+    }
+
+    /// The number of assignments.
+    ///
+    /// ```no_run
+    /// use linqrs::query::Setters;
+    ///
+    /// assert_eq!(Setters::new().len(), 0);
+    /// ```
+    pub fn len(&self) -> usize {
+        self.assignments.len()
+    }
+
+    /// Whether nothing is set yet. `execute_update` panics on an empty builder, since an
+    /// `UPDATE` needs at least one column.
+    ///
+    /// ```no_run
+    /// use linqrs::query::Setters;
+    ///
+    /// assert!(Setters::new().is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.assignments.is_empty()
+    }
+}
+
+impl Assignments for Setters {
+    fn into_assignments(self) -> Vec<Assignment> {
+        self.assignments
+    }
+}

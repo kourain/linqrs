@@ -201,3 +201,88 @@ fn any_number_of_assignments_in_a_vec_or_an_array() {
     let bob = query!(User::query().where_(|u| u.id == 2).select(|u| (u.name, u.age))).first().execute_on(&connection).unwrap();
     assert_eq!(bob, ("Robert".to_owned(), 26));
 }
+
+/// How an update changes the age, chosen at run time.
+enum AgeChange {
+    Reset,
+    Bump(i32),
+    Keep,
+}
+
+#[test]
+fn setters_choose_assignments_with_rust_control_flow() {
+    let update = |reset_email: bool, change: AgeChange| {
+        query!(User::query().where_(|u| u.id == 1).to_update_sql(&Sqlite, |u, s| {
+            s.set(u.name, u.name.trim());
+            if reset_email {
+                s.set(u.email, None);
+            }
+            match change {
+                AgeChange::Reset => {
+                    s.set(u.age, 0);
+                }
+                AgeChange::Bump(years) => {
+                    s.set(u.age, u.age + years);
+                }
+                AgeChange::Keep => {}
+            }
+        }))
+    };
+    let sql = update(true, AgeChange::Bump(2));
+    assert_eq!(sql.sql, r#"UPDATE "users" SET "name" = TRIM("name"), "email" = ?, "age" = "age" + ? WHERE "id" = ?"#);
+    assert_eq!(sql.params, [Value::Null, Value::Int(2), Value::Int(1)]);
+    assert_eq!(update(false, AgeChange::Reset).sql, r#"UPDATE "users" SET "name" = TRIM("name"), "age" = ? WHERE "id" = ?"#);
+    assert_eq!(update(false, AgeChange::Keep).sql, r#"UPDATE "users" SET "name" = TRIM("name") WHERE "id" = ?"#);
+
+    // Loops, and calls chained like `SetProperty`.
+    let names = ["first", "second"];
+    let sql = query!(User::query().to_update_sql(&Sqlite, |u, s| {
+        for name in names {
+            s.set(u.name, name);
+        }
+    }));
+    assert_eq!(sql.params, [Value::Text("first".into()), Value::Text("second".into())]);
+    let sql = query!(User::query().to_update_sql(&Sqlite, |u, s| s.set(u.age, 1).set(u.name, u.email.unwrap_or("none"))));
+    assert_eq!(sql.sql, r#"UPDATE "users" SET "age" = ?, "name" = COALESCE("email", ?)"#);
+}
+
+#[test]
+#[should_panic(expected = "execute_update needs at least one `set`")]
+fn setters_that_set_nothing_panic() {
+    let enabled = false;
+    query!(User::query().to_update_sql(&Sqlite, |u, s| {
+        if enabled {
+            s.set(u.age, 1);
+        }
+    }));
+}
+
+#[test]
+fn setters_run_on_a_connection() {
+    let connection = connection();
+    let bump = Some(5);
+    let changed = query!(User::query().where_(|u| u.age >= 30).execute_update_on(&connection, |u, s| {
+        if let Some(years) = bump {
+            s.set(u.age, u.age + years);
+        }
+        s.set(u.email, None);
+    }))
+    .unwrap();
+    assert_eq!(changed, 2);
+    let rows = query!(User::query().where_(|u| u.id == 3).select(|u| (u.age, u.email))).first().execute_on(&connection).unwrap();
+    assert_eq!(rows, (39, None));
+}
+
+#[tokio::test]
+async fn setters_run_asynchronously() {
+    let pool = pool().await;
+    let user: Table<User, SqlitePool> = Table::from_source(pool.clone());
+    let rename = "Robert".to_owned();
+    let changed = query!(user.where_(|u| u.id == 2).execute_update_async(|u, s| {
+        s.set(u.name, rename.clone());
+    }))
+    .await
+    .unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(query!(user.where_(|u| u.id == 2).select(|u| u.name)).first_async().await.unwrap(), "Robert");
+}
