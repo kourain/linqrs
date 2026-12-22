@@ -4,7 +4,26 @@ use syn::spanned::Spanned;
 use syn::visit_mut::VisitMut;
 use syn::{BinOp, Expr, ExprClosure, ExprMethodCall, Pat, Stmt, UnOp};
 
-const QUERY_METHODS: &[&str] = &["where_", "select", "order_by", "order_by_descending", "then_by", "then_by_descending"];
+const QUERY_METHODS: &[&str] = &[
+    "where_",
+    "select",
+    "order_by",
+    "order_by_descending",
+    "then_by",
+    "then_by_descending",
+    "group_by",
+    "count_by",
+    "join",
+    "left_join",
+    "right_join",
+    "all",
+    "sum",
+    "min",
+    "max",
+    "average",
+    "min_by",
+    "max_by",
+];
 
 pub fn closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
     if closure.inputs.len() != 1 {
@@ -13,8 +32,9 @@ pub fn closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
     if let Some(asyncness) = &closure.asyncness {
         return Err(syn::Error::new(asyncness.span(), "a query closure cannot be async"));
     }
-    let (pattern, param) = parameter(&closure.inputs[0])?;
-    let body = Translator { param }.expr(&closure.body)?;
+    let mut params = Vec::new();
+    let pattern = parameter(&closure.inputs[0], &mut params)?;
+    let body = Translator { params }.expr(&closure.body)?;
     let capture = &closure.capture;
     Ok(quote_spanned!(closure.span()=> #capture |#pattern| #body))
 }
@@ -51,16 +71,28 @@ impl VisitMut for Rewriter {
     }
 }
 
-fn parameter(pat: &Pat) -> syn::Result<(TokenStream, Option<Ident>)> {
+/// Checks the closure's parameter pattern and collects the names it binds: one name such as
+/// `u`, or a tuple of names such as `(u, o)` for the columns of a join.
+fn parameter(pat: &Pat, params: &mut Vec<Ident>) -> syn::Result<TokenStream> {
     match pat {
-        Pat::Ident(ident) if ident.by_ref.is_none() && ident.subpat.is_none() => Ok((ident.ident.to_token_stream(), Some(ident.ident.clone()))),
-        Pat::Wild(wild) => Ok((wild.to_token_stream(), None)),
-        Pat::Type(typed) => {
-            let (inner, param) = parameter(&typed.pat)?;
-            let ty = &typed.ty;
-            Ok((quote!(#inner: &<#ty as ::linqrs::query::Entity>::Columns), param))
+        Pat::Ident(ident) if ident.by_ref.is_none() && ident.subpat.is_none() => {
+            params.push(ident.ident.clone());
+            Ok(ident.ident.to_token_stream())
         }
-        _ => Err(syn::Error::new(pat.span(), "the parameter of a query closure must be a name, such as `|u| ...`")),
+        Pat::Wild(wild) => Ok(wild.to_token_stream()),
+        Pat::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                parameter(elem, params)?;
+            }
+            Ok(tuple.to_token_stream())
+        }
+        Pat::Paren(paren) => parameter(&paren.pat, params),
+        Pat::Type(typed) => {
+            let inner = parameter(&typed.pat, params)?;
+            let ty = &typed.ty;
+            Ok(quote!(#inner: &<#ty as ::linqrs::query::QuerySource>::Columns))
+        }
+        _ => Err(syn::Error::new(pat.span(), "the parameter of a query closure must be a name, such as `|u| ...`, or a tuple of names, such as `|(u, o)| ...`")),
     }
 }
 
@@ -93,20 +125,73 @@ fn mentions(tokens: TokenStream, ident: &Ident) -> bool {
 }
 
 struct Translator {
-    param: Option<Ident>,
+    params: Vec<Ident>,
 }
 
 impl Translator {
     fn mentions(&self, expr: &Expr) -> bool {
-        self.param.as_ref().is_some_and(|param| mentions(expr.to_token_stream(), param))
+        let tokens = expr.to_token_stream();
+        self.params.iter().any(|param| mentions(tokens.clone(), param))
+    }
+
+    fn is_param(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(paren) => self.is_param(&paren.expr),
+            Expr::Path(path) => path.qself.is_none() && self.params.iter().any(|param| path.path.is_ident(param)),
+            _ => false,
+        }
     }
 
     fn is_column(&self, expr: &Expr) -> bool {
         match expr {
-            Expr::Field(field) => self.is_column(&field.base),
+            Expr::Field(field) => self.is_param(&field.base) || self.is_column(&field.base),
             Expr::Paren(paren) => self.is_column(&paren.expr),
-            Expr::Path(path) => path.qself.is_none() && self.param.as_ref().is_some_and(|param| path.path.is_ident(param)),
             _ => false,
+        }
+    }
+
+    /// A method called on the parameter itself, such as `g.count()` or `g.key()` on a
+    /// group, or a field of its result, such as `g.key().0`. These are Rust methods that
+    /// already build expressions, so they stay as written.
+    fn is_builder(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::MethodCall(call) => self.is_param(&call.receiver),
+            Expr::Field(field) => self.is_builder(&field.base),
+            Expr::Paren(paren) => self.is_builder(&paren.expr),
+            _ => false,
+        }
+    }
+
+    fn builder(&self, expr: &Expr) -> syn::Result<TokenStream> {
+        match expr {
+            Expr::MethodCall(call) => {
+                let receiver = &call.receiver;
+                let method = &call.method;
+                let turbofish = &call.turbofish;
+                let args = call
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        Expr::Closure(inner) => closure(inner),
+                        _ => Ok(arg.to_token_stream()),
+                    })
+                    .collect::<syn::Result<Vec<_>>>()?;
+                Ok(quote_spanned!(call.span()=> #receiver.#method #turbofish (#(#args),*)))
+            }
+            Expr::Field(field) => {
+                let base = self.builder(&field.base)?;
+                let member = &field.member;
+                Ok(quote_spanned!(field.span()=> (#base).#member))
+            }
+            Expr::Paren(paren) => self.builder(&paren.expr),
+            _ => Err(syn::Error::new(expr.span(), "this expression cannot be translated to SQL")),
+        }
+    }
+
+    fn branch(&self, block: &syn::Block) -> syn::Result<TokenStream> {
+        match block.stmts.as_slice() {
+            [Stmt::Expr(inner, None)] => self.expr(inner),
+            _ => Err(syn::Error::new(block.span(), "each branch of an `if` in a query closure must be a single expression")),
         }
     }
 
@@ -129,8 +214,23 @@ impl Translator {
                 Stmt::Expr(inner, None) => self.expr(inner),
                 _ => Err(syn::Error::new(span, "a query closure body must be a single expression")),
             },
+            _ if self.is_builder(expr) => self.builder(expr),
             Expr::Field(_) if self.is_column(expr) => Ok(quote_spanned!(span=> ::linqrs::query::IntoExpr::into_expr(#expr))),
             Expr::Path(_) => Err(syn::Error::new(span, "a query closure cannot use the whole entity; name a column such as `u.name`")),
+            Expr::If(branch) => {
+                let condition = self.expr(&branch.cond)?;
+                let then = self.branch(&branch.then_branch)?;
+                let otherwise = match &branch.else_branch {
+                    Some((_, otherwise)) => self.expr(otherwise)?,
+                    None => return Err(syn::Error::new(span, "an `if` in a query closure needs an `else` branch")),
+                };
+                Ok(support("case", span, &[condition, then, otherwise]))
+            }
+            Expr::Call(call) => {
+                let function = &call.func;
+                let args = call.args.iter().map(|arg| self.expr(arg)).collect::<syn::Result<Vec<_>>>()?;
+                Ok(quote_spanned!(span=> #function(#(#args),*)))
+            }
             Expr::Unary(unary) => match unary.op {
                 UnOp::Deref(_) => self.expr(&unary.expr),
                 UnOp::Not(_) => Ok(support("not", span, &[self.expr(&unary.expr)?])),
@@ -176,8 +276,13 @@ impl Translator {
         if self.mentions(&call.receiver) {
             let receiver = self.expr(&call.receiver)?;
             return match (name.as_str(), call.args.len()) {
-                ("starts_with" | "ends_with" | "contains", 1) => Ok(support(&name, span, &[receiver, self.expr(&call.args[0])?])),
-                ("to_lowercase" | "to_uppercase" | "len" | "is_none" | "is_some", 0) => Ok(support(&name, span, &[receiver])),
+                ("starts_with" | "ends_with" | "contains" | "unwrap_or" | "powi" | "powf", 1) => Ok(support(&name, span, &[receiver, self.expr(&call.args[0])?])),
+                ("replace", 2) => Ok(support(&name, span, &[receiver, self.expr(&call.args[0])?, self.expr(&call.args[1])?])),
+                (
+                    "to_lowercase" | "to_uppercase" | "len" | "is_empty" | "is_none" | "is_some" | "trim" | "trim_start" | "trim_end" | "abs" | "round" | "floor" | "ceil"
+                    | "sqrt",
+                    0,
+                ) => Ok(support(&name, span, &[receiver])),
                 _ => Err(syn::Error::new(call.method.span(), format!("method `{name}` cannot be translated to SQL"))),
             };
         }

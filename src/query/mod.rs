@@ -27,6 +27,8 @@
 mod dialect;
 mod entity;
 mod expr;
+pub mod functions;
+mod group;
 #[doc(hidden)]
 pub mod macro_support;
 mod model;
@@ -40,10 +42,11 @@ mod value;
 
 #[cfg(feature = "sql")]
 pub use dialect::{Dialect, MySql, Postgres, Sqlite};
-pub use entity::Entity;
-pub use expr::{BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node};
+pub use entity::{Entity, QuerySource};
+pub use expr::{AggregateFunction, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node};
+pub use group::{Group, GroupedQueryable};
 pub use linqrs_macros::Entity;
-pub use model::{Direction, QueryModel, Source, Statement, Translator};
+pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};
 pub use projection::Projection;
 pub use queryable::{Ordered, Queryable, Scalar, Unordered};
 #[cfg(feature = "sea-query")]

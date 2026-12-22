@@ -41,10 +41,10 @@ mod ordered;
 pub mod query;
 
 pub use error::LinqError;
-pub use generation::{empty, range, repeat};
+pub use generation::{empty, infinite_sequence, range, repeat, sequence};
 pub use grouping::Grouping;
 pub use linq::Linq;
 #[cfg(feature = "query")]
 pub use linqrs_macros::{expr, query};
-pub use numeric::Average;
+pub use numeric::{Average, Number};
 pub use ordered::OrderedEnumerable;

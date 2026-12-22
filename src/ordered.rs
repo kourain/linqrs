@@ -26,6 +26,14 @@ where
     }
 
     /// Sorts elements that compare equal so far by `key_selector`, ascending.
+    ///
+    /// ```no_run
+    /// use linqrs::Linq;
+    ///
+    /// let people = [("Lan", 30), ("Binh", 25), ("An", 30)];
+    /// let sorted = people.into_iter().order_by_descending(|person| person.1).then_by(|person| person.0).to_vec();
+    /// assert_eq!(sorted, [("An", 30), ("Lan", 30), ("Binh", 25)]);
+    /// ```
     pub fn then_by<K, F>(self, key_selector: F) -> OrderedEnumerable<I, impl Fn(&I::Item, &I::Item) -> Ordering>
     where
         K: Ord,
@@ -35,6 +43,14 @@ where
     }
 
     /// Sorts elements that compare equal so far by `key_selector`, descending.
+    ///
+    /// ```no_run
+    /// use linqrs::Linq;
+    ///
+    /// let people = [("Lan", 30), ("Binh", 25), ("An", 30)];
+    /// let sorted = people.into_iter().order_by(|person| person.1).then_by_descending(|person| person.0).to_vec();
+    /// assert_eq!(sorted, [("Binh", 25), ("Lan", 30), ("An", 30)]);
+    /// ```
     pub fn then_by_descending<K, F>(self, key_selector: F) -> OrderedEnumerable<I, impl Fn(&I::Item, &I::Item) -> Ordering>
     where
         K: Ord,
@@ -44,6 +60,14 @@ where
     }
 
     /// Sorts elements that compare equal so far with `comparer`.
+    ///
+    /// ```no_run
+    /// use linqrs::Linq;
+    ///
+    /// let words = ["bb", "a", "ab", "c"];
+    /// let sorted = words.into_iter().order_by(|word| word.len()).then_with(|a, b| b.cmp(a)).to_vec();
+    /// assert_eq!(sorted, ["c", "a", "bb", "ab"]);
+    /// ```
     pub fn then_with<D>(self, comparer: D) -> OrderedEnumerable<I, impl Fn(&I::Item, &I::Item) -> Ordering>
     where
         D: Fn(&I::Item, &I::Item) -> Ordering,

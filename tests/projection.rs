@@ -49,3 +49,16 @@ fn operators_are_lazy() {
     assert_eq!(first_two, [0, 1]);
     assert_eq!(calls, 2);
 }
+
+#[test]
+fn select_many_with_combines_each_element_with_its_items() {
+    let owners = [("Lan", vec!["cat", "dog"]), ("Binh", vec![]), ("Chi", vec!["fish"])];
+    let pets = owners.iter().select_many_with(|owner| owner.1.clone(), |owner, pet| format!("{}:{pet}", owner.0)).to_vec();
+    assert_eq!(pets, ["Lan:cat", "Lan:dog", "Chi:fish"]);
+}
+
+#[test]
+fn zip3_stops_at_the_shortest() {
+    let triples = [1, 2, 3].into_iter().zip3(["a", "b"], [true, false, true]).to_vec();
+    assert_eq!(triples, [(1, "a", true), (2, "b", false)]);
+}

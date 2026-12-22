@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use linqrs::query;
-use linqrs::query::{Entity, Queryable, Scalar, SqlQuery, Sqlite, Value};
-use query_common::User;
+use linqrs::query::{Entity, QuerySource, Queryable, Scalar, SqlQuery, Sqlite, Value, functions};
+use query_common::{Order, User};
 use rusqlite::types::{FromSql, Value as SqliteValue};
 use rusqlite::{Connection, Row, params_from_iter};
 
@@ -24,6 +24,17 @@ const SCHEMA: &str = "
         (5, 'Chris', 65, 'chris@example.com'),
         (6, 'Dana', 70, NULL),
         (7, 'Eve', 25, 'eve@example.com');
+    CREATE TABLE orders (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        total REAL NOT NULL
+    );
+    INSERT INTO orders (id, user_id, total) VALUES
+        (1, 1, 10.5),
+        (2, 1, 4.5),
+        (3, 3, 20.0),
+        (4, 5, 7.0),
+        (5, 9, 3.0);
 ";
 
 /// A SQLite database file in the temp directory, seeded with `SCHEMA` and deleted on drop.
@@ -130,7 +141,7 @@ trait Render {
     fn render(&self, backend: Backend) -> (String, Vec<SqliteValue>);
 }
 
-impl<R, O> Render for Queryable<User, R, O> {
+impl<E: QuerySource, R, O> Render for Queryable<E, R, O> {
     fn render(&self, backend: Backend) -> (String, Vec<SqliteValue>) {
         match backend {
             Backend::BuiltIn => builtin_params(self.to_sql(&Sqlite)),
@@ -296,5 +307,181 @@ fn full_rows_load_every_column() {
             (users[0].id, users[0].name.as_str(), users[0].age, users[0].email.as_deref()),
             (3, "Alice", 34, Some("alice@example.com"))
         );
+    }
+}
+
+fn sorted<T: Ord>(mut values: Vec<T>) -> Vec<T> {
+    values.sort();
+    values
+}
+
+#[test]
+fn element_operators() {
+    let db = TestDb::create();
+    let youngest = query!(User::query().order_by(|u| u.age).select(|u| u.id)).first();
+    let only_eve = query!(User::query().where_(|u| u.name == "Eve").select(|u| u.id)).single();
+    let any_two = query!(User::query().select(|u| u.id)).single_or_default();
+    let third = query!(User::query().order_by(|u| u.id).select(|u| u.id)).element_at(2);
+    let last = query!(User::query().order_by(|u| u.age).then_by(|u| u.id).select(|u| u.id)).last();
+    let min_by = query!(User::query().select(|u| u.id).min_by(|u| u.age));
+    let max_by = query!(User::query().select(|u| u.id).max_by(|u| u.age));
+    for &backend in BACKENDS {
+        assert_eq!(db.column::<i64>(&youngest, backend), [1], "{backend:?}");
+        assert_eq!(db.column::<i64>(&only_eve, backend), [7], "{backend:?}");
+        assert_eq!(db.column::<i64>(&any_two, backend).len(), 2, "{backend:?} single reads two rows to detect a second");
+        assert_eq!(db.column::<i64>(&third, backend), [3], "{backend:?}");
+        assert_eq!(db.column::<i64>(&last, backend), [6], "{backend:?}");
+        assert_eq!(db.column::<i64>(&min_by, backend), [1], "{backend:?}");
+        assert_eq!(db.column::<i64>(&max_by, backend), [6], "{backend:?}");
+    }
+}
+
+#[test]
+fn aggregates_and_quantifiers() {
+    let db = TestDb::create();
+    let total_age = query!(User::query().sum(|u| u.age));
+    let empty_sum = query!(User::query().where_(|u| u.age > 100).sum(|u| u.age));
+    let min_name = query!(User::query().min(|u| u.name));
+    let max_age = query!(User::query().max(|u| u.age));
+    let average = query!(User::query().average(|u| u.age));
+    let empty_average = query!(User::query().where_(|u| u.age > 100).average(|u| u.age));
+    let count = User::query().long_count();
+    let all_seventeen = query!(User::query().all(|u| u.age >= 17));
+    let all_adults = query!(User::query().all(|u| u.age >= 18));
+    let has_eve = query!(User::query().select(|u| u.name)).contains("Eve");
+    let has_zed = query!(User::query().select(|u| u.name)).contains("Zed");
+    for &backend in BACKENDS {
+        assert_eq!(db.scalar::<i64>(&total_age, backend), 276, "{backend:?}");
+        assert_eq!(db.scalar::<i64>(&empty_sum, backend), 0, "{backend:?}");
+        assert_eq!(db.scalar::<String>(&min_name, backend), "Alice", "{backend:?}");
+        assert_eq!(db.scalar::<i64>(&max_age, backend), 70, "{backend:?}");
+        assert!((db.scalar::<f64>(&average, backend) - 276.0 / 7.0).abs() < 1e-9, "{backend:?}");
+        assert_eq!(db.scalar::<Option<f64>>(&empty_average, backend), None, "{backend:?}");
+        assert_eq!(db.scalar::<i64>(&count, backend), 7, "{backend:?}");
+        assert!(db.scalar::<bool>(&all_seventeen, backend), "{backend:?}");
+        assert!(!db.scalar::<bool>(&all_adults, backend), "{backend:?}");
+        assert!(db.scalar::<bool>(&has_eve, backend), "{backend:?}");
+        assert!(!db.scalar::<bool>(&has_zed, backend), "{backend:?}");
+    }
+}
+
+#[test]
+fn set_operations() {
+    let db = TestDb::create();
+    let union = query!(User::query().where_(|u| u.age < 20).select(|u| u.id).union(User::query().where_(|u| u.age > 60).select(|u| u.id)));
+    let concat = query!(User::query().where_(|u| u.age == 25).select(|u| u.name).concat(User::query().where_(|u| u.age == 25).select(|u| u.name)));
+    let intersect = query!(User::query().where_(|u| u.age > 30).select(|u| u.id).intersect(User::query().where_(|u| u.age < 50).select(|u| u.id)));
+    let except = query!(User::query().select(|u| u.id).except(User::query().where_(|u| u.age > 30).select(|u| u.id)));
+    let paged = query!(User::query().order_by(|u| u.id).take(2).select(|u| u.id).concat(User::query().where_(|u| u.id == 7).select(|u| u.id)));
+    let filtered = query!(User::query().union(User::query()).where_(|u| u.age > 60).select(|u| u.id));
+    for &backend in BACKENDS {
+        assert_eq!(sorted(db.column::<i64>(&union, backend)), [1, 5, 6], "{backend:?}");
+        assert_eq!(sorted(db.column::<String>(&concat, backend)), ["Bob", "Bob", "Eve", "Eve"], "{backend:?}");
+        assert_eq!(sorted(db.column::<i64>(&intersect, backend)), [3, 4], "{backend:?}");
+        assert_eq!(sorted(db.column::<i64>(&except, backend)), [1, 2, 7], "{backend:?}");
+        assert_eq!(sorted(db.column::<i64>(&paged, backend)), [1, 2, 7], "{backend:?}");
+        assert_eq!(sorted(db.column::<i64>(&filtered, backend)), [5, 6], "{backend:?}");
+    }
+}
+
+#[test]
+fn grouping() {
+    let db = TestDb::create();
+    let shared_ages = query!(User::query()
+        .group_by(|u| u.age)
+        .where_(|g| g.count() > 1)
+        .select(|g| (g.key(), g.count(), g.min(|u| u.name))));
+    let by_size = query!(User::query().group_by(|u| u.age).order_by_descending(|g| g.count()).then_by(|g| g.key()).select(|g| g.key()));
+    let group_count = query!(User::query().group_by(|u| u.age)).count();
+    let by_email = query!(User::query().group_by(|u| u.email.is_some()).order_by(|g| g.key()).select(|g| (g.key(), g.sum(|u| u.age))));
+    for &backend in BACKENDS {
+        let rows = db.fetch(shared_ages.render(backend), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)));
+        assert_eq!(rows, [(25, 2, "Bob".to_owned())], "{backend:?}");
+        assert_eq!(db.column::<i64>(&by_size, backend), [25, 17, 34, 40, 65, 70], "{backend:?}");
+        assert_eq!(db.scalar::<i64>(&group_count, backend), 6, "{backend:?}");
+        let rows = db.fetch(by_email.render(backend), |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)));
+        assert_eq!(rows, [(false, 135), (true, 141)], "{backend:?}");
+    }
+}
+
+#[test]
+fn joins() {
+    let db = TestDb::create();
+    let inner = query!(User::query()
+        .join(Order::query(), |u| u.id, |o| o.user_id)
+        .order_by(|(_, o)| o.id)
+        .select(|(u, o)| (u.name, o.total)));
+    let left = query!(User::query()
+        .where_(|u| u.age < 30)
+        .left_join(Order::query(), |u| u.id, |o| o.user_id)
+        .order_by(|(u, _)| u.id)
+        .select(|(u, o)| (u.name, o.id)));
+    let right = query!(User::query()
+        .right_join(Order::query().where_(|o| o.total < 15.0), |u| u.id, |o| o.user_id)
+        .order_by(|(_, o)| o.id)
+        .select(|(u, o)| (u.name, o.id)));
+    let cross = query!(User::query().select_many(Order::query()).where_(|(u, o)| u.id == o.user_id && o.total > 5.0)).count();
+    let totals = query!(User::query()
+        .join(Order::query(), |u| u.id, |o| o.user_id)
+        .group_by(|(u, _)| u.name)
+        .order_by(|g| g.key())
+        .select(|g| (g.key(), g.sum(|(_, o)| o.total))));
+    for &backend in BACKENDS {
+        let rows = db.fetch(inner.render(backend), |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)));
+        assert_eq!(rows, [("Anna".into(), 10.5), ("Anna".into(), 4.5), ("Alice".into(), 20.0), ("Chris".into(), 7.0)], "{backend:?}");
+
+        let rows = db.fetch(left.render(backend), |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)));
+        let mut rows = rows;
+        rows.sort();
+        assert_eq!(rows, [("Anna".into(), Some(1)), ("Anna".into(), Some(2)), ("Bob".into(), None), ("Eve".into(), None)], "{backend:?}");
+
+        let rows = db.fetch(right.render(backend), |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)));
+        assert_eq!(rows, [(Some("Anna".into()), 1), (Some("Anna".into()), 2), (Some("Chris".into()), 4), (None, 5)], "{backend:?}");
+
+        assert_eq!(db.scalar::<i64>(&cross, backend), 3, "{backend:?}");
+
+        let rows = db.fetch(totals.render(backend), |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)));
+        assert_eq!(rows, [("Alice".into(), 20.0), ("Anna".into(), 15.0), ("Chris".into(), 7.0)], "{backend:?}");
+    }
+}
+
+#[test]
+fn expressions() {
+    let db = TestDb::create();
+    let labels = query!(User::query().order_by(|u| u.id).select(|u| (
+        u.email.unwrap_or("none".to_owned()),
+        if u.age < 18 {
+            "minor"
+        } else if u.age < 65 {
+            "adult"
+        } else {
+            "senior"
+        },
+    )));
+    let text = query!(User::query().where_(|u| u.id == 3).select(|u| (u.name.replace("A", "a"), functions::substring(u.name, 1, 3), u.name.trim())));
+    let like = query!(User::query().where_(|u| functions::like(u.name, "_ve")).select(|u| u.id));
+    let numbers = query!(Order::query().where_(|o| o.total.round() == 11.0 && (-o.total).abs() > 10.0).select(|o| o.id));
+    for &backend in BACKENDS {
+        let rows = db.fetch(labels.render(backend), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)));
+        assert_eq!(rows[0], ("anna@example.com".into(), "minor".into()), "{backend:?}");
+        assert_eq!(rows[1], ("none".into(), "adult".into()), "{backend:?}");
+        assert_eq!(rows[5], ("none".into(), "senior".into()), "{backend:?}");
+
+        let rows = db.fetch(text.render(backend), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)));
+        assert_eq!(rows, [("alice".into(), "lic".into(), "Alice".into())], "{backend:?}");
+
+        assert_eq!(db.column::<i64>(&like, backend), [7], "{backend:?}");
+        assert_eq!(db.column::<i64>(&numbers, backend), [1], "{backend:?}");
+    }
+}
+
+#[test]
+fn shuffle_and_reverse() {
+    let db = TestDb::create();
+    let shuffled = query!(User::query().select(|u| u.id)).shuffle();
+    let reversed = query!(User::query().order_by(|u| u.id).select(|u| u.id)).reverse();
+    for &backend in BACKENDS {
+        assert_eq!(sorted(db.column::<i64>(&shuffled, backend)), [1, 2, 3, 4, 5, 6, 7], "{backend:?}");
+        assert_eq!(db.column::<i64>(&reversed, backend), [7, 6, 5, 4, 3, 2, 1], "{backend:?}");
     }
 }

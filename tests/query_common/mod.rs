@@ -17,3 +17,11 @@ pub struct OrderLine {
     pub order: i64,
     pub quantity: i32,
 }
+
+#[derive(Entity, Debug)]
+#[entity(table = "orders")]
+pub struct Order {
+    pub id: i64,
+    pub user_id: i64,
+    pub total: f64,
+}

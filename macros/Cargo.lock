@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "asp_dot_rust_linq_macros"
+name = "linqrs_macros"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",

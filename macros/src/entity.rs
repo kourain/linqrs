@@ -36,7 +36,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         let field_vis = &field.vis;
         let ty = &field.ty;
         handle_fields.push(quote!(#field_vis #name: ::linqrs::query::Column<#ty>));
-        handle_values.push(quote!(#name: ::linqrs::query::Column::new(#column)));
+        handle_values.push(quote!(#name: ::linqrs::query::Column::new(#column).in_table(table)));
         column_names.push(column);
     }
 
@@ -54,7 +54,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             const TABLE: &'static str = #table;
             const COLUMNS: &'static [&'static str] = &[#(#column_names),*];
 
-            fn columns() -> Self::Columns {
+            fn columns_in(table: ::core::option::Option<u8>) -> Self::Columns {
                 #columns_ident {
                     #(#handle_values,)*
                 }

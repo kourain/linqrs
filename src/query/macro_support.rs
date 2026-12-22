@@ -79,7 +79,7 @@ pub fn neg<T>(operand: Expr<T>) -> Expr<T> {
     Expr::new(Node::Neg(boxed(operand)))
 }
 
-fn like(target: Expr<String>, pattern: Expr<String>, kind: LikeKind) -> Expr<bool> {
+pub(crate) fn like(target: Expr<String>, pattern: Expr<String>, kind: LikeKind) -> Expr<bool> {
     Expr::new(Node::Like {
         target: boxed(target),
         pattern: boxed(pattern),
@@ -99,16 +99,85 @@ pub fn contains(target: Expr<String>, pattern: Expr<String>) -> Expr<bool> {
     like(target, pattern, LikeKind::Contains)
 }
 
+pub(crate) fn call<T>(function: Function, args: Vec<Node>) -> Expr<T> {
+    Expr::new(Node::Function(function, args))
+}
+
 pub fn to_lowercase(operand: Expr<String>) -> Expr<String> {
-    Expr::new(Node::Function(Function::Lower, boxed(operand)))
+    call(Function::Lower, vec![operand.into_node()])
 }
 
 pub fn to_uppercase(operand: Expr<String>) -> Expr<String> {
-    Expr::new(Node::Function(Function::Upper, boxed(operand)))
+    call(Function::Upper, vec![operand.into_node()])
 }
 
 pub fn len(operand: Expr<String>) -> Expr<usize> {
-    Expr::new(Node::Function(Function::Length, boxed(operand)))
+    call(Function::Length, vec![operand.into_node()])
+}
+
+pub fn is_empty(operand: Expr<String>) -> Expr<bool> {
+    binary(BinaryOp::Eq, operand, Expr::new(Node::Value(super::Value::Text(String::new()))))
+}
+
+pub fn trim(operand: Expr<String>) -> Expr<String> {
+    call(Function::Trim, vec![operand.into_node()])
+}
+
+pub fn trim_start(operand: Expr<String>) -> Expr<String> {
+    call(Function::TrimStart, vec![operand.into_node()])
+}
+
+pub fn trim_end(operand: Expr<String>) -> Expr<String> {
+    call(Function::TrimEnd, vec![operand.into_node()])
+}
+
+pub fn replace(operand: Expr<String>, from: Expr<String>, to: Expr<String>) -> Expr<String> {
+    call(Function::Replace, vec![operand.into_node(), from.into_node(), to.into_node()])
+}
+
+pub fn abs<T>(operand: Expr<T>) -> Expr<T> {
+    call(Function::Abs, vec![operand.into_node()])
+}
+
+pub fn round<T>(operand: Expr<T>) -> Expr<T> {
+    call(Function::Round, vec![operand.into_node()])
+}
+
+pub fn floor<T>(operand: Expr<T>) -> Expr<T> {
+    call(Function::Floor, vec![operand.into_node()])
+}
+
+pub fn ceil<T>(operand: Expr<T>) -> Expr<T> {
+    call(Function::Ceiling, vec![operand.into_node()])
+}
+
+pub fn sqrt<T>(operand: Expr<T>) -> Expr<T> {
+    call(Function::Sqrt, vec![operand.into_node()])
+}
+
+pub fn powi<T>(base: Expr<T>, exponent: Expr<i32>) -> Expr<T> {
+    call(Function::Power, vec![base.into_node(), exponent.into_node()])
+}
+
+pub fn powf<T>(base: Expr<T>, exponent: Expr<T>) -> Expr<T> {
+    call(Function::Power, vec![base.into_node(), exponent.into_node()])
+}
+
+pub fn unwrap_or<T>(operand: Expr<Option<T>>, fallback: Expr<T>) -> Expr<T> {
+    Expr::new(Node::Coalesce(boxed(operand), boxed(fallback)))
+}
+
+/// `if condition { then } else { otherwise }`. An `else if` chain becomes one `CASE`.
+pub fn case<T>(condition: Expr<bool>, then: Expr<T>, otherwise: Expr<T>) -> Expr<T> {
+    let mut branches = vec![(condition.into_node(), then.into_node())];
+    let otherwise = match otherwise.into_node() {
+        Node::Case { branches: nested, otherwise } => {
+            branches.extend(nested);
+            otherwise
+        }
+        node => Box::new(node),
+    };
+    Expr::new(Node::Case { branches, otherwise })
 }
 
 pub fn is_none<T>(operand: Expr<Option<T>>) -> Expr<bool> {

@@ -19,3 +19,18 @@ fn to_hash_set_collects_distinct_values() {
     let set = [1, 1, 2].into_iter().to_hash_set();
     assert_eq!(set.len(), 2);
 }
+
+#[test]
+fn key_based_set_operations() {
+    let people = [("Lan", 30), ("Binh", 25), ("Chi", 30)];
+    let more = [("Dung", 41), ("Em", 25)];
+
+    let union = people.iter().union_by(more.iter(), |person| person.1).map(|person| person.0).to_vec();
+    assert_eq!(union, ["Lan", "Binh", "Dung"]);
+
+    let intersect = people.iter().intersect_by([30, 99], |person| person.1).map(|person| person.0).to_vec();
+    assert_eq!(intersect, ["Lan"]);
+
+    let except = people.iter().except_by([25], |person| person.1).map(|person| person.0).to_vec();
+    assert_eq!(except, ["Lan"]);
+}

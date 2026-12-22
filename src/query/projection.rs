@@ -3,8 +3,17 @@ use super::{Expr, Node};
 /// The result shape of [`Queryable::select`](super::Queryable::select): one expression or a
 /// tuple of up to eight.
 pub trait Projection {
+    /// The Rust type of one row: the expression's type, or a tuple of them.
     type Output;
 
+    /// The expressions of the select list, in order.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Column, IntoExpr, Projection};
+    ///
+    /// let pair = (Column::<i64>::new("id").into_expr(), Column::<String>::new("name").into_expr());
+    /// assert_eq!(pair.into_nodes().len(), 2);
+    /// ```
     fn into_nodes(self) -> Vec<Node>;
 }
 

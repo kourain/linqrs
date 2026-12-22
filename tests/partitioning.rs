@@ -31,3 +31,21 @@ fn concatenation_operators() {
     assert_eq!(linqrs::empty::<i32>().default_if_empty_with(7).to_vec(), [7]);
     assert_eq!((1..=2).default_if_empty_with(7).to_vec(), [1, 2]);
 }
+
+#[test]
+fn indexed_skip_and_take_while() {
+    let values = [5, 4, 3, 10, 1];
+    assert_eq!(values.iter().skip_while_indexed(|value, index| **value > index as i32 + 2).to_vec(), [&3, &10, &1]);
+    assert_eq!(values.iter().take_while_indexed(|_, index| index < 2).to_vec(), [&5, &4]);
+}
+
+#[test]
+fn take_range_accepts_every_range_form() {
+    let values = || 0..10;
+    assert_eq!(values().take_range(2..5).to_vec(), [2, 3, 4]);
+    assert_eq!(values().take_range(2..=4).to_vec(), [2, 3, 4]);
+    assert_eq!(values().take_range(8..).to_vec(), [8, 9]);
+    assert_eq!(values().take_range(..2).to_vec(), [0, 1]);
+    let (start, end) = (5, 2);
+    assert!(values().take_range(start..end).to_vec().is_empty());
+}
