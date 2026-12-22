@@ -266,7 +266,7 @@ let rows = db.conn.save_changes_async().await?;                           // all
 
 ### Bulk updates and deletes
 
-`execute_update` and `execute_delete` change every row a query selects in one statement, without loading the rows, like `ExecuteUpdate` and `ExecuteDelete` of Entity Framework 7. They run at once, not at `save_changes`, and return the number of rows they changed. In the closure of `execute_update`, `column.set(value)` is `SetProperty`, and the value may use the row's columns.
+`execute_update` and `execute_delete` change every row a query selects in one statement, without loading the rows, like `ExecuteUpdate` and `ExecuteDelete` of Entity Framework 7. They run at once, not at `save_changes`, and return the number of rows they changed. In the closure of `execute_update`, `column.set(value)` is `SetProperty`, and the value may use the row's columns. Return one `set`, a tuple of up to eight, or any number of them in an array or `vec![...]`.
 
 ```rust
 let deleted = query!(db.user.where_(|u| u.age < 18)).execute_delete_async().await?;

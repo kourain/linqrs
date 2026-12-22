@@ -2,7 +2,8 @@ use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::visit_mut::VisitMut;
-use syn::{BinOp, Expr, ExprClosure, ExprMethodCall, Pat, Stmt, UnOp};
+use syn::punctuated::Punctuated;
+use syn::{BinOp, Expr, ExprClosure, ExprMethodCall, Pat, Stmt, Token, UnOp};
 
 const QUERY_METHODS: &[&str] = &[
     "where_",
@@ -277,6 +278,19 @@ impl Translator {
             Expr::Tuple(tuple) => {
                 let items = tuple.elems.iter().map(|item| self.expr(item)).collect::<syn::Result<Vec<_>>>()?;
                 Ok(quote_spanned!(span=> (#(#items,)*)))
+            }
+            // A list of assignments for `execute_update`, or of any expressions.
+            Expr::Array(array) => {
+                let items = array.elems.iter().map(|item| self.expr(item)).collect::<syn::Result<Vec<_>>>()?;
+                Ok(quote_spanned!(span=> [#(#items),*]))
+            }
+            Expr::Macro(call) if call.mac.path.is_ident("vec") => {
+                let items = call
+                    .mac
+                    .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                    .map_err(|_| syn::Error::new(span, "only `vec![a, b, ...]` can be translated to SQL, not `vec![value; count]`"))?;
+                let items = items.iter().map(|item| self.expr(item)).collect::<syn::Result<Vec<_>>>()?;
+                Ok(quote_spanned!(span=> ::std::vec![#(#items),*]))
             }
             _ => Err(syn::Error::new(span, "this expression cannot be translated to SQL")),
         }

@@ -173,3 +173,31 @@ async fn bulk_changes_and_batches_on_a_shared_connection() {
     let missing = query!(user.where_(|u| u.id == 99)).single();
     assert!(matches!(conn.batch_async((user.count(), missing)).await, Err(QueryError::NoElements)));
 }
+
+#[test]
+fn any_number_of_assignments_in_a_vec_or_an_array() {
+    let sql = query!(User::query().where_(|u| u.id == 1).to_update_sql(&Sqlite, |u| vec![u.age.set(u.age + 1), u.email.set(None)]));
+    assert_eq!(sql.sql, r#"UPDATE "users" SET "age" = "age" + ?, "email" = ? WHERE "id" = ?"#);
+    let sql = query!(User::query().to_update_sql(&Sqlite, |u| [u.name.set(u.name.trim()), u.age.set(u.age), u.email.set(u.email)]));
+    assert_eq!(sql.sql, r#"UPDATE "users" SET "name" = TRIM("name"), "age" = "age", "email" = "email""#);
+
+    // More than the eight of a tuple.
+    let sql = query!(User::query().to_update_sql(&Sqlite, |u| vec![
+        u.age.set(1),
+        u.age.set(2),
+        u.age.set(3),
+        u.age.set(4),
+        u.age.set(5),
+        u.age.set(6),
+        u.age.set(7),
+        u.age.set(8),
+        u.age.set(9),
+    ]));
+    assert_eq!(sql.params.len(), 9);
+
+    let connection = connection();
+    let changed = query!(User::query().where_(|u| u.id == 2).execute_update_on(&connection, |u| vec![u.name.set("Robert"), u.age.set(u.age + 1)])).unwrap();
+    assert_eq!(changed, 1);
+    let bob = query!(User::query().where_(|u| u.id == 2).select(|u| (u.name, u.age))).first().execute_on(&connection).unwrap();
+    assert_eq!(bob, ("Robert".to_owned(), 26));
+}

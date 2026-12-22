@@ -463,7 +463,7 @@ impl Assignment {
 }
 
 /// What the closure of `execute_update` returns: one [`Assignment`], a tuple of up to eight,
-/// or a `Vec` of them.
+/// or any number of them in an array or a `Vec`, such as `vec![u.age.set(0), u.email.set(None)]`.
 pub trait Assignments {
     /// The assignments, in order.
     ///
@@ -485,6 +485,12 @@ impl Assignments for Assignment {
 impl Assignments for Vec<Assignment> {
     fn into_assignments(self) -> Vec<Assignment> {
         self
+    }
+}
+
+impl<const N: usize> Assignments for [Assignment; N] {
+    fn into_assignments(self) -> Vec<Assignment> {
+        self.into()
     }
 }
 
