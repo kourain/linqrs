@@ -51,6 +51,8 @@ mod sea;
 mod sql;
 #[cfg(feature = "db-sqlite")]
 mod sqlite;
+#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+mod sqlite_functions;
 #[cfg(feature = "db-sqlite-async")]
 mod sqlx_sqlite;
 mod value;

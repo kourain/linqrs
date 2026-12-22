@@ -3,6 +3,7 @@
 use rusqlite::types::{ToSqlOutput, Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, ToSql, Transaction};
 
+use super::sqlite_functions::{define_math, needs_math};
 use super::{Executor, QueryError, Sqlite, SqlQuery, Value};
 
 impl Executor for Connection {
@@ -37,14 +38,24 @@ impl Executor for Transaction<'_> {
     }
 }
 
+/// Defines the math functions the statement calls, which the bundled SQLite lacks.
+fn prepare_functions(connection: &Connection, query: &SqlQuery) -> Result<(), QueryError> {
+    if needs_math(&query.sql) {
+        define_math(connection).map_err(QueryError::database)?;
+    }
+    Ok(())
+}
+
 /// Runs a statement without rows and returns the number of rows it changed.
-pub(crate) fn execute(connection: &Connection, query: &SqlQuery) -> Result<u64, QueryError> {
+fn execute(connection: &Connection, query: &SqlQuery) -> Result<u64, QueryError> {
+    prepare_functions(connection, query)?;
     let mut statement = connection.prepare_cached(&query.sql).map_err(QueryError::database)?;
     let changed = statement.execute(rusqlite::params_from_iter(query.params.iter().map(Param))).map_err(QueryError::database)?;
     Ok(changed as u64)
 }
 
 fn fetch(connection: &Connection, query: &SqlQuery) -> Result<Vec<Vec<Value>>, QueryError> {
+    prepare_functions(connection, query)?;
     let mut statement = connection.prepare_cached(&query.sql).map_err(QueryError::database)?;
     let width = statement.column_count();
     let params = rusqlite::params_from_iter(query.params.iter().map(Param));
@@ -92,7 +103,7 @@ mod shared {
 
     use rusqlite::Connection;
 
-    use super::{Param, execute, fetch};
+    use super::{execute, fetch};
     use crate::query::shared::Sealed;
     use crate::query::{Batch, Executor, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
 
@@ -111,8 +122,25 @@ mod shared {
         }
     }
 
+    /// Ends the savepoint `name`, keeping what it wrote when `keep` is set. When the release
+    /// fails, as it does for a deferred foreign key that is not satisfied, the savepoint is
+    /// rolled back instead, so that no transaction stays open.
+    fn end_savepoint(connection: &Connection, name: &str, keep: bool) -> Result<(), QueryError> {
+        if keep {
+            match connection.execute_batch(&format!("RELEASE {name}")) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let _ = connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+                    return Err(QueryError::database(error));
+                }
+            }
+        }
+        connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}")).map_err(QueryError::database)
+    }
+
     impl SharedConnection<Connection> {
-        /// Opens the SQLite database at `path` and shares the connection.
+        /// Opens the SQLite database at `path`, creating it when it is missing, and shares
+        /// the connection.
         ///
         /// ```ignore
         /// let conn = SharedConnection::open("app.db")?;
@@ -123,7 +151,7 @@ mod shared {
         }
 
         /// Locks the connection for direct use, such as creating tables. Queries on the
-        /// connection wait until the guard is dropped.
+        /// connection wait until the guard is dropped, so do not run one while holding it.
         ///
         /// ```ignore
         /// conn.lock().execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?;
@@ -136,12 +164,12 @@ mod shared {
         /// connection until it ends, like `Database.BeginTransaction()`.
         ///
         /// ```ignore
-        /// let transaction = conn.begin()?;
+        /// let transaction = conn.begin_transaction()?;
         /// db.user.add(&user);
         /// conn.save_changes()?;
         /// transaction.commit()?;
         /// ```
-        pub fn begin(&self) -> Result<SharedTransaction<Connection>, QueryError> {
+        pub fn begin_transaction(&self) -> Result<SharedTransaction<Connection>, QueryError> {
             self.lock().execute_batch("BEGIN").map_err(QueryError::database)?;
             Ok(SharedTransaction::new(self.clone()))
         }
@@ -156,34 +184,26 @@ mod shared {
         /// let rows = conn.save_changes()?;
         /// ```
         pub fn save_changes(&self) -> Result<usize, QueryError> {
-            let changes = self.pending_changes();
-            if changes.is_empty() {
+            let connection = self.lock();
+            let snapshot = self.snapshot();
+            if snapshot.changes.is_empty() {
                 return Ok(0);
             }
-            let connection = self.lock();
             connection.execute_batch("SAVEPOINT linqrs_save_changes").map_err(QueryError::database)?;
-            let written = changes.iter().try_fold(0, |written, change| {
+            let written = snapshot.changes.iter().try_fold(0, |written, change| {
                 let query = change.to_sql(&Sqlite);
-                let mut statement = connection.prepare_cached(&query.sql).map_err(QueryError::database)?;
-                let changed = statement.execute(rusqlite::params_from_iter(query.params.iter().map(Param))).map_err(QueryError::database)?;
+                let changed = execute(&connection, &query)?;
                 if changed == 0 && change.needs_row() {
                     return Err(QueryError::RowNotFound { sql: query.sql });
                 }
-                Ok(written + changed)
+                Ok(written + changed as usize)
             });
-            let end = if written.is_ok() {
-                "RELEASE linqrs_save_changes"
-            } else {
-                "ROLLBACK TO linqrs_save_changes; RELEASE linqrs_save_changes"
-            };
-            connection.execute_batch(end).map_err(QueryError::database)?;
+            end_savepoint(&connection, "linqrs_save_changes", written.is_ok())?;
             let written = written?;
-            self.mark_saved(changes.len());
+            self.take_saved(&snapshot);
             Ok(written)
         }
-    }
 
-    impl SharedConnection<Connection> {
         /// Runs several queries together and returns their results, in order. They run
         /// under one lock and in one savepoint, so they all see the same state of the
         /// database and no other query on the connection runs between them.
@@ -200,7 +220,7 @@ mod shared {
             let connection = self.lock();
             connection.execute_batch("SAVEPOINT linqrs_batch").map_err(QueryError::database)?;
             let results: Result<Vec<_>, _> = queries.iter().map(|query| fetch(&connection, query)).collect();
-            connection.execute_batch("RELEASE linqrs_batch").map_err(QueryError::database)?;
+            end_savepoint(&connection, "linqrs_batch", true)?;
             batch.batch_decode(results?)
         }
     }
@@ -222,24 +242,30 @@ mod shared {
     }
 
     impl SharedTransaction<Connection> {
-        /// Commits the transaction.
+        /// Commits the transaction, like `Commit`. When the commit fails, the transaction
+        /// is rolled back.
         ///
         /// ```ignore
         /// transaction.commit()?;
         /// ```
         pub fn commit(mut self) -> Result<(), QueryError> {
+            // The lock is released before `self` drops, which rolls back after a failed commit.
+            let committed = self.connection().lock().execute_batch("COMMIT");
+            committed.map_err(QueryError::database)?;
             self.finish();
-            self.connection().lock().execute_batch("COMMIT").map_err(QueryError::database)
+            Ok(())
         }
 
-        /// Rolls the transaction back, as dropping it does.
+        /// Rolls the transaction back, like `Rollback`, as dropping it does.
         ///
         /// ```ignore
         /// transaction.rollback()?;
         /// ```
         pub fn rollback(mut self) -> Result<(), QueryError> {
+            let rolled_back = self.connection().lock().execute_batch("ROLLBACK");
+            rolled_back.map_err(QueryError::database)?;
             self.finish();
-            self.connection().lock().execute_batch("ROLLBACK").map_err(QueryError::database)
+            Ok(())
         }
     }
 }

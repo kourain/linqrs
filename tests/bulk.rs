@@ -93,7 +93,7 @@ fn execute_delete_and_update_on_bound_tables() {
 fn bulk_changes_run_inside_a_transaction() {
     let conn = SharedConnection::new(connection());
     let user: Table<User, SharedConnection<rusqlite::Connection>> = Table::from_source(conn.clone());
-    let transaction = conn.begin().unwrap();
+    let transaction = conn.begin_transaction().unwrap();
     assert_eq!(user.execute_delete().unwrap(), 5);
     assert_eq!(user.count().execute().unwrap(), 0);
     transaction.rollback().unwrap();
@@ -157,10 +157,10 @@ async fn bulk_changes_and_batches_on_a_shared_connection() {
     let user: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
     let order: Table<Order, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
 
-    let transaction = conn.begin().await.unwrap();
+    let transaction = conn.begin_transaction_async().await.unwrap();
     assert_eq!(query!(order.where_(|o| o.total < 10.0)).execute_delete_async().await.unwrap(), 2);
     assert_eq!(query!(user.execute_update_async(|u| u.age.set(u.age + 1))).await.unwrap(), 5);
-    transaction.commit().await.unwrap();
+    transaction.commit_async().await.unwrap();
 
     let (count, ages, oldest) = conn
         .batch_async((order.count(), query!(user.order_by(|u| u.id).select(|u| u.age)), query!(user.select(|u| u.name).max_by(|u| u.age))))

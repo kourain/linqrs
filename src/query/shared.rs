@@ -28,6 +28,13 @@ pub trait SharedDriver: sealed::Sealed + Sized {
     /// Ends a transaction that was dropped without `commit` or `rollback`.
     #[doc(hidden)]
     fn abandon_transaction(shared: &SharedConnection<Self>);
+
+    /// Gives the connection up when the last clone is dropped. `dirty` is set when a
+    /// transaction or savepoint may still be open on it.
+    #[doc(hidden)]
+    fn release(cell: &mut Self::Cell, dirty: bool) {
+        let _ = (cell, dirty);
+    }
 }
 
 pub(crate) use sealed::Sealed;
@@ -36,13 +43,17 @@ pub(crate) use sealed::Sealed;
 /// Entity Framework `DbContext`. Clones share the connection, its transaction and its
 /// pending changes.
 ///
-/// Queries on it run one at a time. A transaction started with `begin` covers every query
-/// and `save_changes` on the connection until it ends, from any clone, as a transaction of a
-/// `DbContext` does.
+/// Queries on it run one at a time. A transaction started with `begin_transaction` covers
+/// every query and `save_changes` on the connection until it ends, from any clone, as a
+/// transaction of a `DbContext` does.
 ///
 /// `add`, `update` and `remove` on a table queue a [`Change`]; `save_changes` or
 /// `save_changes_async` writes the queued changes in one savepoint, so that they are all
 /// written or none is.
+///
+/// An async operation that is cancelled, by a timeout or a closed request, leaves nothing
+/// open: the next use of the connection rolls back what it started, and a connection taken
+/// from a pool is closed instead of going back to the pool while a transaction may be open.
 ///
 /// ```ignore
 /// let conn = SharedConnection::connect("sqlite:app.db").await?;
@@ -57,11 +68,39 @@ pub struct SharedConnection<C: SharedDriver> {
 
 struct Inner<C: SharedDriver> {
     connection: C::Cell,
-    changes: Mutex<Vec<Change>>,
+    pending: Mutex<Pending>,
+    /// Statements to run before the next use of the connection: the rollbacks of the
+    /// transactions and savepoints of async operations that were cancelled, since `Drop`
+    /// cannot wait for the database.
     #[cfg(feature = "db-sqlite-async")]
-    /// Set when an async transaction was dropped: the next use of the connection rolls it
-    /// back, since `Drop` cannot wait for the database.
-    rollback_pending: AtomicBool,
+    deferred: Mutex<Vec<&'static str>>,
+    /// Whether a transaction from `begin_transaction_async` may be open.
+    #[cfg(feature = "db-sqlite-async")]
+    transaction_open: AtomicBool,
+}
+
+/// The changes waiting for `save_changes`. `generation` changes when they are discarded, so
+/// that a save that ran meanwhile does not remove changes queued after the discard.
+#[derive(Default)]
+struct Pending {
+    changes: Vec<Change>,
+    generation: u64,
+}
+
+/// The changes a save is about to write, and the queue they came from.
+pub(crate) struct Snapshot {
+    pub(crate) changes: Vec<Change>,
+    generation: u64,
+}
+
+impl<C: SharedDriver> Drop for Inner<C> {
+    fn drop(&mut self) {
+        #[cfg(feature = "db-sqlite-async")]
+        let dirty = self.transaction_open.load(Ordering::SeqCst) || !self.deferred.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty();
+        #[cfg(not(feature = "db-sqlite-async"))]
+        let dirty = false;
+        C::release(&mut self.connection, dirty);
+    }
 }
 
 impl<C: SharedDriver> SharedConnection<C> {
@@ -80,9 +119,11 @@ impl<C: SharedDriver> SharedConnection<C> {
         SharedConnection {
             inner: Arc::new(Inner {
                 connection,
-                changes: Mutex::new(Vec::new()),
+                pending: Mutex::new(Pending::default()),
                 #[cfg(feature = "db-sqlite-async")]
-                rollback_pending: AtomicBool::new(false),
+                deferred: Mutex::new(Vec::new()),
+                #[cfg(feature = "db-sqlite-async")]
+                transaction_open: AtomicBool::new(false),
             }),
         }
     }
@@ -91,18 +132,33 @@ impl<C: SharedDriver> SharedConnection<C> {
         &self.inner.connection
     }
 
+    /// Runs `statements` before the next use of the connection.
     #[cfg(feature = "db-sqlite-async")]
-    pub(crate) fn set_rollback_pending(&self) {
-        self.inner.rollback_pending.store(true, Ordering::SeqCst);
+    pub(crate) fn defer(&self, statements: &[&'static str]) {
+        lock(&self.inner.deferred).extend_from_slice(statements);
+    }
+
+    /// The statements waiting to run before the next use of the connection.
+    #[cfg(feature = "db-sqlite-async")]
+    pub(crate) fn deferred(&self) -> Vec<&'static str> {
+        lock(&self.inner.deferred).clone()
+    }
+
+    /// Removes the first `count` deferred statements, which have run.
+    #[cfg(feature = "db-sqlite-async")]
+    pub(crate) fn ran_deferred(&self, count: usize) {
+        let mut deferred = lock(&self.inner.deferred);
+        let count = count.min(deferred.len());
+        deferred.drain(..count);
     }
 
     #[cfg(feature = "db-sqlite-async")]
-    pub(crate) fn take_rollback_pending(&self) -> bool {
-        self.inner.rollback_pending.swap(false, Ordering::SeqCst)
+    pub(crate) fn set_transaction_open(&self, open: bool) {
+        self.inner.transaction_open.store(open, Ordering::SeqCst);
     }
 
-    fn changes(&self) -> MutexGuard<'_, Vec<Change>> {
-        self.inner.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn pending(&self) -> MutexGuard<'_, Pending> {
+        lock(&self.inner.pending)
     }
 
     /// Queues `change` for the next `save_changes`. Tables call it from `add`, `update` and
@@ -113,7 +169,7 @@ impl<C: SharedDriver> SharedConnection<C> {
     /// assert!(conn.has_changes());
     /// ```
     pub fn queue(&self, change: Change) {
-        self.changes().push(change);
+        self.pending().changes.push(change);
     }
 
     /// The changes waiting for `save_changes`, in the order they were queued.
@@ -124,7 +180,7 @@ impl<C: SharedDriver> SharedConnection<C> {
     /// }
     /// ```
     pub fn pending_changes(&self) -> Vec<Change> {
-        self.changes().clone()
+        self.pending().changes.clone()
     }
 
     /// Whether changes are waiting for `save_changes`, like `ChangeTracker.HasChanges()`.
@@ -134,7 +190,7 @@ impl<C: SharedDriver> SharedConnection<C> {
     /// assert!(conn.has_changes());
     /// ```
     pub fn has_changes(&self) -> bool {
-        !self.changes().is_empty()
+        !self.pending().changes.is_empty()
     }
 
     /// Drops the changes waiting for `save_changes`, like `ChangeTracker.Clear()`.
@@ -144,16 +200,45 @@ impl<C: SharedDriver> SharedConnection<C> {
     /// assert!(!conn.has_changes());
     /// ```
     pub fn discard_changes(&self) {
-        self.changes().clear();
+        let mut pending = self.pending();
+        pending.changes.clear();
+        pending.generation += 1;
     }
 
-    /// Removes the first `count` changes, which `save_changes` wrote. Changes queued while
-    /// it ran stay queued.
-    pub(crate) fn mark_saved(&self, count: usize) {
-        let mut changes = self.changes();
-        let count = count.min(changes.len());
-        changes.drain(..count);
+    /// The changes to write. A save takes it while it holds the connection, so that two
+    /// saves never write the same change.
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        let pending = self.pending();
+        Snapshot {
+            changes: pending.changes.clone(),
+            generation: pending.generation,
+        }
     }
+
+    /// Removes the changes of `snapshot` from the queue, once they are written. Changes
+    /// queued meanwhile stay queued.
+    pub(crate) fn take_saved(&self, snapshot: &Snapshot) {
+        let mut pending = self.pending();
+        if pending.generation == snapshot.generation {
+            let count = snapshot.changes.len().min(pending.changes.len());
+            pending.changes.drain(..count);
+        }
+    }
+
+    /// Puts the changes of `snapshot` back in front of the queue, when writing them failed
+    /// after [`take_saved`](Self::take_saved).
+    #[cfg(feature = "db-sqlite-async")]
+    pub(crate) fn restore(&self, snapshot: &Snapshot) {
+        let mut pending = self.pending();
+        if pending.generation == snapshot.generation {
+            pending.changes.splice(0..0, snapshot.changes.iter().cloned());
+        }
+    }
+}
+
+/// Locks `mutex`, also after a panic in another thread: the data it guards stays valid.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl<C: SharedDriver> Clone for SharedConnection<C> {
@@ -164,7 +249,7 @@ impl<C: SharedDriver> Clone for SharedConnection<C> {
 
 impl<C: SharedDriver> fmt::Debug for SharedConnection<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SharedConnection").field("pending_changes", &self.changes().len()).finish_non_exhaustive()
+        f.debug_struct("SharedConnection").field("pending_changes", &self.pending().changes.len()).finish_non_exhaustive()
     }
 }
 
@@ -182,9 +267,10 @@ impl<C: SharedDriver> super::ChangeQueue for SharedConnection<C> {
     }
 }
 
-/// A transaction on a [`SharedConnection`], from `begin`. It covers every query and
-/// `save_changes` on the connection until `commit` or `rollback`. Dropping it without either
-/// rolls it back.
+/// A transaction on a [`SharedConnection`], from `begin_transaction`. It covers every query
+/// and `save_changes` on the connection until `commit` or `rollback`. Dropping it without
+/// either rolls it back, and so does a `commit` that fails, as disposing an uncommitted
+/// `IDbContextTransaction` does.
 #[must_use = "a transaction is rolled back when it is dropped without `commit`"]
 pub struct SharedTransaction<C: SharedDriver> {
     connection: SharedConnection<C>,
@@ -201,7 +287,7 @@ impl<C: SharedDriver> SharedTransaction<C> {
         &self.connection
     }
 
-    /// Marks the transaction as ended by `commit` or `rollback`.
+    /// Marks the transaction as ended, so that dropping it rolls nothing back.
     pub(crate) fn finish(&mut self) {
         self.finished = true;
     }

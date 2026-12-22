@@ -1,7 +1,7 @@
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote, quote_spanned};
 use syn::spanned::Spanned;
-use syn::visit_mut::VisitMut;
+use syn::visit_mut::{self, VisitMut};
 use syn::punctuated::Punctuated;
 use syn::{BinOp, Expr, ExprClosure, ExprMethodCall, Pat, Stmt, Token, UnOp};
 
@@ -70,14 +70,26 @@ fn update_closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
     }) {
         return Err(error);
     }
-    // The statements of a block body go into the new closure as they are, and a single
-    // expression, such as a chain of `set` calls, becomes a statement.
-    let statements = match &body {
+    // The statements of a block body go into the new closure, which returns the setter
+    // itself: a tail expression becomes a statement, and a tail that is only the setter is
+    // dropped. A body that is one expression, such as a chain of `set` calls, becomes a
+    // statement.
+    let is_setter = |expr: &Expr| matches!(expr, Expr::Path(path) if path.qself.is_none() && path.path.is_ident(&setter));
+    let statements = match body {
         Expr::Block(block) if block.label.is_none() && block.attrs.is_empty() => {
-            let stmts = &block.block.stmts;
+            let mut stmts = block.block.stmts;
+            match stmts.last_mut() {
+                Some(Stmt::Expr(tail, None)) if is_setter(tail) => {
+                    stmts.pop();
+                }
+                Some(Stmt::Expr(_, semi @ None)) => *semi = Some(Default::default()),
+                Some(Stmt::Macro(call)) if call.semi_token.is_none() => call.semi_token = Some(Default::default()),
+                _ => {}
+            }
             quote!(#(#stmts)*)
         }
-        _ => quote!(#body;),
+        body if is_setter(&body) => quote!(),
+        body => quote!(#body;),
     };
     let capture = &closure.capture;
     Ok(quote_spanned!(closure.span()=> #capture |#pattern| {
@@ -96,6 +108,11 @@ struct SetterRewriter<'a> {
 }
 
 impl SetterRewriter<'_> {
+    /// Whether `expr` is a call of `set` on the setter.
+    fn is_set_call(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::MethodCall(call) if call.method == "set" && self.is_setter(&call.receiver))
+    }
+
     /// Whether `expr` is the setter, or a call of `set` on it, as in `s.set(a, 1).set(b, 2)`.
     fn is_setter(&self, expr: &Expr) -> bool {
         match expr {
@@ -108,6 +125,26 @@ impl SetterRewriter<'_> {
 }
 
 impl VisitMut for SetterRewriter<'_> {
+    // A `set` call that ends a block, as in `if c { s.set(u.age, 1) }`, would make the block
+    // return the setter: it becomes a statement, as it is in C#.
+    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+        visit_mut::visit_block_mut(self, block);
+        if let Some(Stmt::Expr(tail, semi @ None)) = block.stmts.last_mut()
+            && self.is_set_call(tail)
+        {
+            *semi = Some(Default::default());
+        }
+    }
+
+    // Likewise for a `match` arm such as `Mode::Reset => s.set(u.age, 0),`.
+    fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
+        visit_mut::visit_arm_mut(self, arm);
+        if self.is_set_call(&arm.body) {
+            let body = &arm.body;
+            *arm.body = syn::parse_quote!({ #body; });
+        }
+    }
+
     fn visit_expr_method_call_mut(&mut self, call: &mut ExprMethodCall) {
         self.visit_expr_mut(&mut call.receiver);
         if call.method != "set" || !self.is_setter(&call.receiver) {

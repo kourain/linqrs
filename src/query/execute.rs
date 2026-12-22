@@ -143,7 +143,8 @@ impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
 
     /// The `UPDATE` that [`execute_update_on`](Self::execute_update_on) runs, like
     /// `ToQueryString` for `ExecuteUpdate`. It panics as
-    /// [`to_delete_sql`](Self::to_delete_sql) does, and when `setters` sets nothing.
+    /// [`to_delete_sql`](Self::to_delete_sql) does, and when `setters` sets nothing, for which
+    /// `execute_update` returns [`QueryError::NothingToUpdate`] instead.
     ///
     /// ```ignore
     /// let sql = query!(User::query().where_(|u| u.id == 2).to_update_sql(&Sqlite, |u| u.age.set(u.age + 1)));
@@ -155,8 +156,22 @@ impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
         A: Assignments,
         F: FnOnce(&E::Columns) -> A,
     {
+        self.update_query(dialect, setters).expect("execute_update needs at least one `set`")
+    }
+
+    /// The `UPDATE`, or [`QueryError::NothingToUpdate`] when `setters` sets nothing, which
+    /// setters written with `if` can do at run time.
+    pub(crate) fn update_query<D, A, F>(&self, dialect: &D, setters: F) -> Result<SqlQuery, QueryError>
+    where
+        D: Dialect + ?Sized,
+        A: Assignments,
+        F: FnOnce(&E::Columns) -> A,
+    {
         let assignments = setters(&E::columns()).into_assignments();
-        sql::update(dialect, E::TABLE, &Self::key(), self.model(), &assignments)
+        if assignments.is_empty() {
+            return Err(QueryError::NothingToUpdate);
+        }
+        Ok(sql::update(dialect, E::TABLE, &Self::key(), self.model(), &assignments))
     }
 
     /// Deletes the rows the query selects on `executor` at once, without loading them, and
@@ -194,7 +209,7 @@ impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
         A: Assignments,
         F: FnOnce(&E::Columns) -> A,
     {
-        let query = self.to_update_sql(executor.dialect(), setters);
+        let query = self.update_query(executor.dialect(), setters)?;
         executor.execute_non_query(&query).map(rows)
     }
 
@@ -210,8 +225,8 @@ impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
         A: Assignments,
         F: FnOnce(&E::Columns) -> A,
     {
-        let query = self.to_update_sql(executor.dialect(), setters);
-        async move { executor.execute_non_query(query).await.map(rows) }
+        let query = self.update_query(executor.dialect(), setters);
+        async move { executor.execute_non_query(query?).await.map(rows) }
     }
 }
 

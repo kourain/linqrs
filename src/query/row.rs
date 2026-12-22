@@ -34,6 +34,9 @@ pub enum QueryError {
         /// The statement that changed no row.
         sql: String,
     },
+    /// `execute_update` was given no column to set, which setters written with `if` can do.
+    /// Nothing was run.
+    NothingToUpdate,
     /// The database or its driver reported an error.
     Database(Box<dyn Error + Send + Sync>),
 }
@@ -60,6 +63,7 @@ impl fmt::Display for QueryError {
             QueryError::Conversion { column, expected, found } => write!(f, "column {column}: cannot read {found:?} as `{expected}`"),
             QueryError::MissingColumn { column } => write!(f, "the row has no column {column}"),
             QueryError::RowNotFound { sql } => write!(f, "no row was changed by `{sql}`"),
+            QueryError::NothingToUpdate => f.write_str("execute_update sets no column"),
             QueryError::Database(error) => write!(f, "database error: {error}"),
         }
     }
@@ -198,8 +202,9 @@ impl FromValue for bool {
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
             Value::Bool(flag) => Ok(flag),
-            Value::Int(0) => Ok(false),
-            Value::Int(1) => Ok(true),
+            // SQLite stores booleans as integers: any other than 0 is true, as
+            // Microsoft.Data.Sqlite reads them.
+            Value::Int(number) => Ok(number != 0),
             other => Err(other),
         }
     }

@@ -123,7 +123,7 @@ fn a_failed_save_writes_nothing_and_keeps_the_changes() {
 #[test]
 fn transactions_cover_every_table() {
     let db = Db::open();
-    let transaction = db.conn.begin().unwrap();
+    let transaction = db.conn.begin_transaction().unwrap();
     db.user.add(&user(0, "Finn", 30));
     db.order.remove(&query!(db.order.where_(|o| o.id == 1)).first().execute().unwrap());
     db.conn.save_changes().unwrap();
@@ -133,7 +133,7 @@ fn transactions_cover_every_table() {
     assert_eq!(db.user.count().execute().unwrap(), 5);
     assert_eq!(db.order.count().execute().unwrap(), 4);
 
-    let transaction = db.conn.begin().unwrap();
+    let transaction = db.conn.begin_transaction().unwrap();
     db.user.add(&user(0, "Finn", 30));
     db.conn.save_changes().unwrap();
     transaction.commit().unwrap();
@@ -141,7 +141,7 @@ fn transactions_cover_every_table() {
 
     // Dropping a transaction without `commit` rolls it back.
     {
-        let _transaction = db.conn.begin().unwrap();
+        let _transaction = db.conn.begin_transaction().unwrap();
         db.user.add(&user(0, "Gwen", 30));
         db.conn.save_changes().unwrap();
     }
@@ -202,28 +202,28 @@ async fn a_failed_async_save_writes_nothing() {
 #[tokio::test]
 async fn async_transactions() {
     let db = AsyncDb::open().await;
-    let transaction = db.conn.begin().await.unwrap();
+    let transaction = db.conn.begin_transaction_async().await.unwrap();
     db.user.add(&user(0, "Finn", 30));
     db.conn.save_changes_async().await.unwrap();
     assert_eq!(db.user.count_async().await.unwrap(), 6);
-    transaction.rollback().await.unwrap();
+    transaction.rollback_async().await.unwrap();
     assert_eq!(db.user.count_async().await.unwrap(), 5);
 
-    let transaction = db.conn.begin().await.unwrap();
+    let transaction = db.conn.begin_transaction_async().await.unwrap();
     db.user.add(&user(0, "Finn", 30));
     db.conn.save_changes_async().await.unwrap();
-    transaction.commit().await.unwrap();
+    transaction.commit_async().await.unwrap();
     assert_eq!(db.user.count_async().await.unwrap(), 6);
 
     // A dropped transaction is rolled back on the next use of the connection.
-    let transaction = db.conn.begin().await.unwrap();
+    let transaction = db.conn.begin_transaction_async().await.unwrap();
     db.user.add(&user(0, "Gwen", 30));
     db.conn.save_changes_async().await.unwrap();
     drop(transaction);
     assert_eq!(db.user.count_async().await.unwrap(), 6);
     // A new transaction can start after it.
-    let transaction = db.conn.begin().await.unwrap();
-    transaction.commit().await.unwrap();
+    let transaction = db.conn.begin_transaction_async().await.unwrap();
+    transaction.commit_async().await.unwrap();
 }
 
 #[tokio::test]

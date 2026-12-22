@@ -5,6 +5,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::row::read_rows;
 use super::{Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, Ordered, QueryError, QuerySource, Queryable, Scalar, SqlQuery, SqlValue, Unordered};
 
 /// A query over the whole table of `E` that runs on `S`, like `DbSet<E>`. It is a
@@ -131,13 +132,15 @@ where
     /// ```ignore
     /// let count = query!(db.user.where_(|u| u.age >= 18)).count().execute_async().await?;
     /// ```
-    pub async fn execute_async(&self) -> Result<T, QueryError> {
-        self.execute_on_async(self.source().target()).await
-    }
-
-    /// Runs the query and gives up the `Scalar`, so that the future borrows nothing.
-    async fn run(self) -> Result<T, QueryError> {
-        self.execute_async().await
+    pub fn execute_async(&self) -> impl Future<Output = Result<T, QueryError>> + use<T, S> {
+        let query = self.to_sql(AsyncExecutor::dialect(&self.source().target()));
+        // The future owns a copy of the query and its source, so that it borrows nothing and
+        // can be spawned.
+        let scalar = self.clone();
+        async move {
+            let rows = scalar.source().target().fetch(query).await?;
+            scalar.decode(rows)
+        }
     }
 }
 
@@ -153,8 +156,10 @@ where
     /// ```ignore
     /// let adults = query!(db.user.where_(|u| u.age >= 18).order_by(|u| u.name)).to_list_async().await?;
     /// ```
-    pub async fn to_list_async(&self) -> Result<Vec<R>, QueryError> {
-        self.to_list_on_async(self.source().target()).await
+    pub fn to_list_async(&self) -> impl Future<Output = Result<Vec<R>, QueryError>> + use<E, R, O, S> {
+        let query = self.to_sql(AsyncExecutor::dialect(&self.source().target()));
+        let source = self.source().clone();
+        async move { read_rows(source.target().fetch(query).await?) }
     }
 
     /// The first row, like `FirstAsync`. No row is [`QueryError::NoElements`].
@@ -163,7 +168,7 @@ where
     /// let user = query!(db.user.where_(|m| m.id == 1)).first_async().await?;
     /// ```
     pub fn first_async(&self) -> impl Future<Output = Result<R, QueryError>> + use<E, R, O, S> {
-        self.first().run()
+        self.first().execute_async()
     }
 
     /// The first row or `None`, like `FirstOrDefaultAsync`.
@@ -172,7 +177,7 @@ where
     /// let user: Option<User> = query!(db.user.where_(|m| m.id == 9)).first_or_default_async().await?;
     /// ```
     pub fn first_or_default_async(&self) -> impl Future<Output = Result<Option<R>, QueryError>> + use<E, R, O, S> {
-        self.first_or_default().run()
+        self.first_or_default().execute_async()
     }
 
     /// The only row, like `SingleAsync`. No row is [`QueryError::NoElements`] and a second
@@ -182,7 +187,7 @@ where
     /// let user = query!(db.user.where_(|m| m.email == "eve@example.com")).single_async().await?;
     /// ```
     pub fn single_async(&self) -> impl Future<Output = Result<R, QueryError>> + use<E, R, O, S> {
-        self.single().run()
+        self.single().execute_async()
     }
 
     /// The only row or `None`, like `SingleOrDefaultAsync`. A second row is
@@ -192,7 +197,7 @@ where
     /// let user = query!(db.user.where_(|m| m.id == 9)).single_or_default_async().await?;
     /// ```
     pub fn single_or_default_async(&self) -> impl Future<Output = Result<Option<R>, QueryError>> + use<E, R, O, S> {
-        self.single_or_default().run()
+        self.single_or_default().execute_async()
     }
 
     /// The row at `index`, like `ElementAtAsync`. A missing row is [`QueryError::NoElements`].
@@ -201,7 +206,7 @@ where
     /// let third = query!(db.user.order_by(|m| m.id)).element_at_async(2).await?;
     /// ```
     pub fn element_at_async(&self, index: u64) -> impl Future<Output = Result<R, QueryError>> + use<E, R, O, S> {
-        self.element_at(index).run()
+        self.element_at(index).execute_async()
     }
 
     /// The row at `index` or `None`, like `ElementAtOrDefaultAsync`.
@@ -210,7 +215,7 @@ where
     /// let tenth = query!(db.user.order_by(|m| m.id)).element_at_or_default_async(9).await?;
     /// ```
     pub fn element_at_or_default_async(&self, index: u64) -> impl Future<Output = Result<Option<R>, QueryError>> + use<E, R, O, S> {
-        self.element_at_or_default(index).run()
+        self.element_at_or_default(index).execute_async()
     }
 
     /// The row with the smallest key, or `None`, like `MinByAsync`.
@@ -222,7 +227,7 @@ where
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.min_by(key_selector).run()
+        self.min_by(key_selector).execute_async()
     }
 
     /// The row with the largest key, or `None`, like `MaxByAsync`.
@@ -234,7 +239,7 @@ where
     where
         F: FnOnce(&E::Columns) -> Expr<K>,
     {
-        self.max_by(key_selector).run()
+        self.max_by(key_selector).execute_async()
     }
 
     /// The number of rows, like `CountAsync`.
@@ -243,7 +248,7 @@ where
     /// let adults = query!(db.user.where_(|m| m.age >= 18)).count_async().await?;
     /// ```
     pub fn count_async(&self) -> impl Future<Output = Result<usize, QueryError>> + use<E, R, O, S> {
-        self.count().run()
+        self.count().execute_async()
     }
 
     /// The number of rows as an `i64`, like `LongCountAsync`.
@@ -252,7 +257,7 @@ where
     /// let rows = db.user.long_count_async().await?;
     /// ```
     pub fn long_count_async(&self) -> impl Future<Output = Result<i64, QueryError>> + use<E, R, O, S> {
-        self.long_count().run()
+        self.long_count().execute_async()
     }
 
     /// Whether any row exists, like `AnyAsync`.
@@ -261,7 +266,7 @@ where
     /// let has_seniors = query!(db.user.where_(|m| m.age > 60)).any_async().await?;
     /// ```
     pub fn any_async(&self) -> impl Future<Output = Result<bool, QueryError>> + use<E, R, O, S> {
-        self.any().run()
+        self.any().execute_async()
     }
 
     /// Whether every row satisfies `predicate`, like `AllAsync`.
@@ -273,7 +278,7 @@ where
     where
         F: FnOnce(&E::Columns) -> Expr<bool>,
     {
-        self.all(predicate).run()
+        self.all(predicate).execute_async()
     }
 
     /// Whether the query's only column contains `value`, like `ContainsAsync`.
@@ -285,7 +290,7 @@ where
     where
         V: SqlValue<R> + ?Sized,
     {
-        self.contains(value).run()
+        self.contains(value).execute_async()
     }
 
     /// The sum of `selector`, zero when there are no rows, like `SumAsync`.
@@ -298,7 +303,7 @@ where
         T: Default + SqlValue<T> + FromRow,
         F: FnOnce(&E::Columns) -> Expr<T>,
     {
-        self.sum(selector).run()
+        self.sum(selector).execute_async()
     }
 
     /// The smallest value of `selector`, `None` when there are no rows, like `MinAsync`.
@@ -311,7 +316,7 @@ where
         T: FromRow,
         F: FnOnce(&E::Columns) -> Expr<T>,
     {
-        self.min(selector).run()
+        self.min(selector).execute_async()
     }
 
     /// The largest value of `selector`, `None` when there are no rows, like `MaxAsync`.
@@ -324,7 +329,7 @@ where
         T: FromRow,
         F: FnOnce(&E::Columns) -> Expr<T>,
     {
-        self.max(selector).run()
+        self.max(selector).execute_async()
     }
 
     /// The mean of `selector`, `None` when there are no rows, like `AverageAsync`.
@@ -336,7 +341,7 @@ where
     where
         F: FnOnce(&E::Columns) -> Expr<T>,
     {
-        self.average(selector).run()
+        self.average(selector).execute_async()
     }
 }
 
@@ -354,7 +359,7 @@ where
     /// let oldest = query!(db.user.order_by(|m| m.age)).last_async().await?;
     /// ```
     pub fn last_async(&self) -> impl Future<Output = Result<R, QueryError>> + use<E, R, S> {
-        self.last().run()
+        self.last().execute_async()
     }
 
     /// The last row in the query's order or `None`, like `LastOrDefaultAsync`.
@@ -363,7 +368,7 @@ where
     /// let newest = query!(db.user.order_by(|m| m.id)).last_or_default_async().await?;
     /// ```
     pub fn last_or_default_async(&self) -> impl Future<Output = Result<Option<R>, QueryError>> + use<E, R, S> {
-        self.last_or_default().run()
+        self.last_or_default().execute_async()
     }
 }
 
@@ -522,8 +527,9 @@ where
         A: Assignments,
         F: FnOnce(&E::Columns) -> A,
     {
-        let query = self.to_update_sql(AsyncExecutor::dialect(&self.source().target()), setters);
-        run_non_query(self.source().clone(), query)
+        let query = self.update_query(AsyncExecutor::dialect(&self.source().target()), setters);
+        let source = self.source().clone();
+        async move { run_non_query(source, query?).await }
     }
 }
 
