@@ -5,7 +5,7 @@ use sea_query::{
 };
 
 use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, Node};
-use super::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value};
+use super::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value, semantics};
 
 /// Translates queries into [`sea_query::SelectStatement`]. Build the statement with any
 /// sea-query backend, such as `PostgresQueryBuilder`, or hand it to SeaORM or
@@ -47,9 +47,25 @@ impl Translator for SeaQuery {
                 over(&mut query, model, &mut aliases);
                 query
             }
-            Statement::Contains { model, value: candidate } => {
+            Statement::Contains { model, value: Value::Null } => {
+                // `NULL IN (...)` is never true, while set operators take `NULL` for a value.
+                let mut null = Query::select();
+                null.expr(value(&Value::Null));
+                let mut rows = operand(model, &mut aliases);
+                rows.union(UnionType::Intersect, null);
                 let mut query = Query::select();
-                query.expr(value(candidate).in_subquery(select(model, &mut aliases)));
+                query.expr(SeaExpr::exists(rows));
+                query
+            }
+            Statement::Contains { model, value: candidate } => {
+                let found = value(candidate).in_subquery(select(model, &mut aliases));
+                let mut query = Query::select();
+                if semantics::selects_null(model) {
+                    // `IN` is `NULL` when it finds no equal value among some that are `NULL`.
+                    query.expr(Func::coalesce([found, value(&Value::Bool(false))]));
+                } else {
+                    query.expr(found);
+                }
                 query
             }
         }
@@ -284,9 +300,8 @@ fn aggregate(function: AggregateFunction, argument: Option<&Node>) -> SeaExpr {
 
 fn expr(node: &Node) -> SeaExpr {
     match node {
-        Node::Column { table: None, name } => SeaExpr::col(Alias::new(*name)),
-        Node::Column { table: Some(table), name } => SeaExpr::col((join_alias(*table), Alias::new(*name))),
-        Node::Typed { operand, .. } => expr(operand),
+        Node::Column { table: None, name, .. } => SeaExpr::col(Alias::new(*name)),
+        Node::Column { table: Some(table), name, .. } => SeaExpr::col((join_alias(*table), Alias::new(*name))),
         Node::Value(literal) => value(literal),
         Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if **null == Node::Value(Value::Null) => {
             if *op == BinaryOp::Eq { expr(operand).is_null() } else { expr(operand).is_not_null() }

@@ -123,6 +123,8 @@ let sql = users.to_sql(&Postgres);
 
 Anything else that uses `u`, such as a cast or an unknown method, is a compile error that points at the expression.
 
+A comparison with a missing value is true or false, as in Rust and C#, and not unknown as in SQL. `u.email != Some("a")` and `!(u.email == Some("a"))` keep the users without an email, `![Some("a"), None].contains(&u.email)` leaves them out, and two missing values are equal. Like Entity Framework, the query adds the checks for `NULL` that this takes, `"email" <> ? OR "email" IS NULL`, and only for a column that can be `NULL`: an `Option`, or one on the side of an outer join that has no match. `<` and the other order comparisons with a missing value are false, as in C#; in Rust, `None` comes before every value.
+
 `Queryable` follows `System.Linq.Queryable` of .NET 10 as far as SQL can express it:
 
 | Category | Operators | SQL |
@@ -136,7 +138,7 @@ Anything else that uses `u`, such as a cast or an unknown method, is a compile e
 | Elements | `first`, `first_or_default`, `single`, `single_or_default`, `last`, `last_or_default`, `element_at`, `element_at_or_default`, `min_by`, `max_by` | `LIMIT 1`, `LIMIT 2`, `OFFSET n` |
 | Aggregation | `count`, `long_count`, `any`, `all`, `contains`, `sum`, `min`, `max`, `average` | `COUNT(*)`, `EXISTS`, `NOT EXISTS`, `IN`, `SUM`, `MIN`, `MAX`, `AVG` |
 
-A query only builds a statement until it is run (see [Running queries](#running-queries)). Operators that run a query in .NET, such as `first` or `count`, return a `Scalar` that renders the statement and decodes its result. Calling `where_`, `order_by` or `distinct` after `skip` or `take` wraps the paged query in a subquery, as LINQ semantics require, and so does `where_` after a group's `select`.
+A query only builds a statement until it is run (see [Running queries](#running-queries)). Operators that run a query in .NET, such as `first` or `count`, return a `Scalar` that renders the statement and decodes its result. Calling `where_`, `order_by` or `distinct` after `skip` or `take` wraps the paged query in a subquery, as LINQ semantics require, and so does `where_` after a group's `select`. The outer query repeats the order of the page, which a subquery loses, as Entity Framework does.
 
 After a join, closures receive both tables' columns as a tuple, and columns are qualified with the aliases `j0`, `j1` and so on. A group closure receives a `Group` with `key()`, `count()`, `long_count()`, `sum`, `min`, `max` and `average`:
 
@@ -171,10 +173,11 @@ Current limits:
 - `to_list` reads every row into memory before it returns; `as_stream` and `for_each` read one row at a time.
 - The macros expand to paths under `::linqrs`, so the crate must be used under that name.
 - `len()` counts characters in SQL but bytes in Rust. Whether `LIKE` is case-sensitive depends on the database and its collation.
-- After a subquery, outer clauses refer to columns by name, so a column that an inner `select` computed or dropped cannot be used.
+- Closures take the entity's columns, also after a `select`. After `distinct`, a group's `select` or a set operation, only the columns that the `select` before it chose are left: a query that uses another one panics when it is built, since SQLite would take the name for a string.
 - A joined query cannot be wrapped in a subquery, because the subquery would hide its table aliases: `where_`, `order_by`, `distinct`, `select` and `group_by` after `skip` or `take` panic on a join, and so does joining a join again after `select`, `distinct`, `skip`, `take` or `group_by`.
 - `right_join` needs SQLite 3.39 or later. `floor`, `ceil`, `sqrt`, `powi` and `powf` call SQLite's math functions, which the SQLite bundled with `rusqlite` and `sqlx` lacks: the executors of this crate define them on a connection before a statement that calls them. SQL from `to_sql` that runs elsewhere needs SQLite built with its math functions.
 - Dates and times need the `chrono` feature, GUIDs the `uuid` feature and decimals the `rust_decimal` feature.
+- MySQL has `INTERSECT` and `EXCEPT` from version 8.0.31, and `contains(&None)` on a query uses `INTERSECT`.
 - SQL for SQLite compares, sorts and calculates decimals and times with an offset with functions named `linqrs_...`, which the executors of this crate define on a connection. To run SQL from `to_sql` elsewhere, implement `Dialect` with `has_decimals` true, which compares them as the text they are. SQL from `SeaQuery` always does. An index on such a column is not used to compare or sort it.
 
 The same query through sea-query:

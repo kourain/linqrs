@@ -1,7 +1,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::{Value, ValueKind};
+use super::{FromRow, Value, ValueKind};
 
 /// The untyped expression tree that a [`Dialect`](super::Dialect) renders as SQL.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,14 +14,10 @@ pub enum Node {
         table: Option<u8>,
         /// The column's name in SQL.
         name: &'static str,
-    },
-    /// A column whose values compare as their `kind` says rather than as the text SQLite
-    /// stores, such as a decimal. A database with a type for them reads the column alone.
-    Typed {
-        /// How the values compare.
+        /// How the values compare on a database that stores them as text.
         kind: ValueKind,
-        /// The column.
-        operand: Box<Node>,
+        /// Whether the column can be `NULL`, which it can when its Rust type is an `Option`.
+        nullable: bool,
     },
     /// A value captured from Rust, bound as a query parameter. A literal `None` becomes
     /// [`Value::Null`], and `==` or `!=` against it renders as `IS NULL` or `IS NOT NULL`.
@@ -70,6 +66,40 @@ pub enum Node {
         /// The value when no condition holds, from the final `else`.
         otherwise: Box<Node>,
     },
+}
+
+impl Node {
+    /// A column outside a join that is used only by its name.
+    pub(crate) fn column(name: &'static str) -> Self {
+        Node::Column {
+            table: None,
+            name,
+            kind: ValueKind::Plain,
+            nullable: false,
+        }
+    }
+
+    /// Calls `visit` with this node and every node below it.
+    pub(crate) fn walk(&self, visit: &mut dyn FnMut(&Node)) {
+        visit(self);
+        match self {
+            Node::Column { .. } | Node::Value(_) | Node::Aggregate(_, None) => {}
+            Node::Binary(_, left, right) | Node::Coalesce(left, right) | Node::Like { target: left, pattern: right, .. } => {
+                left.walk(visit);
+                right.walk(visit);
+            }
+            Node::Not(operand) | Node::Neg(operand) | Node::Aggregate(_, Some(operand)) => operand.walk(visit),
+            Node::IsNull { target, .. } | Node::In { target, .. } => target.walk(visit),
+            Node::Function(_, args) => args.iter().for_each(|arg| arg.walk(visit)),
+            Node::Case { branches, otherwise } => {
+                for (condition, value) in branches {
+                    condition.walk(visit);
+                    value.walk(visit);
+                }
+                otherwise.walk(visit);
+            }
+        }
+    }
 }
 
 /// The operator of a [`Node::Binary`], and the Rust operator it comes from.
@@ -221,7 +251,7 @@ impl<T> Expr<T> {
     /// use linqrs::query::Node;
     ///
     /// let node = expr!(|u: User| u.name)(&User::columns()).into_node();
-    /// assert_eq!(node, Node::Column { table: None, name: "name" });
+    /// assert!(matches!(node, Node::Column { table: None, name: "name", .. }));
     /// ```
     pub fn into_node(self) -> Node {
         self.node
@@ -285,6 +315,7 @@ pub struct Column<T> {
     name: &'static str,
     table: Option<u8>,
     kind: ValueKind,
+    nullable: bool,
     _type: PhantomData<fn() -> T>,
 }
 
@@ -306,11 +337,15 @@ impl<T> Column<T> {
     /// let age: Column<i32> = Column::new("age");
     /// assert_eq!((age.name(), age.table()), ("age", None));
     /// ```
-    pub const fn new(name: &'static str) -> Self {
+    pub const fn new(name: &'static str) -> Self
+    where
+        T: FromRow,
+    {
         Self {
             name,
             table: None,
-            kind: ValueKind::Plain,
+            kind: T::KIND,
+            nullable: T::NULLABLE,
             _type: PhantomData,
         }
     }
@@ -334,19 +369,6 @@ impl<T> Column<T> {
     /// ```
     pub const fn in_table(self, table: Option<u8>) -> Self {
         Self { table, ..self }
-    }
-
-    /// The same column with values that compare as `kind` says. `#[derive(Entity)]` calls this
-    /// with the kind of the field's type.
-    ///
-    /// ```no_run
-    /// use linqrs::query::{Column, IntoExpr, Node, ValueKind};
-    ///
-    /// let price = Column::<String>::new("price").with_kind(ValueKind::Decimal);
-    /// assert!(matches!(price.into_expr().into_node(), Node::Typed { kind: ValueKind::Decimal, .. }));
-    /// ```
-    pub const fn with_kind(self, kind: ValueKind) -> Self {
-        Self { kind, ..self }
     }
 
     /// The column's name in SQL, unquoted.
@@ -435,7 +457,7 @@ pub trait IntoExpr {
     /// use linqrs::query::{Column, IntoExpr, Node};
     ///
     /// let node = Column::<i32>::new("age").into_expr().into_node();
-    /// assert_eq!(node, Node::Column { table: None, name: "age" });
+    /// assert!(matches!(node, Node::Column { table: None, name: "age", .. }));
     /// ```
     fn into_expr(self) -> Expr<Self::Type>;
 }
@@ -444,10 +466,11 @@ impl<T> IntoExpr for Column<T> {
     type Type = T;
 
     fn into_expr(self) -> Expr<T> {
-        let column = Node::Column { table: self.table, name: self.name };
-        Expr::new(match self.kind {
-            ValueKind::Plain => column,
-            kind => Node::Typed { kind, operand: Box::new(column) },
+        Expr::new(Node::Column {
+            table: self.table,
+            name: self.name,
+            kind: self.kind,
+            nullable: self.nullable,
         })
     }
 }
@@ -490,6 +513,15 @@ impl Assignment {
     /// ```
     pub fn value(&self) -> &Node {
         &self.value
+    }
+
+    /// The same assignment with the value that `change` makes of it.
+    #[cfg(feature = "sql")]
+    pub(crate) fn map(self, change: impl FnOnce(Node) -> Node) -> Self {
+        Self {
+            value: change(self.value),
+            ..self
+        }
     }
 }
 

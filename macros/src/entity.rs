@@ -67,7 +67,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         let field_vis = &field.vis;
         let ty = &field.ty;
         handle_fields.push(quote!(#field_vis #name: ::linqrs::query::Column<#ty>));
-        handle_values.push(quote!(#name: ::linqrs::query::Column::new(#column).in_table(table).with_kind(<#ty as ::linqrs::query::FromRow>::KIND)));
+        handle_values.push(quote!(#name: ::linqrs::query::Column::new(#column).in_table(table)));
         column_names.push(column);
         field_names.push(name);
         field_types.push(ty);

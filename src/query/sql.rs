@@ -1,5 +1,5 @@
 use super::expr::{AggregateFunction, Assignment, BinaryOp, Function, LikeKind, Node};
-use super::{Dialect, Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value, ValueKind};
+use super::{Dialect, Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator, Value, ValueKind, semantics};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,7 +113,6 @@ fn precedence(node: &Node) -> u8 {
         Node::Not(_) => NOT,
         Node::Like { .. } | Node::IsNull { .. } | Node::In { .. } => COMPARISON,
         Node::Neg(_) => UNARY,
-        Node::Typed { operand, .. } => precedence(operand),
         Node::Column { .. } | Node::Value(_) | Node::Function(..) | Node::Aggregate(..) | Node::Coalesce(..) | Node::Case { .. } => ATOM,
     }
 }
@@ -123,7 +122,7 @@ fn precedence(node: &Node) -> u8 {
 fn kind_of(node: &Node) -> ValueKind {
     let first = |nodes: &mut dyn Iterator<Item = &Node>| nodes.map(kind_of).find(|kind| *kind != ValueKind::Plain).unwrap_or_default();
     match node {
-        Node::Typed { kind, .. } => *kind,
+        Node::Column { kind, .. } => *kind,
         Node::Binary(op, left, right) if binary_precedence(*op) >= ADDITIVE => first(&mut [&**left, &**right].into_iter()),
         Node::Neg(operand) => kind_of(operand),
         Node::Function(function, args) if decimal_function(*function).is_some() => first(&mut args.iter()),
@@ -280,8 +279,17 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.node(expression);
                 self.over(model);
             }
+            Statement::Contains { model, value: Value::Null } => {
+                // `NULL IN (...)` is never true, while set operators take `NULL` for a value.
+                self.sql.push_str("SELECT EXISTS (");
+                self.operand(model);
+                self.sql.push_str(set_keyword(SetOperator::Intersect));
+                self.sql.push_str("SELECT NULL)");
+            }
             Statement::Contains { model, value } => {
-                self.sql.push_str("SELECT ");
+                // `IN` is `NULL` when it finds no equal value among some that are `NULL`.
+                let finds_null = semantics::selects_null(model);
+                self.sql.push_str(if finds_null { "SELECT COALESCE(" } else { "SELECT " });
                 self.param(value.clone());
                 if let Some([item]) = model.projection.as_deref() {
                     self.collation(self.kind(item));
@@ -289,6 +297,11 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push_str(" IN (");
                 self.select(model);
                 self.sql.push(')');
+                if finds_null {
+                    self.sql.push_str(", ");
+                    self.param(Value::Bool(false));
+                    self.sql.push(')');
+                }
             }
         }
     }
@@ -470,7 +483,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             return;
         }
         assert!(!key.is_empty(), "execute_update and execute_delete need a key on a query with skip, take or distinct");
-        let columns: Vec<Node> = key.iter().map(|name| Node::Column { table: None, name }).collect();
+        let columns: Vec<Node> = key.iter().map(|name| Node::column(name)).collect();
         self.sql.push_str(" WHERE ");
         if key.len() > 1 {
             self.sql.push('(');
@@ -575,14 +588,13 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
 
     fn node(&mut self, node: &Node) {
         match node {
-            Node::Column { table, name } => {
+            Node::Column { table, name, .. } => {
                 if let Some(table) = table {
                     self.join_alias(*table);
                     self.sql.push('.');
                 }
                 self.identifier(name);
             }
-            Node::Typed { operand, .. } => self.node(operand),
             Node::Value(value) => self.param(value.clone()),
             Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if **null == Node::Value(Value::Null) => {
                 self.child(operand, COMPARISON, true);

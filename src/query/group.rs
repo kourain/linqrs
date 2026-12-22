@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use super::expr::{AggregateFunction, BinaryOp, Node};
 #[cfg(feature = "sql")]
 use super::{Dialect, SqlQuery};
-use super::{Direction, Expr, Ordered, Projection, QueryModel, QuerySource, Queryable, Scalar, Statement, Translator, Unordered};
+use super::{Direction, Expr, Ordered, Projection, QueryModel, QuerySource, Queryable, Scalar, Statement, Translator, Unordered, semantics};
 
 /// A query grouped with [`Queryable::group_by`], like `IQueryable<IGrouping<K, E>>`.
 ///
@@ -77,11 +77,12 @@ impl<E: QuerySource, P: Projection + Clone, O, S: Clone> GroupedQueryable<E, P, 
     /// let sql = query!(User::query().group_by(|u| u.age).where_(|g| g.count() >= 2).select(|g| g.key())).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "age" FROM "users" GROUP BY "age" HAVING COUNT(*) >= $1"#);
     /// ```
+    #[track_caller]
     pub fn where_<F>(&self, predicate: F) -> Self
     where
         F: FnOnce(&Group<E, P>) -> Expr<bool>,
     {
-        let condition = predicate(&self.group()).into_node();
+        let condition = semantics::condition(&self.state.source, predicate(&self.group()).into_node());
         let mut this = self.clone();
         this.state.having = Some(match this.state.having.take() {
             Some(existing) => Node::Binary(BinaryOp::And, Box::new(existing), Box::new(condition)),
@@ -104,6 +105,7 @@ impl<E: QuerySource, P: Projection + Clone, O, S: Clone> GroupedQueryable<E, P, 
     /// let sql = query!(User::query().group_by(|u| u.age).order_by(|g| g.count()).select(|g| (g.key(), g.count()))).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "age", COUNT(*) FROM "users" GROUP BY "age" ORDER BY COUNT(*)"#);
     /// ```
+    #[track_caller]
     pub fn order_by<K, F>(&self, key_selector: F) -> GroupedQueryable<E, P, Ordered, S>
     where
         F: FnOnce(&Group<E, P>) -> Expr<K>,
@@ -126,6 +128,7 @@ impl<E: QuerySource, P: Projection + Clone, O, S: Clone> GroupedQueryable<E, P, 
     /// let sql = query!(User::query().group_by(|u| u.age).order_by_descending(|g| g.max(|u| u.id)).select(|g| g.key())).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "age" FROM "users" GROUP BY "age" ORDER BY MAX("id") DESC"#);
     /// ```
+    #[track_caller]
     pub fn order_by_descending<K, F>(&self, key_selector: F) -> GroupedQueryable<E, P, Ordered, S>
     where
         F: FnOnce(&Group<E, P>) -> Expr<K>,
@@ -134,9 +137,10 @@ impl<E: QuerySource, P: Projection + Clone, O, S: Clone> GroupedQueryable<E, P, 
         self.ordered(key, Direction::Descending)
     }
 
+    #[track_caller]
     fn ordered(&self, key: Node, direction: Direction) -> GroupedQueryable<E, P, Ordered, S> {
         let mut state = self.state.clone();
-        state.ordering = vec![(key, direction)];
+        state.ordering = vec![(semantics::value(&state.source, key), direction)];
         GroupedQueryable::from_parts(state, self.key.clone(), self.source.clone())
     }
 
@@ -158,6 +162,7 @@ impl<E: QuerySource, P: Projection + Clone, O, S: Clone> GroupedQueryable<E, P, 
     ///     r#"SELECT "age", "email" IS NOT NULL, COUNT(*) FROM "users" GROUP BY "age", "email" IS NOT NULL"#
     /// );
     /// ```
+    #[track_caller]
     pub fn select<Q, F>(&self, selector: F) -> Queryable<E, Q::Output, O, S>
     where
         Q: Projection,
@@ -165,7 +170,7 @@ impl<E: QuerySource, P: Projection + Clone, O, S: Clone> GroupedQueryable<E, P, 
     {
         let projection = selector(&self.group()).into_nodes();
         let mut state = self.state.clone();
-        state.projection = Some(projection);
+        state.projection = Some(semantics::values(&state.source, projection));
         Queryable::from_parts(state, self.source.clone())
     }
 
@@ -276,11 +281,12 @@ impl<E: QuerySource, P: Projection + Clone, S: Clone> GroupedQueryable<E, P, Ord
     /// let sql = query!(User::query().group_by(|u| u.age).order_by_descending(|g| g.count()).then_by(|g| g.key()).select(|g| g.key())).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "age" FROM "users" GROUP BY "age" ORDER BY COUNT(*) DESC, "age""#);
     /// ```
+    #[track_caller]
     pub fn then_by<K, F>(&self, key_selector: F) -> Self
     where
         F: FnOnce(&Group<E, P>) -> Expr<K>,
     {
-        let key = key_selector(&self.group()).into_node();
+        let key = semantics::value(&self.state.source, key_selector(&self.group()).into_node());
         let mut this = self.clone();
         this.state.ordering.push((key, Direction::Ascending));
         this
@@ -300,11 +306,12 @@ impl<E: QuerySource, P: Projection + Clone, S: Clone> GroupedQueryable<E, P, Ord
     /// let sql = query!(User::query().group_by(|u| u.age).order_by(|g| g.count()).then_by_descending(|g| g.key()).select(|g| g.key())).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "age" FROM "users" GROUP BY "age" ORDER BY COUNT(*), "age" DESC"#);
     /// ```
+    #[track_caller]
     pub fn then_by_descending<K, F>(&self, key_selector: F) -> Self
     where
         F: FnOnce(&Group<E, P>) -> Expr<K>,
     {
-        let key = key_selector(&self.group()).into_node();
+        let key = semantics::value(&self.state.source, key_selector(&self.group()).into_node());
         let mut this = self.clone();
         this.state.ordering.push((key, Direction::Descending));
         this

@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use super::row::read_rows;
-use super::{Assignments, Dialect, EntityValues, FromRow, QueryError, QuerySource, Queryable, RowReader, Scalar, SqlQuery, Value, sql};
+use super::{Assignments, Dialect, EntityValues, FromRow, QueryError, QueryOperand, QuerySource, Queryable, RowReader, Scalar, SqlQuery, Value, semantics, sql};
 
 /// A database connection that runs a query and returns its rows, blocking until it is
 /// done. The `db-sqlite` feature implements it for `rusqlite::Connection` and
@@ -236,7 +236,9 @@ impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
         A: Assignments,
         F: FnOnce(&E::Columns) -> A,
     {
-        let assignments = setters(&E::columns()).into_assignments();
+        // The values are about the row to update, also when the query that selects it is nested.
+        let table = E::query().into_model().source;
+        let assignments: Vec<_> = setters(&E::columns()).into_assignments().into_iter().map(|assignment| assignment.map(|node| semantics::value(&table, node))).collect();
         if assignments.is_empty() {
             return Err(QueryError::NothingToUpdate);
         }

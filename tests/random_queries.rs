@@ -1,0 +1,364 @@
+//! Random queries find on SQLite what the same code finds in memory, through both translators.
+//! The seeds are fixed, so a failure repeats.
+
+use linqrs::query::macro_support as sql;
+use linqrs::query::{Entity, Expr, IntoExpr, Queryable, SeaQuery, Sqlite, Unordered};
+use rusqlite::Connection;
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "items")]
+struct Item {
+    id: i64,
+    size: Option<i64>,
+    count: i64,
+    name: Option<String>,
+}
+
+impl From<Item> for i64 {
+    fn from(item: Item) -> Self {
+        item.id
+    }
+}
+
+/// Every mix of a few sizes, counts and names, the missing ones among them.
+fn items() -> (Connection, Vec<Item>) {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, size INTEGER, count INTEGER NOT NULL, name TEXT)").unwrap();
+    let mut items = Vec::new();
+    for size in [Some(2), None, Some(0), Some(1)] {
+        for name in [Some("y"), None, Some("x")] {
+            for count in 0..2 {
+                // Neither the ids nor the rows are in the order of another column.
+                let id = (items.len() as i64 * 7) % 24 + 1;
+                connection.execute("INSERT INTO items VALUES (?, ?, ?, ?)", rusqlite::params![id, size, count, name]).unwrap();
+                items.push(Item { id, size, count, name: name.map(str::to_owned) });
+            }
+        }
+    }
+    (connection, items)
+}
+
+/// A xorshift generator.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % end
+    }
+
+    fn flip(&mut self) -> bool {
+        self.below(2) == 0
+    }
+}
+
+type Columns = <Item as Entity>::Columns;
+
+/// A nullable number, as an expression of a query and as a function.
+#[derive(Debug, Clone)]
+enum Number {
+    Size,
+    Count,
+    Literal(Option<i64>),
+    Add(Box<Number>, Box<Number>),
+    OrZero(Box<Number>),
+    If(Box<Condition>, Box<Number>, Box<Number>),
+}
+
+#[derive(Debug, Clone)]
+enum Condition {
+    Compare(u64, Number, Number),
+    Named(Option<&'static str>),
+    OneOf(Number, Vec<Option<i64>>),
+    IsNone(Number),
+    IsSome(Number),
+    And(Box<Condition>, Box<Condition>),
+    Or(Box<Condition>, Box<Condition>),
+    Not(Box<Condition>),
+    If(Box<Condition>, Box<Condition>, Box<Condition>),
+}
+
+impl Number {
+    fn random(random: &mut Random, depth: u32) -> Self {
+        let inner = |random: &mut Random| Box::new(Number::random(random, depth - 1));
+        match random.below(if depth == 0 { 5 } else { 8 }) {
+            0 | 1 => Number::Size,
+            2 => Number::Count,
+            3 => Number::Literal(Some(random.below(3) as i64)),
+            4 => Number::Literal(None),
+            5 => Number::Add(inner(random), inner(random)),
+            6 => Number::OrZero(inner(random)),
+            _ => Number::If(Box::new(Condition::random(random, depth - 1)), inner(random), inner(random)),
+        }
+    }
+
+    fn sql(&self, i: &Columns) -> Expr<Option<i64>> {
+        match self {
+            Number::Size => i.size.into_expr(),
+            Number::Count => sql::some(i.count.into_expr()),
+            Number::Literal(None) => sql::null(),
+            Number::Literal(number) => sql::value(number),
+            Number::Add(left, right) => sql::add(left.sql(i), right.sql(i)),
+            Number::OrZero(number) => sql::some(sql::unwrap_or(number.sql(i), sql::value(&0i64))),
+            Number::If(condition, then, otherwise) => sql::case(condition.sql(i), then.sql(i), otherwise.sql(i)),
+        }
+    }
+
+    fn of(&self, item: &Item) -> Option<i64> {
+        match self {
+            Number::Size => item.size,
+            Number::Count => Some(item.count),
+            Number::Literal(number) => *number,
+            Number::Add(left, right) => Some(left.of(item)? + right.of(item)?),
+            Number::OrZero(number) => Some(number.of(item).unwrap_or(0)),
+            Number::If(condition, then, otherwise) => if condition.holds(item) { then.of(item) } else { otherwise.of(item) },
+        }
+    }
+}
+
+impl Condition {
+    fn random(random: &mut Random, depth: u32) -> Self {
+        let number = |random: &mut Random| Number::random(random, depth.saturating_sub(1));
+        let inner = |random: &mut Random| Box::new(Condition::random(random, depth - 1));
+        match random.below(if depth == 0 { 7 } else { 13 }) {
+            0..=2 => Condition::Compare(random.below(6), number(random), number(random)),
+            3 => Condition::Named([None, Some("x"), Some("z")][random.below(3) as usize]),
+            4 => {
+                let candidates = (0..random.below(4)).map(|_| if random.below(4) == 0 { None } else { Some(random.below(3) as i64) }).collect();
+                Condition::OneOf(number(random), candidates)
+            }
+            5 => Condition::IsNone(number(random)),
+            6 => Condition::IsSome(number(random)),
+            7 | 8 => Condition::And(inner(random), inner(random)),
+            9 | 10 => Condition::Or(inner(random), inner(random)),
+            11 => Condition::Not(inner(random)),
+            _ => Condition::If(inner(random), inner(random), inner(random)),
+        }
+    }
+
+    fn sql(&self, i: &Columns) -> Expr<bool> {
+        match self {
+            Condition::Compare(operator, left, right) => {
+                let (left, right) = (left.sql(i), right.sql(i));
+                match operator {
+                    0 => sql::eq(left, right),
+                    1 => sql::ne(left, right),
+                    2 => sql::lt(left, right),
+                    3 => sql::le(left, right),
+                    4 => sql::gt(left, right),
+                    _ => sql::ge(left, right),
+                }
+            }
+            Condition::Named(name) => sql::ne(i.name.into_expr(), sql::value(name)),
+            Condition::OneOf(number, candidates) => sql::is_in(number.sql(i), candidates),
+            Condition::IsNone(number) => sql::is_none(number.sql(i)),
+            Condition::IsSome(number) => sql::is_some(number.sql(i)),
+            Condition::And(left, right) => sql::and(left.sql(i), right.sql(i)),
+            Condition::Or(left, right) => sql::or(left.sql(i), right.sql(i)),
+            Condition::Not(condition) => sql::not(condition.sql(i)),
+            Condition::If(condition, then, otherwise) => sql::case(condition.sql(i), then.sql(i), otherwise.sql(i)),
+        }
+    }
+
+    fn holds(&self, item: &Item) -> bool {
+        match self {
+            Condition::Compare(operator, left, right) => match (operator, left.of(item), right.of(item)) {
+                (0, left, right) => left == right,
+                (1, left, right) => left != right,
+                (2, Some(left), Some(right)) => left < right,
+                (3, Some(left), Some(right)) => left <= right,
+                (4, Some(left), Some(right)) => left > right,
+                (_, Some(left), Some(right)) => left >= right,
+                // As in C#: in Rust, `None` comes before every number.
+                _ => false,
+            },
+            Condition::Named(name) => item.name.as_deref() != *name,
+            Condition::OneOf(number, candidates) => candidates.contains(&number.of(item)),
+            Condition::IsNone(number) => number.of(item).is_none(),
+            Condition::IsSome(number) => number.of(item).is_some(),
+            Condition::And(left, right) => left.holds(item) && right.holds(item),
+            Condition::Or(left, right) => left.holds(item) || right.holds(item),
+            Condition::Not(condition) => !condition.holds(item),
+            Condition::If(condition, then, otherwise) => if condition.holds(item) { then.holds(item) } else { otherwise.holds(item) },
+        }
+    }
+}
+
+#[test]
+fn conditions_hold_for_the_same_rows() {
+    let (connection, mut items) = items();
+    items.sort_by_key(|item| item.id);
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..1500 {
+        let depth = 1 + random.below(3) as u32;
+        let condition = Condition::random(&mut random, depth);
+        let holds: Vec<bool> = items.iter().map(|item| condition.holds(item)).collect();
+        let ids: Vec<i64> = items.iter().filter(|item| condition.holds(item)).map(|item| item.id).collect();
+
+        let found = Item::query().where_(|i| condition.sql(i)).order_by(|i| i.id.into_expr()).select(|i| i.id.into_expr());
+        assert_eq!(found.to_list_on(&connection).unwrap(), ids, "{condition:?}\n{}", found.to_sql(&Sqlite).sql);
+        let text = found.translate(&SeaQuery).to_string(sea_query::SqliteQueryBuilder);
+        let by_sea_query: Vec<i64> = connection.prepare(&text).unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(by_sea_query, ids, "{condition:?}\n{text}");
+
+        let read = Item::query().order_by(|i| i.id.into_expr()).select(|i| condition.sql(i));
+        assert_eq!(read.to_list_on(&connection).unwrap(), holds, "{condition:?}\n{}", read.to_sql(&Sqlite).sql);
+        let all = Item::query().all(|i| condition.sql(i));
+        assert_eq!(all.execute_on(&connection).unwrap(), !holds.contains(&false), "{condition:?}\n{}", all.to_sql(&Sqlite).sql);
+    }
+}
+
+/// A query, the rows it stands for, whether their order is known, and how it was built.
+struct Chain<R> {
+    query: Queryable<Item, R, Unordered>,
+    rows: Vec<Item>,
+    is_ordered: bool,
+    log: String,
+}
+
+impl<R> Chain<R> {
+    /// Filters, sorts or pages the rows. Only sorted rows are paged, since any others have no
+    /// first one.
+    fn step(mut self, random: &mut Random) -> Self {
+        match random.below(6) {
+            0 | 1 => {
+                let size = random.below(3) as i64;
+                self.log += &format!(".where_(size != {size})");
+                self.query = self.query.where_(|i| sql::ne(i.size.into_expr(), sql::value(&Some(size))));
+                self.rows.retain(|item| item.size != Some(size));
+            }
+            2 | 3 => {
+                let (by_size, reverse) = (random.flip(), random.flip());
+                self.log += &format!(".order_by({}){}", if by_size { "size" } else { "name" }, if reverse { ".reverse()" } else { "" });
+                let sorted = if by_size {
+                    self.rows.sort_by_key(|item| (item.size, item.id));
+                    self.query.order_by(|i| i.size.into_expr()).then_by(|i| i.id.into_expr())
+                } else {
+                    self.rows.sort_by_key(|item| (item.name.clone(), item.id));
+                    self.query.order_by(|i| i.name.into_expr()).then_by(|i| i.id.into_expr())
+                };
+                let sorted = if reverse { sorted.reverse() } else { sorted };
+                if reverse {
+                    self.rows.reverse();
+                }
+                // A filter keeps the order and gives the type of an unordered query back.
+                self.query = sorted.where_(|_| sql::value(&true));
+                self.is_ordered = true;
+            }
+            4 if self.is_ordered => {
+                let count = random.below(6);
+                self.log += &format!(".skip({count})");
+                self.query = self.query.skip(count);
+                self.rows.drain(..self.rows.len().min(count as usize));
+            }
+            5 if self.is_ordered => {
+                let count = random.below(24);
+                self.log += &format!(".take({count})");
+                self.query = self.query.take(count);
+                self.rows.truncate(count as usize);
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Checks the rows, read as `project` reads them, and what aggregates make of them.
+    fn check<T: Ord + std::fmt::Debug>(&self, connection: &Connection, project: impl Fn(&Item) -> T)
+    where
+        R: linqrs::query::FromRow + Into<T>,
+    {
+        let text = format!("{}\n{}", self.log, self.query.to_sql(&Sqlite).sql);
+        let mut found: Vec<T> = self.query.to_list_on(connection).unwrap_or_else(|error| panic!("{error}\n{text}")).into_iter().map(Into::into).collect();
+        let mut expected: Vec<T> = self.rows.iter().map(project).collect();
+        if !self.is_ordered {
+            found.sort();
+            expected.sort();
+        }
+        assert_eq!(found, expected, "{text}");
+        assert_eq!(self.query.count().execute_on(connection).unwrap(), self.rows.len(), "{text}");
+        assert_eq!(self.query.any().execute_on(connection).unwrap(), !self.rows.is_empty(), "{text}");
+        assert_eq!(self.query.sum(|i| i.count.into_expr()).execute_on(connection).unwrap(), self.rows.iter().map(|item| item.count).sum::<i64>(), "{text}");
+        assert_eq!(self.query.max(|i| i.size.into_expr()).execute_on(connection).unwrap().flatten(), self.rows.iter().filter_map(|item| item.size).max(), "{text}");
+    }
+}
+
+fn distinct(mut items: Vec<Item>) -> Vec<Item> {
+    items.sort_by_key(|item| item.id);
+    items.dedup();
+    items
+}
+
+impl Chain<Item> {
+    fn random(random: &mut Random, items: &[Item], may_nest: bool) -> Self {
+        let mut chain = Chain {
+            query: Queryable::new(),
+            rows: items.to_vec(),
+            is_ordered: false,
+            log: "items".to_owned(),
+        };
+        for _ in 0..random.below(6) {
+            chain = match random.below(8) {
+                0 => {
+                    chain.log += ".distinct()";
+                    Chain {
+                        query: chain.query.distinct(),
+                        rows: distinct(chain.rows),
+                        is_ordered: false,
+                        log: chain.log,
+                    }
+                }
+                1 if may_nest => {
+                    let other = Chain::random(random, items, false);
+                    let (left, right) = (distinct(chain.rows.clone()), &other.rows);
+                    let (name, query, rows) = match random.below(4) {
+                        0 => ("union", chain.query.union(&other.query), distinct([&left[..], right].concat())),
+                        1 => ("concat", chain.query.concat(&other.query), [&chain.rows[..], right].concat()),
+                        2 => ("intersect", chain.query.intersect(&other.query), left.into_iter().filter(|item| right.contains(item)).collect()),
+                        _ => ("except", chain.query.except(&other.query), left.into_iter().filter(|item| !right.contains(item)).collect()),
+                    };
+                    let log = format!("{}.{name}({})", chain.log, other.log);
+                    Chain { query, rows, is_ordered: false, log }
+                }
+                _ => chain.step(random),
+            };
+        }
+        chain
+    }
+}
+
+#[test]
+fn chains_of_operators_return_the_same_rows() {
+    let (connection, items) = items();
+    let mut random = Random(0x2545_F491_4F6C_DD1D);
+    for _ in 0..1500 {
+        let chain = Chain::random(&mut random, &items, true);
+        chain.check(&connection, |item| item.id);
+
+        // A projection in the middle of the chain changes what is read, not which rows.
+        let mut chain = Chain {
+            query: chain.query.select(|i| (i.name.into_expr(), i.id.into_expr())),
+            rows: chain.rows,
+            is_ordered: chain.is_ordered,
+            log: chain.log + ".select((name, id))",
+        };
+        for _ in 0..random.below(4) {
+            chain = chain.step(&mut random);
+        }
+        chain.check(&connection, |item| (item.name.clone(), item.id));
+
+        let names = chain.query.select(|i| i.name.into_expr()).distinct();
+        let mut found = names.to_list_on(&connection).unwrap();
+        let mut expected: Vec<_> = chain.rows.iter().map(|item| item.name.clone()).collect();
+        found.sort();
+        expected.sort();
+        expected.dedup();
+        assert_eq!(found, expected, "{}.select(name).distinct()", chain.log);
+        for name in [None, Some("x"), Some("z")] {
+            let contains = names.contains(&name);
+            let expected = expected.iter().any(|found| found.as_deref() == name);
+            assert_eq!(contains.execute_on(&connection).unwrap(), expected, "{}.contains({name:?})\n{}", chain.log, contains.to_sql(&Sqlite).sql);
+        }
+    }
+}

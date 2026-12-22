@@ -71,6 +71,10 @@ name = "db_sqlite"
 required-features = ["db-sqlite"]
 
 [[test]]
+name = "random_queries"
+required-features = ["db-sqlite", "sea-query"]
+
+[[test]]
 name = "db_sqlite_async"
 required-features = ["db-sqlite-async"]
 
@@ -96,6 +100,10 @@ required-features = ["chrono", "uuid", "rust_decimal", "dbctx", "db-sqlite", "db
 
 [[test]]
 name = "db_context"
+required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
+
+[[test]]
+name = "nulls"
 required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 
 [[test]]

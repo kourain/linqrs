@@ -45,6 +45,7 @@ mod projection;
 mod batch;
 mod queryable;
 mod row;
+mod semantics;
 #[cfg(feature = "dbctx")]
 mod schema;
 #[cfg(feature = "dbctx")]

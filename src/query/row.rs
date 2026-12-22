@@ -264,6 +264,10 @@ pub trait FromRow: Sized {
     #[doc(hidden)]
     const KIND: ValueKind = ValueKind::Plain;
 
+    /// Whether the value can be `NULL`.
+    #[doc(hidden)]
+    const NULLABLE: bool = false;
+
     /// Reads [`WIDTH`](Self::WIDTH) columns from `row`.
     ///
     /// ```no_run
@@ -313,6 +317,8 @@ impl<T: FromRow> FromRow for Option<T> {
     const WIDTH: usize = T::WIDTH;
 
     const KIND: ValueKind = T::KIND;
+
+    const NULLABLE: bool = true;
 
     fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
         let columns = row.remaining();

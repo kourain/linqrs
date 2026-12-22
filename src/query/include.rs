@@ -74,7 +74,7 @@ impl Plan {
     /// The columns to read in `step`: those of the entity, then its keys for the relations
     /// that belong to it, and last its own key.
     fn projection(&self, step: usize) -> Vec<Node> {
-        let columns = self.steps[step].columns.iter().map(|name| Node::Column { table: None, name });
+        let columns = self.steps[step].columns.iter().map(|name| Node::column(name));
         let keys = self.relations(step).map(|(_, link)| link.parent_key.clone());
         let own = self.steps[step].link.iter().map(|link| link.key.clone());
         columns.chain(keys).chain(own).collect()

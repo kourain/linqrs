@@ -66,6 +66,21 @@ fn negation_and_column_patterns_are_portable() {
 }
 
 #[test]
+fn missing_values_differ_from_any_value() {
+    let sql = query!(User::query().where_(|u| u.email != Some("a")).select(|u| u.id)).translate(&SeaQuery).to_string(PostgresQueryBuilder);
+    assert_eq!(sql, r#"SELECT "id" FROM "users" WHERE "email" <> 'a' OR "email" IS NULL"#);
+    let emails = query!(User::query().select(|u| u.email));
+    assert_eq!(
+        emails.contains(&Some("a")).translate(&SeaQuery).to_string(PostgresQueryBuilder),
+        r#"SELECT COALESCE('a' IN (SELECT "email" FROM "users"), FALSE)"#
+    );
+    assert_eq!(
+        emails.contains(&None::<String>).translate(&SeaQuery).to_string(PostgresQueryBuilder),
+        r#"SELECT EXISTS(SELECT "email" FROM "users" INTERSECT (SELECT NULL))"#
+    );
+}
+
+#[test]
 fn skip_without_take_sets_a_portable_limit() {
     let sql = User::query().skip(5).translate(&SeaQuery).to_string(SqliteQueryBuilder);
     assert!(sql.ends_with("LIMIT 9223372036854775807 OFFSET 5"), "{sql}");
