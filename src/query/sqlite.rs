@@ -194,7 +194,7 @@ mod shared {
             let mut keys = Vec::new();
             let written = snapshot.changes.iter().try_fold(0, |written, change| {
                 let query = change.to_sql(&Sqlite);
-                let changed = match change.key_slot() {
+                let changed = match change.returning_slot() {
                     Some(slot) => {
                         let rows = fetch(&connection, &query)?;
                         if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {

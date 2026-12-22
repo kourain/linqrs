@@ -291,7 +291,7 @@ mod shared {
             let mut keys = Vec::new();
             for change in &snapshot.changes {
                 let query = change.to_sql(&Sqlite);
-                let result = match change.key_slot() {
+                let result = match change.returning_slot() {
                     Some(slot) => fetch_on(&mut connection, query).await.map(|rows| {
                         if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
                             keys.push((Arc::clone(slot), *key));

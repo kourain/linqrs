@@ -24,6 +24,7 @@
 - `find(key)` and `find_async(key)` look an entity up by its key, like `DbSet.Find` and `FindAsync`, with a tuple for a key of several fields. `EntityValues` gains the key's type, `Key`, and `KeyValue` converts the values `find` takes.
 - `#[derive(DbContext)]` turns a struct of `Table` fields on one source into a context, like an Entity Framework `DbContext`: `new(source)` binds every table, and the `DbContext` trait adds `save_changes`, `save_changes_async`, `begin_transaction` and `begin_transaction_async` on a `SharedConnection`.
 - The key of an entity without a marked key and without an `id` field is the field named after the type, such as `user_id` for a `User`, as Entity Framework's `UserId` convention. The `rust_decimal` feature adds `Decimal` columns, stored as text as Entity Framework stores them on SQLite.
+- `Tracked<E>` keeps the values an entity was loaded with: `update` writes only the columns that changed, and `update` and `remove` find the row by the original key and tokens. `#[entity(concurrency_token)]` and `#[entity(row_version)]` guard updates and deletes like `[ConcurrencyCheck]` and `[Timestamp]`; `update` returns an `Updated<E>` that receives the new row version. `update` and `remove` take an `EntityChange`, a plain or a tracked entity.
 
 ## 0.1.0
 

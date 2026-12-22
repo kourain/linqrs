@@ -30,6 +30,8 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let mut field_names = Vec::new();
     let mut field_types = Vec::new();
     let mut marked_keys = Vec::new();
+    let mut tokens = Vec::new();
+    let mut row_version = None;
     let mut id_field = None;
     let mut type_id_field = None;
     // `UserId` for a `User` in Entity Framework, `user_id` here.
@@ -40,6 +42,18 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         let column = attributes.column.unwrap_or_else(|| name.unraw().to_string());
         if attributes.key {
             marked_keys.push(position);
+        }
+        if attributes.concurrency_token {
+            tokens.push(position);
+        }
+        if attributes.row_version {
+            if !is_integer(&field.ty) {
+                return Err(syn::Error::new(field.ty.span(), "a `row_version` field must be an integer, which the database increases with every update"));
+            }
+            if row_version.replace(position).is_some() {
+                return Err(syn::Error::new(name.span(), "an entity has at most one `row_version` field"));
+            }
+            tokens.push(position);
         }
         if name.unraw() == "id" {
             id_field = Some(position);
@@ -62,6 +76,24 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let generated: Vec<usize> = match keys.as_slice() {
         [key] if is_integer(field_types[*key]) => vec![*key],
         _ => Vec::new(),
+    };
+
+    let row_version_position = match row_version {
+        Some(position) => quote!(::core::option::Option::Some(#position)),
+        None => quote!(::core::option::Option::None),
+    };
+    let set_row_version = match row_version {
+        Some(position) => {
+            let name = field_names[position];
+            quote! {
+                fn set_row_version(&mut self, version: i64) {
+                    if let ::core::result::Result::Ok(version) = ::core::convert::TryFrom::try_from(version) {
+                        self.#name = version;
+                    }
+                }
+            }
+        }
+        None => quote!(),
     };
 
     // The type `find` takes: the key field's type, a tuple for several, `()` without a key.
@@ -126,12 +158,16 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             type Key = #key_type;
             const KEY: &'static [usize] = &[#(#keys),*];
             const GENERATED: &'static [usize] = &[#(#generated),*];
+            const CONCURRENCY_TOKENS: &'static [usize] = &[#(#tokens),*];
+            const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
 
             fn values(&self) -> ::std::vec::Vec<::linqrs::query::Value> {
                 ::std::vec![#(<#field_types as ::linqrs::query::SqlValue<#field_types>>::to_value(&self.#field_names)),*]
             }
 
             #set_generated_key
+
+            #set_row_version
         }
     })
 }
@@ -141,6 +177,8 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 struct FieldAttributes {
     column: Option<String>,
     key: bool,
+    concurrency_token: bool,
+    row_version: bool,
 }
 
 fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
@@ -153,8 +191,14 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
             } else if meta.path.is_ident("key") {
                 found.key = true;
                 Ok(())
+            } else if meta.path.is_ident("concurrency_token") {
+                found.concurrency_token = true;
+                Ok(())
+            } else if meta.path.is_ident("row_version") {
+                found.row_version = true;
+                Ok(())
             } else {
-                Err(meta.error("expected `column = \"...\"` or `key`"))
+                Err(meta.error("expected `column = \"...\"`, `key`, `concurrency_token` or `row_version`"))
             }
         })?;
     }

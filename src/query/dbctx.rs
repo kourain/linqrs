@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::row::read_rows;
-use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QuerySource, Queryable, Scalar, SqlQuery, SqlValue, Unordered};
+use super::{Added, Assignments, AsyncExecutor, Change, EntityChange, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QuerySource, Queryable, Scalar, SqlQuery, SqlValue, Unordered, Updated};
 
 /// A query over the whole table of `E` that runs on `S`, like `DbSet<E>`. It is a
 /// [`Queryable`], so every operator applies to it, and operators take `&self`, so a table
@@ -420,41 +420,47 @@ where
         entities.into_iter().map(|entity| self.add(entity)).collect()
     }
 
-    /// Queues an update of every column of the row with `entity`'s key, like `DbSet.Update`.
-    /// It does not compile for an entity without a key. `save_changes` fails with
-    /// [`QueryError::RowNotFound`] when no row has the key.
+    /// Queues an update of the row with `entity`'s key, like `DbSet.Update`: of every column
+    /// for a plain entity, or of the columns that changed for a [`Tracked`](super::Tracked) one,
+    /// which queues nothing when none did. It does not compile for an entity without a key.
+    /// `save_changes` fails with [`QueryError::RowNotFound`] when no row has the key, or when a
+    /// concurrency token or the row version changed meanwhile. The returned [`Updated`]
+    /// receives the new row version.
     ///
     /// ```ignore
     /// user.age += 1;
     /// db.user.update(&user);
     /// ```
-    pub fn update(&self, entity: &E) {
-        self.source().queue(Change::update(entity));
+    pub fn update<U: EntityChange<E>>(&self, entity: &U) -> Updated<E> {
+        let change = entity.update_change();
+        let updated = Updated::new(change.as_ref());
+        if let Some(change) = change {
+            self.source().queue(change);
+        }
+        updated
     }
 
-    /// Queues an update of every entity, like `DbSet.UpdateRange`.
+    /// Queues an update of every entity, like `DbSet.UpdateRange`, and returns their
+    /// [`Updated`] in order.
     ///
     /// ```ignore
     /// db.user.update_range(&changed_users);
     /// ```
-    pub fn update_range<'a>(&self, entities: impl IntoIterator<Item = &'a E>)
-    where
-        E: 'a,
-    {
-        for entity in entities {
-            self.update(entity);
-        }
+    pub fn update_range<'a, U: EntityChange<E> + 'a>(&self, entities: impl IntoIterator<Item = &'a U>) -> Vec<Updated<E>> {
+        entities.into_iter().map(|entity| self.update(entity)).collect()
     }
 
-    /// Queues a delete of the row with `entity`'s key, like `DbSet.Remove`. It does not
-    /// compile for an entity without a key. `save_changes` fails with
-    /// [`QueryError::RowNotFound`] when no row has the key.
+    /// Queues a delete of the row with `entity`'s key, like `DbSet.Remove`: the key and
+    /// concurrency tokens it was loaded with for a [`Tracked`](super::Tracked) entity. It does
+    /// not compile for an entity without a key. `save_changes` fails with
+    /// [`QueryError::RowNotFound`] when no row has the key, or when a concurrency token or the
+    /// row version changed meanwhile.
     ///
     /// ```ignore
     /// db.user.remove(&user);
     /// ```
-    pub fn remove(&self, entity: &E) {
-        self.source().queue(Change::delete(entity));
+    pub fn remove<U: EntityChange<E>>(&self, entity: &U) {
+        self.source().queue(entity.delete_change());
     }
 
     /// Queues a delete of every entity, like `DbSet.RemoveRange`.
@@ -462,10 +468,7 @@ where
     /// ```ignore
     /// db.user.remove_range(&old_users);
     /// ```
-    pub fn remove_range<'a>(&self, entities: impl IntoIterator<Item = &'a E>)
-    where
-        E: 'a,
-    {
+    pub fn remove_range<'a, U: EntityChange<E> + 'a>(&self, entities: impl IntoIterator<Item = &'a U>) {
         for entity in entities {
             self.remove(entity);
         }

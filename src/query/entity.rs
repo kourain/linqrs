@@ -129,6 +129,16 @@ pub trait EntityValues: Entity {
     /// the `INSERT` when they are `0`.
     const GENERATED: &'static [usize];
 
+    /// The positions of the columns that `update` and `remove` check against the value the
+    /// entity was loaded with, so that a row another user changed meanwhile is not
+    /// overwritten, like `[ConcurrencyCheck]`: the fields marked
+    /// `#[entity(concurrency_token)]` and the [`ROW_VERSION`](Self::ROW_VERSION).
+    const CONCURRENCY_TOKENS: &'static [usize] = &[];
+
+    /// The position of the row version, the field marked `#[entity(row_version)]`: an
+    /// integer the database increases with every update, like `[Timestamp]`.
+    const ROW_VERSION: Option<usize> = None;
+
     /// The value of every column, in the order of [`COLUMNS`](Entity::COLUMNS).
     ///
     /// ```no_run
@@ -163,6 +173,17 @@ pub trait EntityValues: Entity {
     /// ```
     fn set_generated_key(&mut self, key: i64) {
         let _ = key;
+    }
+
+    /// Sets the row version to `version`, the value the database gave it. It does nothing for
+    /// an entity without a [`ROW_VERSION`](Self::ROW_VERSION).
+    ///
+    /// ```ignore
+    /// document.set_row_version(4);
+    /// assert_eq!(document.version, 4);
+    /// ```
+    fn set_row_version(&mut self, version: i64) {
+        let _ = version;
     }
 }
 
