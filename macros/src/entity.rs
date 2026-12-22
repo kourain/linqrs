@@ -58,6 +58,18 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         _ => Vec::new(),
     };
 
+    // The type `find` takes: the key field's type, a tuple for several, `()` without a key.
+    let key_type = match keys.as_slice() {
+        [key] => {
+            let ty = field_types[*key];
+            quote!(#ty)
+        }
+        keys => {
+            let types = keys.iter().map(|key| field_types[*key]);
+            quote!((#(#types,)*))
+        }
+    };
+
     // Only an integer key that the database generates can be set from the generated value.
     let set_generated_key = match generated.as_slice() {
         [key] => {
@@ -105,6 +117,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         }
 
         impl ::linqrs::query::EntityValues for #ident {
+            type Key = #key_type;
             const KEY: &'static [usize] = &[#(#keys),*];
             const GENERATED: &'static [usize] = &[#(#generated),*];
 

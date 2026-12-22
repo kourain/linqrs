@@ -8,6 +8,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
+use super::entity::assert_key;
 use super::{Dialect, EntityValues, SqlQuery, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,11 +98,6 @@ impl<E> fmt::Debug for Added<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Added").field("key", &self.key.as_ref().and_then(|slot| slot.get())).finish()
     }
-}
-
-/// Fails to compile for an entity without a key, which cannot be found to update or delete.
-const fn assert_key<E: EntityValues>() {
-    assert!(!E::KEY.is_empty(), "the entity has no key: mark a field with `#[entity(key)]` or name it `id`");
 }
 
 impl Change {

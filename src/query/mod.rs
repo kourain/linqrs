@@ -66,15 +66,17 @@ pub use batch::{Batch, BatchItem};
 #[cfg(feature = "dbctx")]
 pub use change::{Added, Change};
 #[cfg(feature = "dbctx")]
-pub use dbctx::{ChangeQueue, DataSource, Table};
+pub use dbctx::{AsyncContext, BlockingContext, ChangeQueue, DataSource, DbContext, Table};
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
-pub use entity::{Entity, EntityValues, QuerySource};
+pub use entity::{Entity, EntityValues, KeyValue, QuerySource};
 #[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};
 pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node, Setters};
 pub use group::{Group, GroupedQueryable};
 pub use linqrs_macros::Entity;
+#[cfg(feature = "dbctx")]
+pub use linqrs_macros::DbContext;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};
 pub use projection::Projection;
 pub use queryable::{Ordered, QueryOperand, Queryable, Scalar, Unordered};

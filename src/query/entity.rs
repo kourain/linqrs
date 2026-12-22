@@ -114,6 +114,10 @@ impl<A: QuerySource, B: QuerySource> QuerySource for (A, B) {
 /// The values of an entity's columns and which of them form its key, for writing it with
 /// `add`, `update` and `remove`. `#[derive(Entity)]` implements it.
 pub trait EntityValues: Entity {
+    /// The type of the key: the key field's type, a tuple of them for a key of several
+    /// fields, or `()` for an entity without a key. `find` takes a value of it.
+    type Key;
+
     /// The positions in [`COLUMNS`](Entity::COLUMNS) of the key columns: the field marked
     /// `#[entity(key)]`, or else the field named `id`. Empty when the entity has no key, and
     /// then it cannot be updated or removed.
@@ -160,3 +164,47 @@ pub trait EntityValues: Entity {
         let _ = key;
     }
 }
+
+/// Fails to compile for an entity without a key, which cannot be found, updated or removed.
+pub(crate) const fn assert_key<E: EntityValues>() {
+    assert!(!E::KEY.is_empty(), "the entity has no key: mark a field with `#[entity(key)]` or name it `id`");
+}
+
+/// A value that finds an entity by its key of type `K`, for `find`: a value of the key's type,
+/// such as `7` or `"theme"`, or a tuple of them for a key of several fields.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a value of the key `{K}`",
+    label = "expected a value of the key, `{K}`",
+    note = "`find` takes a value of the key's type, or a tuple for a key of several fields; an entity whose key is `()` has no key to find by"
+)]
+pub trait KeyValue<K> {
+    /// The values of the key's columns, in order.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{KeyValue, Value};
+    ///
+    /// assert_eq!(KeyValue::<i64>::key_values(&7i64), [Value::Int(7)]);
+    /// assert_eq!(KeyValue::<(i64, String)>::key_values(&(7i64, "a")), [Value::Int(7), Value::Text("a".into())]);
+    /// ```
+    fn key_values(&self) -> Vec<super::Value>;
+}
+
+impl<K, V: super::SqlValue<K>> KeyValue<K> for V {
+    fn key_values(&self) -> Vec<super::Value> {
+        vec![self.to_value()]
+    }
+}
+
+macro_rules! impl_key_tuple {
+    ($($key:ident $value:ident $index:tt),+) => {
+        impl<$($key, $value: super::SqlValue<$key>),+> KeyValue<($($key,)+)> for ($($value,)+) {
+            fn key_values(&self) -> Vec<super::Value> {
+                vec![$(self.$index.to_value()),+]
+            }
+        }
+    };
+}
+
+impl_key_tuple!(K0 V0 0, K1 V1 1);
+impl_key_tuple!(K0 V0 0, K1 V1 1, K2 V2 2);
+impl_key_tuple!(K0 V0 0, K1 V1 1, K2 V2 2, K3 V3 3);

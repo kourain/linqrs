@@ -4,9 +4,10 @@ use std::marker::PhantomData;
 use super::expr::{AggregateFunction, BinaryOp, Function, Node};
 #[cfg(feature = "sql")]
 use super::{Dialect, FromRow, QueryError, RowReader, SqlQuery};
+use super::entity::assert_key;
 use super::{
-    Direction, Entity, Expr, GroupedQueryable, JoinKind, Projection, QueryModel, QuerySource, SetOperator, Source, SqlValue, Statement, Translator,
-    Value,
+    Direction, Entity, EntityValues, Expr, GroupedQueryable, JoinKind, KeyValue, Projection, QueryModel, QuerySource, SetOperator, Source, SqlValue,
+    Statement, Translator, Value,
 };
 
 type Marker<E, R, O> = PhantomData<fn() -> (E, R, O)>;
@@ -1309,6 +1310,39 @@ impl<E: QuerySource, R, S: Clone> Queryable<E, R, Ordered, S> {
     /// ```
     pub fn last_or_default(&self) -> Scalar<Option<R>, S> {
         self.reversed().take(1).scalar(ScalarKind::Rows(Fetch::FirstOrDefault))
+    }
+}
+
+impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
+    /// The entity with `key`, or `None`, like `DbSet.Find`: a value of the key's type, or a
+    /// tuple of them for a key of several fields. It does not compile for an entity without a
+    /// key. Run it with `execute`, or call `find_async` on a table bound to an async source.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// let sql = User::query().find(7).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "id" = $1 LIMIT 1"#);
+    /// assert_eq!(sql.params, [Value::Int(7)]);
+    /// ```
+    pub fn find<K: KeyValue<E::Key>>(&self, key: K) -> Scalar<Option<E>, S> {
+        const { assert_key::<E>() };
+        let condition = E::KEY
+            .iter()
+            .zip(key.key_values())
+            .map(|(&position, value)| {
+                let column = Node::Column {
+                    table: None,
+                    name: E::COLUMNS[position],
+                };
+                Node::Binary(BinaryOp::Eq, Box::new(column), Box::new(Node::Value(value)))
+            })
+            .reduce(|left, right| Node::Binary(BinaryOp::And, Box::new(left), Box::new(right)))
+            .expect("an entity with a key has a key column");
+        self.filtered(condition).take(1).scalar(ScalarKind::Rows(Fetch::FirstOrDefault))
     }
 }
 

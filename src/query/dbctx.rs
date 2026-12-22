@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::row::read_rows;
-use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, Ordered, QueryError, QuerySource, Queryable, Scalar, SqlQuery, SqlValue, Unordered};
+use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QuerySource, Queryable, Scalar, SqlQuery, SqlValue, Unordered};
 
 /// A query over the whole table of `E` that runs on `S`, like `DbSet<E>`. It is a
 /// [`Queryable`], so every operator applies to it, and operators take `&self`, so a table
@@ -545,4 +545,134 @@ where
     for<'a> &'a S::Target: AsyncExecutor,
 {
     source.target().execute_non_query(query).await.map(super::execute::rows)
+}
+
+// Finding by key
+
+impl<E, O, S> Queryable<E, E, O, S>
+where
+    E: EntityValues + FromRow,
+    S: DataSource,
+    for<'a> &'a S::Target: AsyncExecutor,
+{
+    /// The entity with `key`, or `None`, like `DbSet.FindAsync`. On a blocking source, run
+    /// `find(key).execute()`.
+    ///
+    /// ```ignore
+    /// let eve: Option<User> = db.user.find_async(5).await?;
+    /// let theme = db.setting.find_async("theme").await?;
+    /// ```
+    pub fn find_async<K: KeyValue<E::Key>>(&self, key: K) -> impl Future<Output = Result<Option<E>, QueryError>> + use<E, O, S, K> {
+        self.find(key).execute_async()
+    }
+}
+
+// Contexts
+
+/// A database context: a struct of [`Table`]s on one source, like an Entity Framework
+/// `DbContext` with its `DbSet` properties. `#[derive(DbContext)]` implements it, with a
+/// `new(source)` that binds every table to the source.
+///
+/// On a [`SharedConnection`](super::SharedConnection), the context saves and starts
+/// transactions itself, as `db.SaveChangesAsync()` and `db.Database.BeginTransactionAsync()`
+/// do:
+///
+/// ```ignore
+/// use linqrs::query::{DbContext, SharedConnection, Table};
+///
+/// #[derive(DbContext)]
+/// struct AppDb {
+///     user: Table<User, SharedConnection<SqliteConnection>>,
+///     order: Table<Order, SharedConnection<SqliteConnection>>,
+/// }
+///
+/// let db = AppDb::new(SharedConnection::acquire(&pool).await?);
+/// db.user.add(&user);
+/// db.save_changes_async().await?;
+/// ```
+pub trait DbContext {
+    /// The source every table runs on.
+    type Source: DataSource;
+
+    /// The source every table runs on.
+    ///
+    /// ```ignore
+    /// let pending = db.source().pending_changes();
+    /// ```
+    fn source(&self) -> &Self::Source;
+
+    /// Writes the pending changes of every table, like `SaveChanges`. See
+    /// `SharedConnection::save_changes`.
+    ///
+    /// ```ignore
+    /// db.user.add(&user);
+    /// db.save_changes()?;
+    /// ```
+    fn save_changes(&self) -> Result<usize, QueryError>
+    where
+        Self::Source: BlockingContext,
+    {
+        self.source().save_blocking()
+    }
+
+    /// Starts a transaction that covers every table, like `Database.BeginTransaction()`.
+    ///
+    /// ```ignore
+    /// let transaction = db.begin_transaction()?;
+    /// ```
+    fn begin_transaction(&self) -> Result<<Self::Source as BlockingContext>::Transaction, QueryError>
+    where
+        Self::Source: BlockingContext,
+    {
+        self.source().begin_blocking()
+    }
+
+    /// Writes the pending changes of every table asynchronously, like `SaveChangesAsync`.
+    /// See `SharedConnection::save_changes_async`.
+    ///
+    /// ```ignore
+    /// db.user.add(&user);
+    /// db.save_changes_async().await?;
+    /// ```
+    fn save_changes_async(&self) -> impl Future<Output = Result<usize, QueryError>>
+    where
+        Self::Source: AsyncContext,
+    {
+        self.source().save_async()
+    }
+
+    /// Starts a transaction that covers every table, like
+    /// `Database.BeginTransactionAsync()`.
+    ///
+    /// ```ignore
+    /// let transaction = db.begin_transaction_async().await?;
+    /// ```
+    fn begin_transaction_async(&self) -> impl Future<Output = Result<<Self::Source as AsyncContext>::Transaction, QueryError>>
+    where
+        Self::Source: AsyncContext,
+    {
+        self.source().begin_async()
+    }
+}
+
+/// A source that saves and starts transactions, blocking: a `SharedConnection` of
+/// `rusqlite`.
+#[doc(hidden)]
+pub trait BlockingContext {
+    type Transaction;
+
+    fn save_blocking(&self) -> Result<usize, QueryError>;
+
+    fn begin_blocking(&self) -> Result<Self::Transaction, QueryError>;
+}
+
+/// A source that saves and starts transactions asynchronously: a `SharedConnection` of
+/// `sqlx`.
+#[doc(hidden)]
+pub trait AsyncContext {
+    type Transaction;
+
+    fn save_async(&self) -> impl Future<Output = Result<usize, QueryError>>;
+
+    fn begin_async(&self) -> impl Future<Output = Result<Self::Transaction, QueryError>>;
 }

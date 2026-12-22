@@ -89,6 +89,10 @@ required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 name = "types"
 required-features = ["chrono", "uuid", "dbctx", "db-sqlite", "db-sqlite-async"]
 
+[[test]]
+name = "db_context"
+required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
+
 [dev-dependencies]
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

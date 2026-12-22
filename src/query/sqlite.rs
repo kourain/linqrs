@@ -105,7 +105,7 @@ mod shared {
 
     use super::{execute, fetch};
     use crate::query::shared::Sealed;
-    use crate::query::{Batch, Executor, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
+    use crate::query::{Batch, BlockingContext, Executor, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
 
     impl Sealed for Connection {}
 
@@ -236,6 +236,18 @@ mod shared {
             let results: Result<Vec<_>, _> = queries.iter().map(|query| fetch(&connection, query)).collect();
             end_savepoint(&connection, "linqrs_batch", true)?;
             batch.batch_decode(results?)
+        }
+    }
+
+    impl BlockingContext for SharedConnection<Connection> {
+        type Transaction = SharedTransaction<Connection>;
+
+        fn save_blocking(&self) -> Result<usize, QueryError> {
+            self.save_changes()
+        }
+
+        fn begin_blocking(&self) -> Result<SharedTransaction<Connection>, QueryError> {
+            self.begin_transaction()
         }
     }
 

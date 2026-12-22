@@ -106,7 +106,7 @@ mod shared {
     use super::{execute_on, fetch_on};
     use crate::query::execute::rows;
     use crate::query::shared::Sealed;
-    use crate::query::{AsyncExecutor, Batch, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
+    use crate::query::{AsyncContext, AsyncExecutor, Batch, QueryError, SharedConnection, SharedDriver, SharedTransaction, Sqlite, SqlQuery, Value};
 
     /// A connection of its own, or one borrowed from a pool and given back when the last
     /// clone of the [`SharedConnection`] is dropped.
@@ -373,6 +373,18 @@ mod shared {
                 Some(error) => Err(error),
                 None => batch.batch_decode(results),
             }
+        }
+    }
+
+    impl AsyncContext for SharedConnection<SqliteConnection> {
+        type Transaction = SharedTransaction<SqliteConnection>;
+
+        async fn save_async(&self) -> Result<usize, QueryError> {
+            self.save_changes_async().await
+        }
+
+        async fn begin_async(&self) -> Result<SharedTransaction<SqliteConnection>, QueryError> {
+            self.begin_transaction_async().await
         }
     }
 

@@ -195,17 +195,18 @@ With `db-sqlite` or `db-sqlite-async`, a query runs on SQLite and returns Rust v
 With the `dbctx` feature, a query carries its source, like the provider of an `IQueryable`. `Table<E, S>` is the query over the whole table of `E` on source `S`, like `DbSet<E>`. Keep one per entity in a struct, as a `DbContext` keeps its `DbSet` properties:
 
 ```rust
-use linqrs::query::Table;
+use linqrs::query::{DbContext, Table};
 use linqrs::query::sqlx::SqlitePool;
 
+#[derive(DbContext)]
 struct AppDb {
     user: Table<User, SqlitePool>,
     order: Table<Order, SqlitePool>,
 }
 
-let pool = SqlitePool::connect("sqlite:app.db").await?;
-let db = AppDb { user: Table::from_source(pool.clone()), order: Table::from_source(pool) };
+let db = AppDb::new(SqlitePool::connect("sqlite:app.db").await?);
 
+let found: Option<User> = db.user.find_async(1).await?;
 let user: User = query!(db.user.where_(|m| m.id == 1)).first_async().await?;
 let maybe: Option<User> = query!(db.user.where_(|m| m.id == 9)).first_or_default_async().await?;
 let adults: Vec<User> = query!(db.user.where_(|m| m.age >= 18).order_by(|m| m.name)).to_list_async().await?;
@@ -217,9 +218,13 @@ let pairs = query!(db.user.join(&db.order, |u| u.id, |o| o.user_id).select(|(u, 
 | C# | Rust |
 | --- | --- |
 | `_db.User.Where(m => m.Id == 1).FirstAsync()` | `query!(db.user.where_(\|m\| m.id == 1)).first_async().await?` |
+| `new AppDbContext(options)` | `#[derive(DbContext)]`, then `AppDb::new(source)` |
+| `_db.User.Find(1)`, `FindAsync(1)` | `db.user.find(1).execute()?`, `db.user.find_async(1).await?`, and a tuple for a key of several fields |
 | `ToListAsync`, `FirstOrDefaultAsync`, `SingleAsync`, `CountAsync`, `AnyAsync`, `SumAsync`, ... | `to_list_async`, `first_or_default_async`, `single_async`, `count_async`, `any_async`, `sum_async`, ... |
 | `ToList()` | `to_list()` |
 | `First()`, `Count()`, `Sum()` | `first().execute()`, `count().execute()`, `sum(...).execute()` |
+
+`#[derive(DbContext)]` adds `new(source)`, which binds every `Table` field to the source, and implements `DbContext`, whose `source()` returns it. A field of the source's type receives the source too, and any other field starts from its default. All tables of a context run on one source.
 
 Operators take `&self` and return a new query, as LINQ operators do, so `db.user` stays usable after a query and can be queried through `&AppDb`. The futures borrow nothing, so `tokio::spawn(db.user.count_async())` works.
 
@@ -231,22 +236,21 @@ Every source implements `DataSource`. The async operators run on a `sqlx::Sqlite
 
 ```rust
 use linqrs::query::sqlx::SqliteConnection;
-use linqrs::query::{SharedConnection, Table};
+use linqrs::query::{DbContext, SharedConnection, Table};
 
+#[derive(DbContext)]
 struct AppDb {
-    conn: SharedConnection<SqliteConnection>,
     user: Table<User, SharedConnection<SqliteConnection>>,
     order: Table<Order, SharedConnection<SqliteConnection>>,
 }
 
-let conn = SharedConnection::acquire(&pool).await?;
-let db = AppDb { user: Table::from_source(conn.clone()), order: Table::from_source(conn.clone()), conn };
+let db = AppDb::new(SharedConnection::acquire(&pool).await?);    // one connection for this request
 
 db.user.add(&User { id: 0, name: "Finn".into(), age: 30, email: None });  // INSERT, the database chooses the id
 eve.age += 1;
 db.user.update(&eve);                                                     // UPDATE ... WHERE "id" = ?
 db.order.remove(&old_order);                                              // DELETE ... WHERE "id" = ?
-let rows = db.conn.save_changes_async().await?;                           // all three, or none
+let rows = db.save_changes_async().await?;                                // all three, or none
 ```
 
 | Entity Framework | linqrs |
@@ -255,10 +259,10 @@ let rows = db.conn.save_changes_async().await?;                           // all
 | The key of an added entity, set by `SaveChanges` | `let added = db.user.add(&user)`, then `added.key()` or `added.assign_key(&mut user)` after `save_changes` |
 | `db.Users.Update(user)`, `UpdateRange` | `db.user.update(&user)`, `update_range` |
 | `db.Users.Remove(user)`, `RemoveRange` | `db.user.remove(&user)`, `remove_range` |
-| `SaveChanges()`, `SaveChangesAsync()` | `conn.save_changes()`, `conn.save_changes_async()` |
-| `ChangeTracker.HasChanges()`, `ChangeTracker.Clear()` | `conn.has_changes()`, `conn.discard_changes()` |
-| `Database.BeginTransaction()`, `Commit()`, `Rollback()` | `conn.begin_transaction()`, `commit()`, `rollback()` |
-| `Database.BeginTransactionAsync()`, `CommitAsync()`, `RollbackAsync()` | `conn.begin_transaction_async()`, `commit_async()`, `rollback_async()` |
+| `db.SaveChanges()`, `db.SaveChangesAsync()` | `db.save_changes()`, `db.save_changes_async()`, also on the `SharedConnection` |
+| `ChangeTracker.HasChanges()`, `ChangeTracker.Clear()` | `db.source().has_changes()`, `db.source().discard_changes()` |
+| `db.Database.BeginTransaction()`, `Commit()`, `Rollback()` | `db.begin_transaction()`, `commit()`, `rollback()` |
+| `db.Database.BeginTransactionAsync()`, `CommitAsync()`, `RollbackAsync()` | `db.begin_transaction_async()`, `commit_async()`, `rollback_async()` |
 | `DbUpdateConcurrencyException` | `QueryError::RowNotFound` |
 
 - `add`, `update` and `remove` only queue a `Change`. `save_changes` writes the queue in order inside one savepoint, so a failure rolls back every change of that call and leaves them all queued. Two saves on one connection never write the same change twice. `conn.pending_changes()` lists them, and `Change::to_sql` shows their SQL.

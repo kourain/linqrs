@@ -21,6 +21,8 @@
 - `SharedConnection::connect` creates a missing database unless the URL sets `mode`, as `open` and Microsoft.Data.Sqlite do. A `bool` reads any integer but 0 as `true`. `to_list_async` and `Scalar::execute_async` return futures that borrow nothing, like the other async operators. A setter builder that sets nothing makes `execute_update` return `QueryError::NothingToUpdate` instead of panicking, and `s.set(...)` needs no semicolon at the end of a block.
 - `add` returns an `Added<E>` that receives the key the database generated once `save_changes` commits, read with `key()` or written into the entity with `assign_key`, as Entity Framework sets the key of an added entity. The insert reads it with `RETURNING`, which `Dialect::supports_returning` reports; `EntityValues` gains `set_generated_key`.
 - The `chrono` and `uuid` features add date, time and GUID columns, `NaiveDateTime`, `DateTime<Utc>`, `DateTime<FixedOffset>`, `NaiveDate`, `NaiveTime` and `Uuid`, stored as text in the formats of Entity Framework Core on SQLite, so that databases it wrote read back the same.
+- `find(key)` and `find_async(key)` look an entity up by its key, like `DbSet.Find` and `FindAsync`, with a tuple for a key of several fields. `EntityValues` gains the key's type, `Key`, and `KeyValue` converts the values `find` takes.
+- `#[derive(DbContext)]` turns a struct of `Table` fields on one source into a context, like an Entity Framework `DbContext`: `new(source)` binds every table, and the `DbContext` trait adds `save_changes`, `save_changes_async`, `begin_transaction` and `begin_transaction_async` on a `SharedConnection`.
 
 ## 0.1.0
 
