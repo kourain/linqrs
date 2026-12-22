@@ -107,9 +107,17 @@ impl TempFile {
         format!("sqlite:{}", self.0.display().to_string().replace('\\', "/"))
     }
 
+    /// Deletes the file. Windows deletes no open file, and an async connection closes on a thread
+    /// of its own, a moment after it is dropped.
     fn remove(&self) {
         for suffix in ["", "-journal", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            let path = format!("{}{suffix}", self.0.display());
+            for _ in 0..200 {
+                match std::fs::remove_file(&path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(5)),
+                    _ => break,
+                }
+            }
         }
     }
 }

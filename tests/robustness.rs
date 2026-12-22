@@ -209,6 +209,7 @@ async fn a_pooled_connection_left_in_a_save_is_not_reused() {
         drop((children, conn));
         pool.execute("INSERT INTO users (name, age) VALUES ('Finn', 30)").await.unwrap();
         assert_eq!(committed_names(&file), seeded_and(&["Finn"]), "after {polls} polls");
+        pool.close().await;
         ended
     })
     .await;
@@ -228,6 +229,7 @@ async fn a_pooled_connection_left_in_a_commit_is_not_reused() {
     drop((reader, users, conn));
     pool.execute("INSERT INTO users (name, age) VALUES ('Finn', 30)").await.unwrap();
     assert_eq!(committed_names(&file).last().unwrap(), "Finn");
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -240,6 +242,7 @@ async fn a_pooled_connection_left_in_a_transaction_is_not_reused() {
         drop(conn);
         pool.execute("INSERT INTO users (name, age) VALUES ('Finn', 30)").await.unwrap();
         assert_eq!(committed_names(&file), seeded_and(&["Finn"]), "after {polls} polls");
+        pool.close().await;
         ended
     })
     .await;
