@@ -72,6 +72,8 @@ mod chrono_types {
     }
 
     impl FromValue for NaiveDateTime {
+        const SQL_TYPE: &'static str = "TEXT";
+
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, parse_date_time)
         }
@@ -87,6 +89,8 @@ mod chrono_types {
 
     /// Reads a time without an offset as UTC, and converts one with an offset to UTC.
     impl FromValue for DateTime<Utc> {
+        const SQL_TYPE: &'static str = "TEXT";
+
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, |text| match parse_date_time(text) {
                 Some(naive) => Some(naive.and_utc()),
@@ -105,6 +109,8 @@ mod chrono_types {
     impl FromValue for DateTime<FixedOffset> {
         const KIND: ValueKind = ValueKind::Instant;
 
+        const SQL_TYPE: &'static str = "TEXT";
+
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, parse_with_offset)
         }
@@ -118,6 +124,8 @@ mod chrono_types {
     }
 
     impl FromValue for NaiveDate {
+        const SQL_TYPE: &'static str = "TEXT";
+
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, |text| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok())
         }
@@ -132,6 +140,8 @@ mod chrono_types {
     }
 
     impl FromValue for NaiveTime {
+        const SQL_TYPE: &'static str = "TEXT";
+
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, |text| {
                 ["%H:%M:%S%.f", "%H:%M"].iter().find_map(|format| NaiveTime::parse_from_str(text.trim(), format).ok())
@@ -160,6 +170,8 @@ mod uuid_types {
     /// Reads text in any case, or 16 bytes in the order of .NET's `Guid.ToByteArray`, which
     /// Microsoft.Data.Sqlite writes for a `Guid` bound as a blob.
     impl FromValue for Uuid {
+        const SQL_TYPE: &'static str = "TEXT";
+
         fn from_value(value: Value) -> Result<Self, Value> {
             match value {
                 Value::Text(text) => Uuid::parse_str(text.trim()).map_err(|_| Value::Text(text)),
@@ -211,6 +223,8 @@ mod decimal_types {
     /// Reads text, and also integers and reals for a column that stores numbers.
     impl FromValue for Decimal {
         const KIND: ValueKind = ValueKind::Decimal;
+
+        const SQL_TYPE: &'static str = "TEXT";
 
         fn from_value(value: Value) -> Result<Self, Value> {
             match value {

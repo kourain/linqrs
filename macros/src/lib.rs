@@ -1,5 +1,6 @@
 //! Macros for the `linqrs` crate. Use them through `linqrs`, which re-exports them.
 
+mod db_enum;
 mod dbctx;
 mod entity;
 mod translate;
@@ -35,6 +36,50 @@ use syn::{DeriveInput, ExprClosure, parse_macro_input};
 pub fn derive_entity(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     entity::expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Lets an enum be the type of a column, by implementing `SqlValue` and `FromValue` for it.
+///
+/// A variant is stored as its number, as Entity Framework stores an enum by default: `0`, `1` and
+/// so on, or the one it declares with `= 10`. `#[db_enum(text)]` on the enum stores the name of the
+/// variant instead, like `HasConversion<string>()`, or the one that `#[db_enum(name = "...")]`
+/// gives it. The variants have no fields.
+///
+/// ```no_run
+/// use linqrs::query;
+/// use linqrs::query::{DbEnum, Entity, Postgres, Value};
+///
+/// #[derive(DbEnum)]
+/// enum Status {
+///     New,
+///     Paid,
+///     Cancelled = 10,
+/// }
+///
+/// #[derive(DbEnum)]
+/// #[db_enum(text)]
+/// enum Carrier {
+///     Post,
+///     #[db_enum(name = "bike courier")]
+///     Bike,
+/// }
+///
+/// #[derive(Entity)]
+/// #[entity(table = "orders")]
+/// struct Order {
+///     id: i64,
+///     status: Status,
+///     carrier: Option<Carrier>,
+/// }
+///
+/// let sql = query!(Order::query().where_(|o| o.status == Status::Paid && o.carrier == Some(Carrier::Bike)).select(|o| o.id)).to_sql(&Postgres);
+/// assert_eq!(sql.sql, r#"SELECT "id" FROM "orders" WHERE "status" = $1 AND "carrier" = $2"#);
+/// assert_eq!(sql.params, [Value::Int(1), Value::Text("bike courier".into())]);
+/// ```
+#[proc_macro_derive(DbEnum, attributes(db_enum))]
+pub fn derive_db_enum(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    db_enum::expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Implements `DbContext` for a struct of `Table<E, S>` fields on one source `S`, like an

@@ -50,7 +50,7 @@ Operators that throw in .NET return a value instead. `first`, `element_at` and `
 | --- | --- | --- |
 | `sql` | yes | The built-in translator: `to_sql` with `Postgres`, `Sqlite` or `MySql` returns SQL text and its parameters. |
 | `sea-query` | no | `translate(&SeaQuery)` returns a `sea_query::SelectStatement` for SeaORM, `sea-query-binder` or any sea-query backend. |
-| `query` | with either | `Queryable`, `#[derive(Entity)]`, `query!` and `expr!`, without a translator. |
+| `query` | with either | `Queryable`, `#[derive(Entity)]`, `#[derive(DbEnum)]`, `query!` and `expr!`, without a translator. |
 | `db-sqlite` | no | Runs queries on SQLite with `rusqlite`: `to_list_on(&connection)` and `execute_on(&connection)`. Includes `sql`. |
 | `db-sqlite-async` | no | Runs queries on SQLite with `sqlx` and Tokio: `to_list_on_async(&pool)` and `execute_on_async(&pool)`. Includes `sql`. |
 | `dbctx` | no | Binds a query to a connection or pool, like `DbSet<T>`: `Table<E, S>`, `to_list()`, `first_async()`. Combine it with `db-sqlite` or `db-sqlite-async`. |
@@ -472,7 +472,7 @@ let ran = db.migrate_async(MIGRATIONS).await?;  // the ids it applied now
 | `__EFMigrationsHistory` | `__linqrs_migrations` |
 | Write-ahead logging in a database it creates | the same in a database without tables, by `ensure_created` and `migrate` |
 
-- `ensure_created` creates each table of the context that does not exist, as Entity Framework creates it on SQLite: a single generated integer key is `INTEGER NOT NULL CONSTRAINT "PK_users" PRIMARY KEY AUTOINCREMENT`, another key a `PRIMARY KEY` constraint, and a field that is not an `Option` is `NOT NULL`. Integers and `bool` are `INTEGER`, floats `REAL`, text, dates, times, GUIDs and decimals `TEXT`, and `Vec<u8>` `BLOB`; `#[entity(sql_type = "...")]` sets another type. It returns whether it created one, and runs on any source.
+- `ensure_created` creates each table of the context that does not exist, as Entity Framework creates it on SQLite: a single generated integer key is `INTEGER NOT NULL CONSTRAINT "PK_users" PRIMARY KEY AUTOINCREMENT`, another key a `PRIMARY KEY` constraint, and a field that is not an `Option` is `NOT NULL`. Integers and `bool` are `INTEGER`, floats `REAL`, text, dates, times, GUIDs and decimals `TEXT`, `Vec<u8>` `BLOB`, and an [enum](#enums) `INTEGER` or `TEXT`; `#[entity(sql_type = "...")]` sets another type for a field, and `SQL_TYPE` in `FromValue` the type of your own types. It returns whether it created one, and runs on any source.
 - `ensure_deleted` empties the database. Entity Framework deletes the file, but here the connection keeps it open, so `ensure_deleted` drops every table and view in one transaction, also those the context does not have, whatever foreign keys connect them. The history of the migrations goes too, so `migrate` starts again from the first one. It returns whether there was anything to drop, and runs on any source too. To drop only the tables of the context, run `drop_sql()` of each of `AppDb::tables()`.
 - `ensure_created` and `migrate` turn on write-ahead logging in a database that has no tables yet, as Entity Framework does in one that it creates: a writer and the readers then do not wait for each other. The database keeps it, and has a `-wal` and a `-shm` file beside it while it is open. The newest changes can be in the `-wal` file only, so copy a database in use with `VACUUM INTO`, not the file alone. A database with tables keeps the journal it has, and so does one that is created in a transaction that is open; `PRAGMA journal_mode = WAL` or `DELETE` changes it.
 - Write-ahead logging does not work on a network drive. To create a database without it, choose a journal for the connection first: `PRAGMA journal_mode = TRUNCATE`, or `journal_mode(SqliteJournalMode::Truncate)` in the options of `sqlx`. `Delete` is SQLite's default and looks like no choice. In the options of `sqlx` it changes the journal back on each new connection, which then fails with "database is locked" while another one is open.
@@ -523,7 +523,56 @@ Dates and times without an offset sort as text in time order. Decimals and times
 - Decimals compare, sort, group and calculate as numbers, without rounding to floating point: `query!(db.line.sum(|l| l.price * Decimal::from(l.quantity)))` is exact. `average` returns an `f64`. A result that does not fit a `Decimal`, or text that is not a number, is an error, and a division by zero is `NULL`, as for other numbers in SQLite.
 - Times with an offset compare, sort and group as moments, so `10:00+02:00` equals `08:00+00:00`. Entity Framework refuses these comparisons on SQLite.
 
-A type of your own that wraps one of them, such as `struct Price(Decimal)`, sets `const KIND: ValueKind = ValueKind::Decimal` in its `FromValue`.
+A type of your own that wraps one of them, such as `struct Price(Decimal)`, sets `const KIND: ValueKind = ValueKind::Decimal` in its `FromValue`, and `const SQL_TYPE: &'static str = Decimal::SQL_TYPE` for the tables that `ensure_created` creates.
+
+### Enums
+
+`#[derive(DbEnum)]` makes an enum the type of a column. A variant is stored as its number, as Entity Framework stores an enum by default. `#[db_enum(text)]` stores its name instead, like `HasConversion<string>()`:
+
+```rust
+use linqrs::query::{DbEnum, Entity};
+
+#[derive(DbEnum, Debug, Clone, Copy, PartialEq)]
+enum Status {
+    New,                              // 0
+    Paid,                             // 1
+    Cancelled = 10,
+}
+
+#[derive(DbEnum, Debug, Clone, Copy, PartialEq)]
+#[db_enum(text)]
+enum Carrier {
+    Post,                             // 'Post'
+    #[db_enum(name = "bike courier")]
+    Bike,                             // 'bike courier'
+}
+
+#[derive(Entity)]
+#[entity(table = "shipments")]
+struct Shipment {
+    id: i64,
+    status: Status,                   // INTEGER NOT NULL
+    carrier: Option<Carrier>,         // TEXT
+}
+
+let open = [Status::New, Status::Paid];
+let shipments = query!(db.shipment.where_(|s| open.contains(&s.status) && s.carrier != Some(Carrier::Post))).to_list()?;
+let totals: Vec<(Status, usize)> = query!(db.shipment.group_by(|s| s.status).select(|g| (g.key(), g.count()))).to_list()?;
+query!(db.shipment.where_(|s| s.id == 7).execute_update(|s| s.status.set(Status::Cancelled)))?;
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| An enum property, stored as a number | `#[derive(DbEnum)]` on the enum |
+| `Properties<Carrier>().HaveConversion<string>()` | `#[db_enum(text)]` on the enum |
+| A converter with other names | `#[db_enum(name = "...")]` on a variant |
+| `(int)s.Status` | `s.status as i32`, for an enum stored as its number |
+
+- The enum decides how it is stored, in every column. `HasConversion<string>()` decides for one property in Entity Framework; here a value in a closure does not know the column it is compared with, only its type. `#[entity(sql_type = "TEXT")]` on a field sets the type of the column and nothing more, while `[Column(TypeName = "TEXT")]` makes Entity Framework store the name.
+- An enum sorts and compares by what is stored: `order_by(|s| s.status)` by the number, and for a text enum by the name, as text, as in Entity Framework.
+- A number or name without a variant is an error, `QueryError::Conversion`. An enum in C# can hold any number, one in Rust only its variants. A text enum reads what Entity Framework reads: the name, also in other letter case, or the number that the column held before it held names, and an empty text as the variant `0`. A filter finds the exact name only.
+- The numbers count from the first variant, so a new variant at the front or in the middle changes the ones after it, as in C#: add it at the end, or write the numbers.
+- An enum can be the key of an entity or a concurrency token. The database does not generate an enum key, also when it is a number.
 
 ### Rows and errors
 
@@ -532,7 +581,7 @@ Rows are read in the order of the select list:
 - `#[derive(Entity)]` implements `FromRow`, so an entity reads its columns in field order.
 - A `select` reads one column type or a tuple of them.
 - A join reads a tuple of entities. The inner side of a `left_join` is `None` when all its columns are `NULL`.
-- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>` and `Option` of any of them. With the `chrono`, `uuid` and `rust_decimal` features, also dates, times, GUIDs and decimals, above. Implement `FromValue` to read your own. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
+- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>`, enums, and `Option` of any of them. With the `chrono`, `uuid` and `rust_decimal` features, also dates, times, GUIDs and decimals, above. Implement `FromValue` to read your own, and `SqlValue` to write it. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
 
 Failures follow .NET and are returned as `QueryError`:
 
@@ -540,7 +589,7 @@ Failures follow .NET and are returned as `QueryError`:
 | --- | --- |
 | `First`, `Single`, `Last` or `ElementAt` on no rows: `InvalidOperationException` | `NoElements` |
 | `Single` or `SingleOrDefault` on two rows: `InvalidOperationException` | `MoreThanOneElement` |
-| `NULL` read into a non-nullable property | `Conversion`, with the column position, the Rust type and the value |
+| `NULL` read into a non-nullable property, or a text that is no name of an enum | `Conversion`, with the column position, the Rust type and the value |
 | `ExecuteUpdate` without a setter | `NothingToUpdate` |
 | A database error, such as `SqliteException` | `Database`, with the driver's error |
 

@@ -11,7 +11,7 @@ use db_common::{File, TempFile, at_every_wait, cancel_after};
 use linqrs::query;
 use linqrs::query::sqlx::{Executor as _, Row as _, SqliteConnection, SqlitePool};
 use linqrs::query::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use linqrs::query::{DbContext, Entity, Migration, QueryError, SharedConnection, Table, TableSchema};
+use linqrs::query::{DbContext, Entity, FromValue, Migration, QueryError, SharedConnection, SqlValue, Table, TableSchema, Value};
 use query_common::{Order, OrderLine, User};
 
 /// A key of two fields, a column typed by hand, and a row version.
@@ -68,6 +68,61 @@ fn tables_are_created_as_entity_framework_creates_them() {
     // An entity without a key gets no primary key.
     assert_eq!(TableSchema::of::<OrderLine>().create_sql(), r#"CREATE TABLE IF NOT EXISTS "order_line" ("order_id" INTEGER NOT NULL, "quantity" INTEGER NOT NULL)"#);
     assert_eq!(Db::tables().iter().map(TableSchema::name).collect::<Vec<_>>(), ["users", "orders"]);
+}
+
+/// The type of a column comes from the type of its field, whatever name the field gives it.
+#[test]
+fn columns_take_their_type_from_the_rust_type() {
+    /// A type of one's own that says how SQLite stores it, and one that leaves it open.
+    struct Code(String);
+    struct Anything(Value);
+
+    impl SqlValue<Code> for Code {
+        fn to_value(&self) -> Value {
+            self.0.to_value()
+        }
+    }
+
+    impl FromValue for Code {
+        const SQL_TYPE: &'static str = "TEXT COLLATE NOCASE";
+
+        fn from_value(value: Value) -> Result<Self, Value> {
+            String::from_value(value).map(Code)
+        }
+    }
+
+    impl SqlValue<Anything> for Anything {
+        fn to_value(&self) -> Value {
+            self.0.clone()
+        }
+    }
+
+    impl FromValue for Anything {
+        fn from_value(value: Value) -> Result<Self, Value> {
+            Ok(Anything(value))
+        }
+    }
+
+    type Weight = f32;
+    type Note = Option<Vec<u8>>;
+
+    #[derive(Entity)]
+    #[entity(table = "parts")]
+    struct Part {
+        id: i64,
+        code: Code,
+        former: Option<Code>,
+        weight: Weight,
+        note: Note,
+        extra: Anything,
+        #[entity(sql_type = "ANY")]
+        more: Option<Anything>,
+    }
+
+    assert_eq!(
+        TableSchema::of::<Part>().create_sql(),
+        r#"CREATE TABLE IF NOT EXISTS "parts" ("id" INTEGER NOT NULL CONSTRAINT "PK_parts" PRIMARY KEY AUTOINCREMENT, "code" TEXT COLLATE NOCASE NOT NULL, "former" TEXT COLLATE NOCASE, "weight" REAL NOT NULL, "note" BLOB, "extra" NOT NULL, "more" ANY)"#
+    );
 }
 
 // Creating and deleting

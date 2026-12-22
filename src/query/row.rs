@@ -159,7 +159,8 @@ impl RowReader {
     }
 }
 
-/// Rust types read from one column. Implement it to read your own column types.
+/// Rust types read from one column. `#[derive(DbEnum)]` implements it for an enum; implement it to
+/// read other column types of your own.
 pub trait FromValue: Sized {
     /// How values of the type compare in a query. Set it for a type that wraps a decimal or a
     /// time with an offset, such as `struct Price(Decimal)`.
@@ -170,6 +171,16 @@ pub trait FromValue: Sized {
     /// assert_eq!(i64::KIND, ValueKind::Plain);
     /// ```
     const KIND: ValueKind = ValueKind::Plain;
+
+    /// The type of a column of this type on SQLite, for `ensure_created`. By default the column
+    /// gets no type, and SQLite keeps each value in it as it is.
+    ///
+    /// ```no_run
+    /// use linqrs::query::FromValue;
+    ///
+    /// assert_eq!((bool::SQL_TYPE, String::SQL_TYPE), ("INTEGER", "TEXT"));
+    /// ```
+    const SQL_TYPE: &'static str = "";
 
     /// Converts a column's value, or returns it back when it does not convert.
     ///
@@ -187,6 +198,8 @@ macro_rules! impl_from_int {
     ($($ty:ty),*) => {
         $(
             impl FromValue for $ty {
+                const SQL_TYPE: &'static str = "INTEGER";
+
                 fn from_value(value: Value) -> Result<Self, Value> {
                     match value {
                         Value::Int(number) => <$ty>::try_from(number).map_err(|_| value),
@@ -202,6 +215,8 @@ macro_rules! impl_from_int {
 impl_from_int!(i8, i16, i32, i64, u8, u16, u32, u64, usize);
 
 impl FromValue for f64 {
+    const SQL_TYPE: &'static str = "REAL";
+
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
             Value::Float(number) => Ok(number),
@@ -213,12 +228,16 @@ impl FromValue for f64 {
 }
 
 impl FromValue for f32 {
+    const SQL_TYPE: &'static str = "REAL";
+
     fn from_value(value: Value) -> Result<Self, Value> {
         f64::from_value(value).map(|number| number as f32)
     }
 }
 
 impl FromValue for bool {
+    const SQL_TYPE: &'static str = "INTEGER";
+
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
             Value::Bool(flag) => Ok(flag),
@@ -231,6 +250,8 @@ impl FromValue for bool {
 }
 
 impl FromValue for String {
+    const SQL_TYPE: &'static str = "TEXT";
+
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
             Value::Text(text) => Ok(text),
@@ -240,6 +261,8 @@ impl FromValue for String {
 }
 
 impl FromValue for Vec<u8> {
+    const SQL_TYPE: &'static str = "BLOB";
+
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
             Value::Blob(bytes) => Ok(bytes),
@@ -256,6 +279,11 @@ impl FromValue for Value {
 
 /// Rust types read from a result row: a column type, an `Option`, a tuple of them, or an
 /// entity, for which `#[derive(Entity)]` implements it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be read from a row",
+    note = "a column is read with `FromValue` and written with `SqlValue`, which `#[derive(DbEnum)]` implements for an enum",
+    note = "an entity is read with `#[derive(Entity)]`"
+)]
 pub trait FromRow: Sized {
     /// The number of columns the type reads.
     const WIDTH: usize;
@@ -263,6 +291,10 @@ pub trait FromRow: Sized {
     /// How the value compares in a query, for a row of one column.
     #[doc(hidden)]
     const KIND: ValueKind = ValueKind::Plain;
+
+    /// The SQLite type of the column, for a row of one column.
+    #[doc(hidden)]
+    const SQL_TYPE: &'static str = "";
 
     /// Whether the value can be `NULL`.
     #[doc(hidden)]
@@ -306,6 +338,8 @@ impl<T: FromValue> FromRow for T {
 
     const KIND: ValueKind = <T as FromValue>::KIND;
 
+    const SQL_TYPE: &'static str = <T as FromValue>::SQL_TYPE;
+
     fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
         row.read()
     }
@@ -317,6 +351,8 @@ impl<T: FromRow> FromRow for Option<T> {
     const WIDTH: usize = T::WIDTH;
 
     const KIND: ValueKind = T::KIND;
+
+    const SQL_TYPE: &'static str = T::SQL_TYPE;
 
     const NULLABLE: bool = true;
 

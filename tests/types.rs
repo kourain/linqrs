@@ -2,7 +2,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZon
 use linqrs::query;
 use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
 use linqrs::query::sqlx::{Executor as _, SqliteConnection, SqlitePool};
-use linqrs::query::{Entity, MySql, Postgres, SharedConnection, SqlValue, Sqlite, Table, Value};
+use linqrs::query::{Entity, MySql, Postgres, SharedConnection, SqlValue, Sqlite, Table, TableSchema, Value};
 use uuid::Uuid;
 
 const SCHEMA: &str = "
@@ -74,6 +74,18 @@ fn values_use_the_formats_of_entity_framework() {
     assert_eq!(text(NaiveTime::from_hms_opt(8, 30, 0).unwrap()), "08:30:00");
     assert_eq!(text(NaiveTime::from_hms_milli_opt(8, 30, 0, 250).unwrap()), "08:30:00.2500000");
     assert_eq!(text(Uuid::from_u128(0x7e3a_0f44_1b2c_4d5e_8f60_7182_93a4_b5c6)), "7E3A0F44-1B2C-4D5E-8F60-718293A4B5C6");
+}
+
+#[test]
+fn columns_of_these_types_are_text() {
+    assert_eq!(
+        TableSchema::of::<Event>().create_sql(),
+        r#"CREATE TABLE IF NOT EXISTS "events" ("id" INTEGER NOT NULL CONSTRAINT "PK_events" PRIMARY KEY AUTOINCREMENT, "name" TEXT NOT NULL, "at" TEXT NOT NULL, "day" TEXT NOT NULL, "time" TEXT NOT NULL, "stamp" TEXT NOT NULL, "local" TEXT NOT NULL, "guid" TEXT NOT NULL, "ended" TEXT)"#
+    );
+    assert_eq!(
+        TableSchema::of::<Product>().create_sql(),
+        r#"CREATE TABLE IF NOT EXISTS "products" ("product_id" INTEGER NOT NULL CONSTRAINT "PK_products" PRIMARY KEY AUTOINCREMENT, "price" TEXT NOT NULL, "discount" TEXT)"#
+    );
 }
 
 #[test]
@@ -412,6 +424,8 @@ fn a_type_that_wraps_a_decimal_compares_as_one() {
     impl FromValue for Price {
         const KIND: ValueKind = ValueKind::Decimal;
 
+        const SQL_TYPE: &'static str = Decimal::SQL_TYPE;
+
         fn from_value(value: Value) -> Result<Self, Value> {
             Decimal::from_value(value).map(Price)
         }
@@ -425,6 +439,10 @@ fn a_type_that_wraps_a_decimal_compares_as_one() {
         price: Price,
     }
 
+    assert_eq!(
+        TableSchema::of::<Item>().create_sql(),
+        r#"CREATE TABLE IF NOT EXISTS "products" ("product_id" INTEGER NOT NULL CONSTRAINT "PK_products" PRIMARY KEY AUTOINCREMENT, "price" TEXT NOT NULL)"#
+    );
     let connection = shop("TEXT");
     let limit = Price(Decimal::from(10));
     let items = query!(Item::query().where_(|i| i.price >= limit).order_by(|i| i.price)).to_list_on(&connection).unwrap();

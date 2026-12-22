@@ -14,7 +14,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             Fields::Named(fields) => &fields.named,
             _ => return Err(syn::Error::new(ident.span(), "`#[derive(Entity)]` needs a struct with named fields")),
         },
-        _ => return Err(syn::Error::new(ident.span(), "`#[derive(Entity)]` supports structs only")),
+        _ => return Err(syn::Error::new(ident.span(), "`#[derive(Entity)]` supports structs only; an enum that is a column derives `DbEnum`")),
     };
 
     let table = match struct_attributes(&input.attrs)? {
@@ -63,11 +63,13 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         } else if name.unraw() == type_id {
             type_id_field = Some(position);
         }
-        let (sql_type, nullable) = column_type(&field.ty);
-        let sql_type = attributes.sql_type.clone().unwrap_or_else(|| sql_type.to_owned());
-        column_types.push(quote!((#sql_type, #nullable)));
         let field_vis = &field.vis;
         let ty = &field.ty;
+        let sql_type = match &attributes.sql_type {
+            Some(sql_type) => quote!(#sql_type),
+            None => quote!(<#ty as ::linqrs::query::FromRow>::SQL_TYPE),
+        };
+        column_types.push(quote!((#sql_type, <#ty as ::linqrs::query::FromRow>::NULLABLE)));
         handle_fields.push(quote!(#field_vis #name: ::linqrs::query::Column<#ty>));
         handle_values.push(quote!(#name: ::linqrs::query::Column::new(#column).in_table(table)));
         column_names.push(column);
@@ -236,32 +238,6 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<Option<LitStr>> {
         })?;
     }
     Ok(found)
-}
-
-/// The SQLite type of a column of type `ty`, and whether it can be `NULL`, as Entity Framework
-/// maps CLR types on SQLite. A type it does not know gets no declared type, which SQLite accepts.
-fn column_type(ty: &Type) -> (&'static str, bool) {
-    let Type::Path(path) = ty else {
-        return ("", false);
-    };
-    let Some(segment) = path.path.segments.last() else {
-        return ("", false);
-    };
-    let argument = match &segment.arguments {
-        syn::PathArguments::AngleBracketed(arguments) => arguments.args.iter().find_map(|argument| match argument {
-            syn::GenericArgument::Type(ty) => Some(ty),
-            _ => None,
-        }),
-        _ => None,
-    };
-    match (segment.ident.to_string().as_str(), argument) {
-        ("Option", Some(inner)) => (column_type(inner).0, true),
-        ("Vec", Some(Type::Path(inner))) if inner.path.is_ident("u8") => ("BLOB", false),
-        ("i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "bool", _) => ("INTEGER", false),
-        ("f32" | "f64", _) => ("REAL", false),
-        ("String" | "NaiveDateTime" | "NaiveDate" | "NaiveTime" | "DateTime" | "Uuid" | "Decimal", _) => ("TEXT", false),
-        _ => ("", false),
-    }
 }
 
 /// Whether `ty` is written as a primitive integer type, such as `i64`.

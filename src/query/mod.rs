@@ -89,7 +89,7 @@ pub use execute::AsyncStreamExecutor;
 pub use futures_core::Stream;
 pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node, Number, NumberType, Setters};
 pub use group::{Group, GroupedQueryable};
-pub use linqrs_macros::Entity;
+pub use linqrs_macros::{DbEnum, Entity};
 #[cfg(feature = "dbctx")]
 pub use linqrs_macros::DbContext;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};

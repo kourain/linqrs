@@ -2,7 +2,7 @@
 
 use super::entity::HISTORY_TABLE;
 use super::expr::{BinaryOp, Function, LikeKind, Node};
-use super::{Expr, Number, SqlValue};
+use super::{Expr, Number, NumberType, SqlValue, Value};
 
 /// Panics for the name of the history, which no entity can take. In a constant, as
 /// `#[derive(Entity)]` calls it, that is a compile error. Names have no case in SQLite.
@@ -11,6 +11,39 @@ pub const fn check_table_name(name: &str) {
         !name.eq_ignore_ascii_case(HISTORY_TABLE),
         "this table name is reserved for the history of the migrations, which `applied_migrations` returns"
     );
+}
+
+/// Panics for the number of an enum's variant that an integer column cannot hold. In a constant,
+/// as `#[derive(DbEnum)]` calls it, that is a compile error.
+pub const fn check_variant_number(number: i128) {
+    assert!(number >= i64::MIN as i128 && number <= i64::MAX as i128, "the number of this variant does not fit a column, which holds 64 bits with a sign");
+}
+
+/// The position in `numbers` of the variant that `value` is the number of.
+pub fn variant_of_number(value: &Value, numbers: &[i128]) -> Option<usize> {
+    let Value::Int(number) = value else {
+        return None;
+    };
+    numbers.iter().position(|found| *found == i128::from(*number))
+}
+
+/// The position in `names` of the variant that `value` is the name of, read as Entity Framework
+/// reads the enum of a `HasConversion<string>()`: also in other letter case, or as the number that
+/// the column held before it held names. An empty text is `0`: its migration that adds a required
+/// column gives the rows of the table one.
+pub fn variant_of_text(value: &Value, numbers: &[i128], names: &[&str]) -> Option<usize> {
+    let Value::Text(text) = value else {
+        return variant_of_number(value, numbers);
+    };
+    let trimmed = text.trim();
+    if let Some(position) = names.iter().position(|name| name == text || *name == trimmed) {
+        return Some(position);
+    }
+    let lower = trimmed.to_lowercase();
+    names.iter().position(|name| name.to_lowercase() == lower).or_else(|| {
+        let number = if trimmed.is_empty() { 0 } else { trimmed.parse().ok()? };
+        numbers.iter().position(|found| *found == number)
+    })
 }
 
 fn boxed<T>(expr: Expr<T>) -> Box<Node> {
@@ -26,7 +59,7 @@ pub fn value<T, V: SqlValue<T> + ?Sized>(value: &V) -> Expr<T> {
 }
 
 pub fn null<T>() -> Expr<Option<T>> {
-    Expr::new(Node::Value(super::Value::Null))
+    Expr::new(Node::Value(Value::Null))
 }
 
 /// `Some(value)`: the value where a nullable one is expected, which SQL does not distinguish.
@@ -131,7 +164,7 @@ pub fn len(operand: Expr<String>) -> Expr<usize> {
 }
 
 pub fn is_empty(operand: Expr<String>) -> Expr<bool> {
-    binary(BinaryOp::Eq, operand, Expr::new(Node::Value(super::Value::Text(String::new()))))
+    binary(BinaryOp::Eq, operand, Expr::new(Node::Value(Value::Text(String::new()))))
 }
 
 pub fn trim(operand: Expr<String>) -> Expr<String> {
@@ -178,12 +211,26 @@ pub fn powf<T>(base: Expr<T>, exponent: Expr<T>) -> Expr<T> {
     call(Function::Power, vec![base.into_node(), exponent.into_node()])
 }
 
+/// What `as` converts: a number, or an enum that is stored as one.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a number that a query can convert",
+    note = "convert an `Option` after `unwrap_or`, as in `u.age.unwrap_or(0) as f64`",
+    note = "an enum that derives `DbEnum` is a number, unless `#[db_enum(text)]` stores its name"
+)]
+pub trait AsNumber {
+    const TYPE: NumberType;
+}
+
+impl<T: Number> AsNumber for T {
+    const TYPE: NumberType = <T as Number>::TYPE;
+}
+
 /// `operand as T`.
-pub fn cast<F: Number, T: Number>(operand: Expr<F>) -> Expr<T> {
+pub fn cast<F: AsNumber, T: Number>(operand: Expr<F>) -> Expr<T> {
     Expr::new(Node::Cast {
         operand: boxed(operand),
         from: F::TYPE,
-        to: T::TYPE,
+        to: <T as Number>::TYPE,
     })
 }
 

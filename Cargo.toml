@@ -107,6 +107,10 @@ name = "nulls"
 required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 
 [[test]]
+name = "enums"
+required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
+
+[[test]]
 name = "tracking"
 required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 

@@ -1,7 +1,7 @@
 mod query_common;
 
 use linqrs::query;
-use linqrs::query::{Entity, SeaQuery};
+use linqrs::query::{DbEnum, Entity, SeaQuery};
 use query_common::User;
 use sea_query::{MysqlQueryBuilder, PostgresQueryBuilder, SqliteQueryBuilder, Value};
 
@@ -63,6 +63,36 @@ fn negation_and_column_patterns_are_portable() {
     }
     let sql = statement.to_string(MysqlQueryBuilder);
     assert!(sql.ends_with("WHERE (0) - `age` < 0 AND `name` LIKE CONCAT('%', `name`)"), "{sql}");
+}
+
+#[test]
+fn enums_are_numbers_or_names() {
+    #[derive(DbEnum)]
+    enum Role {
+        Member,
+        Admin,
+    }
+
+    #[derive(DbEnum)]
+    #[db_enum(text)]
+    enum Theme {
+        Light,
+        Dark,
+    }
+
+    #[derive(Entity)]
+    #[entity(table = "members")]
+    struct Member {
+        id: i64,
+        role: Role,
+        theme: Theme,
+    }
+
+    let roles = [Role::Member, Role::Admin];
+    let members = query!(Member::query().where_(|m| roles.contains(&m.role) && (m.theme == Theme::Dark || m.theme != Theme::Light)).select(|m| (m.id, m.role as i32)));
+    let (sql, values) = members.translate(&SeaQuery).build(PostgresQueryBuilder);
+    assert_eq!(sql, r#"SELECT "id", CAST("role" AS INTEGER) FROM "members" WHERE "role" IN ($1, $2) AND ("theme" = $3 OR "theme" <> $4)"#);
+    assert_eq!(values.0, [Value::BigInt(Some(0)), Value::BigInt(Some(1)), Value::String(Some("Dark".into())), Value::String(Some("Light".into()))]);
 }
 
 #[test]

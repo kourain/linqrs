@@ -1,7 +1,7 @@
 mod query_common;
 
 use linqrs::query;
-use linqrs::query::{Entity, Postgres, Value};
+use linqrs::query::{DbEnum, Entity, MySql, Postgres, Sqlite, Value};
 use query_common::{OrderLine, User};
 
 #[test]
@@ -67,6 +67,46 @@ fn contains_on_a_captured_collection_becomes_in() {
     let none: [i64; 0] = [];
     let sql = query!(User::query().where_(|u| none.contains(&u.id))).to_sql(&Postgres);
     assert!(sql.sql.ends_with("WHERE 1 = 0"), "{}", sql.sql);
+}
+
+#[test]
+fn enums_are_numbers_or_names() {
+    #[derive(DbEnum)]
+    enum Status {
+        Open = 1,
+        Closed,
+    }
+
+    #[derive(DbEnum)]
+    #[db_enum(text)]
+    enum Color {
+        Red,
+        #[db_enum(name = "dark blue")]
+        Blue,
+    }
+
+    #[derive(Entity)]
+    #[entity(table = "tickets")]
+    struct Ticket {
+        id: i64,
+        status: Status,
+        color: Option<Color>,
+    }
+
+    let colors = [Color::Red, Color::Blue];
+    let tickets = query!(Ticket::query().where_(|t| t.status == Status::Closed && t.color != None && !(t.status > Status::Open)).select(|t| (t.id, t.color)));
+    let sql = tickets.to_sql(&Postgres);
+    assert_eq!(sql.sql, r#"SELECT "id", "color" FROM "tickets" WHERE "status" = $1 AND "color" IS NOT NULL AND NOT "status" > $2"#);
+    assert_eq!(sql.params, [Value::Int(2), Value::Int(1)]);
+    let sql = query!(Ticket::query().where_(|t| colors.contains(&t.color.unwrap_or(Color::Red))).select(|t| t.id)).to_sql(&Postgres);
+    assert_eq!(sql.sql, r#"SELECT "id" FROM "tickets" WHERE COALESCE("color", $1) IN ($2, $3)"#);
+    assert_eq!(sql.params, ["Red", "Red", "dark blue"].map(|name| Value::Text(name.into())));
+
+    // `as` converts one that is stored as a number, which is a 64-bit integer.
+    let codes = query!(Ticket::query().select(|t| (t.status as i64, t.status as i32, t.status as f64)));
+    assert_eq!(codes.to_sql(&Postgres).sql, r#"SELECT "status", CAST("status" AS INTEGER), CAST("status" AS DOUBLE PRECISION) FROM "tickets""#);
+    assert_eq!(codes.to_sql(&Sqlite).sql, r#"SELECT "status", "status", CAST("status" AS REAL) FROM "tickets""#);
+    assert_eq!(codes.to_sql(&MySql).sql, "SELECT `status`, `status`, CAST(`status` AS DOUBLE) FROM `tickets`");
 }
 
 #[test]

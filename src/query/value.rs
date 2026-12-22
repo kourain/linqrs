@@ -34,7 +34,7 @@ pub enum ValueKind {
 /// Rust values that can be bound as a parameter of SQL type `T`.
 ///
 /// Values captured by a query closure are converted with this trait, so they reach the
-/// database as parameters and never as SQL text.
+/// database as parameters and never as SQL text. `#[derive(DbEnum)]` implements it for an enum.
 pub trait SqlValue<T> {
     /// Converts `self` into the value bound to the parameter.
     ///
