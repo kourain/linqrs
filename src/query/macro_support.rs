@@ -19,6 +19,11 @@ pub fn null<T>() -> Expr<Option<T>> {
     Expr::new(Node::Value(super::Value::Null))
 }
 
+/// `Some(value)`: the value where a nullable one is expected, which SQL does not distinguish.
+pub fn some<T>(value: Expr<T>) -> Expr<Option<T>> {
+    Expr::new(value.into_node())
+}
+
 pub fn eq<T>(left: Expr<T>, right: Expr<T>) -> Expr<bool> {
     binary(BinaryOp::Eq, left, right)
 }

@@ -275,6 +275,15 @@ fn mentions(tokens: TokenStream, ident: &Ident) -> bool {
     false
 }
 
+/// Whether `function` is `Some`, or a path to it such as `Option::Some`.
+fn is_some(function: &Expr) -> bool {
+    let Expr::Path(path) = function else {
+        return false;
+    };
+    let mut names = path.path.segments.iter().rev().map(|segment| segment.ident.to_string());
+    path.qself.is_none() && names.next().as_deref() == Some("Some") && names.next().is_none_or(|parent| parent == "Option")
+}
+
 struct Translator {
     params: Vec<Ident>,
 }
@@ -377,6 +386,8 @@ impl Translator {
                 };
                 Ok(support("case", span, &[condition, then, otherwise]))
             }
+            // `Some(m.id)` compares a column with a nullable one, like a cast to `int?` in C#.
+            Expr::Call(call) if call.args.len() == 1 && is_some(&call.func) => Ok(support("some", span, &[self.expr(&call.args[0])?])),
             Expr::Call(call) => {
                 let function = &call.func;
                 let args = call.args.iter().map(|arg| self.expr(arg)).collect::<syn::Result<Vec<_>>>()?;

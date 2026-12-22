@@ -81,7 +81,7 @@ pub use entity::{Entity, EntityValues, KeyValue, QuerySource, Snapshot};
 #[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};
 #[cfg(feature = "sql")]
-pub use include::{IncludeMany, IncludeOne};
+pub use include::{AndIncluded, Include, IncludeScalar, Included, Related, Relation};
 #[cfg(feature = "db-sqlite-async")]
 pub use execute::AsyncStreamExecutor;
 #[cfg(feature = "db-sqlite-async")]

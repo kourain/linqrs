@@ -33,6 +33,40 @@ pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
     writer.finish()
 }
 
+/// The rows of `model` whose `key` is one of `keys`, read as `projection`, for an include. The
+/// paging of `model` counts the rows of each key on their own, as `Skip` and `Take` in a filtered
+/// include do: the rows are numbered by key, as Entity Framework numbers them.
+pub(crate) fn rows_of_keys<D: Dialect + ?Sized>(dialect: &D, model: &QueryModel, projection: &[Node], key: &Node, keys: &[Value]) -> SqlQuery {
+    let mut model = model.clone();
+    let is_paged = model.is_paged();
+    let (skip, take) = (model.skip.take(), model.take.take());
+    if is_paged && model.distinct {
+        // `DISTINCT` applies after the rows are numbered, so it goes into a subquery.
+        let ordering = std::mem::take(&mut model.ordering);
+        model = QueryModel::new(Source::Subquery {
+            query: Box::new(model),
+            alias: None,
+        });
+        model.ordering = ordering;
+    }
+    let has_key = Node::In {
+        target: Box::new(key.clone()),
+        values: keys.to_vec(),
+    };
+    model.filter = Some(match model.filter.take() {
+        Some(filter) => Node::Binary(BinaryOp::And, Box::new(filter), Box::new(has_key)),
+        None => has_key,
+    });
+    let mut writer = Writer::new(dialect);
+    if is_paged {
+        writer.numbered(&model, projection, key, skip.unwrap_or(0), take);
+    } else {
+        model.projection = Some(projection.to_vec());
+        writer.select(&model);
+    }
+    writer.finish()
+}
+
 /// Whether `model` filters its table and nothing more, so that an `UPDATE` or `DELETE` can
 /// use its `WHERE` clause directly. An ordering without paging does not change the rows.
 fn filters_only(model: &QueryModel) -> bool {
@@ -249,17 +283,63 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             self.sql.push_str(" HAVING ");
             self.node(having);
         }
-        if !state.ordering.is_empty() {
-            self.sql.push_str(" ORDER BY ");
-            self.list(&state.ordering, |writer, (node, direction)| {
-                writer.node(node);
-                if *direction == Direction::Descending {
-                    writer.sql.push_str(" DESC");
-                }
-            });
-        }
+        self.ordering(&state.ordering);
         let paging = self.dialect.limit_offset(state.take, state.skip);
         self.sql.push_str(&paging);
+    }
+
+    fn ordering(&mut self, ordering: &[(Node, Direction)]) {
+        if ordering.is_empty() {
+            return;
+        }
+        self.sql.push_str(" ORDER BY ");
+        self.list(ordering, |writer, (node, direction)| {
+            writer.node(node);
+            if *direction == Direction::Descending {
+                writer.sql.push_str(" DESC");
+            }
+        });
+    }
+
+    /// The rows of `model` read as `projection`, from the one at `skip` and at most `take` for
+    /// each value of `key`, in the order of `model`.
+    fn numbered(&mut self, model: &QueryModel, projection: &[Node], key: &Node, skip: u64, take: Option<u64>) {
+        // The subquery names its columns by position, so that none has the name of the number.
+        let column = |index: usize| format!("c{index}");
+        self.sql.push_str("SELECT ");
+        for index in 0..projection.len() {
+            if index > 0 {
+                self.sql.push_str(", ");
+            }
+            self.identifier(&column(index));
+        }
+        self.sql.push_str(" FROM (SELECT ");
+        for (index, node) in projection.iter().enumerate() {
+            self.node(node);
+            self.sql.push_str(" AS ");
+            self.identifier(&column(index));
+            self.sql.push_str(", ");
+        }
+        self.sql.push_str("ROW_NUMBER() OVER (PARTITION BY ");
+        self.node(key);
+        self.ordering(&model.ordering);
+        self.sql.push_str(") AS ");
+        self.identifier("row");
+        self.sql.push_str(" FROM ");
+        self.source(&model.source);
+        self.filter(model);
+        self.sql.push_str(") AS ");
+        self.alias();
+        self.sql.push_str(" WHERE ");
+        self.identifier("row");
+        self.sql.push_str(&format!(" > {skip}"));
+        if let Some(take) = take {
+            self.sql.push_str(" AND ");
+            self.identifier("row");
+            self.sql.push_str(&format!(" <= {}", skip.saturating_add(take)));
+        }
+        self.sql.push_str(" ORDER BY ");
+        self.identifier("row");
     }
 
     fn all_columns(&mut self, source: &Source) {

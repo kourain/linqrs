@@ -326,25 +326,34 @@ An untracked entity, from `as_no_tracking` or built by hand, is updated as a who
 
 ### Loading related rows
 
-`include_many` and `include_one` load related rows with their parents, like `Include` with `AsSplitQuery()`: the parents first, with their key, then the related rows of all of them, looked up by key in a second query. There are no navigation properties: the parents come back as tuples with their related rows.
+`include_many` and `include_one` load related rows with their entities, like `Include` with `AsSplitQuery()`: one query reads the entities with their keys, and another one the related rows of all of them. There are no navigation properties: an entity comes back as a tuple with its related rows, one element for each include.
 
 ```rust
 let users: Vec<(User, Vec<Order>)> = query!(db.user
     .where_(|u| u.age >= 18)
-    .include_many(db.order.where_(|o| o.total > 5.0).order_by(|o| o.id), |u| u.id, |o| o.user_id))
+    .include_many(db.order.where_(|o| o.total > 5.0).order_by_descending(|o| o.total).take(3), |u| u.id, |o| o.user_id))
 .to_list_async().await?;
 
-let orders: Vec<(Order, Option<User>)> = query!(db.order.include_one(&db.user, |o| o.user_id, |u| u.id)).to_list()?;
+// Another include of the same entity, and one of the related rows, ThenInclude.
+let orders: Vec<(Order, Option<User>, Vec<(Line, Option<Product>)>)> = query!(db.order
+    .include_one(&db.user, |o| o.user_id, |u| u.id)
+    .include_many(db.line.include_one(&db.product, |l| l.product_id, |p| p.id), |o| o.id, |l| l.order_id))
+.to_list()?;
+
+let (user, orders) = query!(db.user.where_(|u| u.id == 1).include_many(&db.order, |u| u.id, |o| o.user_id)).first_async().await?;
 ```
 
 | Entity Framework | linqrs |
 | --- | --- |
 | `Include(u => u.Orders)` | `include_many(&db.order, \|u\| u.id, \|o\| o.user_id)`, returning `(User, Vec<Order>)` |
-| `Include(u => u.Orders.Where(...).OrderBy(...))` | `include_many(db.order.where_(...).order_by(...), ...)` |
+| `Include(u => u.Orders.Where(...).OrderBy(...).Take(3))` | `include_many(db.order.where_(...).order_by(...).take(3), ...)`, three orders of each user |
 | `Include(o => o.User)` | `include_one(&db.user, \|o\| o.user_id, \|u\| u.id)`, returning `(Order, Option<User>)`, or a `left_join` in one query |
-| `AsSplitQuery()` | how both run |
+| `Include(o => o.User).Include(o => o.Lines)` | `include_one(...).include_many(...)`, returning `(Order, Option<User>, Vec<Line>)` |
+| `Include(u => u.Orders).ThenInclude(o => o.Lines)` | `include_many(db.order.include_many(&db.line, ...), ...)`, returning `(User, Vec<(Order, Vec<Line>)>)` |
+| `First()`, `FirstOrDefault()`, `Single()`, `SingleOrDefault()` after `Include` | `first().execute()`, `first_async()` and the others |
+| `AsSplitQuery()` | how all of them run |
 
-The parents keep their filter, order and paging, and the related rows their own filter and order. The keys are looked up 500 at a time. As with `AsSplitQuery()`, the two queries see the database at different moments unless they run in a transaction. An include runs with `to_list()`, `to_list_async()`, `to_list_on(&connection)` or `to_list_on_async(&pool)`; the async form on an explicit executor takes a pool or a `SharedConnection`, which it uses twice.
+The entities keep their filter, order and paging. `skip` and `take` on the related query count the rows of each entity on their own, as in a filtered include. When one of the two keys is nullable, wrap the other in `Some`: `|e| e.manager_id, |m| Some(m.id)`. The keys are looked up 500 at a time. As with `AsSplitQuery()`, the queries see the database at different moments unless they run in a transaction. An include runs with `to_list()`, `to_list_async()`, `to_list_on(&connection)` or `to_list_on_async(&pool)`; the async form on an explicit executor takes a pool or a `SharedConnection`, which it uses more than once.
 
 ### Streaming rows
 
