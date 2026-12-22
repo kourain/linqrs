@@ -123,7 +123,7 @@ struct Inner<C: SharedDriver> {
 impl<C: SharedDriver> Drop for Inner<C> {
     fn drop(&mut self) {
         #[cfg(feature = "db-sqlite-async")]
-        let dirty = self.transaction_open.load(Ordering::SeqCst) || !self.deferred.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty();
+        let dirty = self.transaction_open.load(Ordering::SeqCst) || !lock(&self.deferred).is_empty() || lock(&self.tracker).is_committing();
         #[cfg(not(feature = "db-sqlite-async"))]
         let dirty = false;
         C::release(&mut self.connection, dirty);

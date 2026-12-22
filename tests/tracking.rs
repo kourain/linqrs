@@ -4,10 +4,9 @@
 mod db_common;
 mod query_common;
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use db_common::SCHEMA;
+use db_common::{SCHEMA, TempFile, at_every_wait, cancel_after, cancel_commit};
 use linqrs::query;
 use linqrs::query::sqlx::{Executor as _, SqliteConnection};
 use linqrs::query::{Change, DbContext, Entity, EntityValues, QueryError, SharedConnection, Sqlite, Table, Value};
@@ -576,8 +575,8 @@ fn a_failed_replacement_keeps_its_delete() {
 
 #[test]
 fn a_conflict_can_be_resolved_after_loading_the_row_again() {
-    let file = TempFile::seeded();
-    let (first, second) = (file.context(), file.context());
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
     let mut mine = first.account.find(1).execute().unwrap().unwrap();
     let mut theirs = second.account.find(1).execute().unwrap().unwrap();
     theirs.balance -= 10;
@@ -603,8 +602,8 @@ fn a_conflict_can_be_resolved_after_loading_the_row_again() {
 
 #[test]
 fn a_conflicting_delete_can_be_retried_after_loading_the_row_again() {
-    let file = TempFile::seeded();
-    let (first, second) = (file.context(), file.context());
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
     let mine = first.document.find(1).execute().unwrap().unwrap();
     let mut theirs = second.document.find(1).execute().unwrap().unwrap();
     theirs.title = "Theirs".into();
@@ -619,8 +618,8 @@ fn a_conflicting_delete_can_be_retried_after_loading_the_row_again() {
 
 #[test]
 fn a_copy_older_than_the_tracked_row_version_conflicts() {
-    let file = TempFile::seeded();
-    let (first, second) = (file.context(), file.context());
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
     let mut stale = first.document.find(1).execute().unwrap().unwrap();
     let mut theirs = second.document.find(1).execute().unwrap().unwrap();
     theirs.title = "Theirs".into();
@@ -640,34 +639,21 @@ fn a_copy_older_than_the_tracked_row_version_conflicts() {
 
 // Concurrency between contexts, as between two requests
 
-struct TempFile(PathBuf);
-
-impl TempFile {
-    fn seeded() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!("linqrs_tracking_{}_{}.db", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let _ = std::fs::remove_file(&path);
-        let connection = rusqlite::Connection::open(&path).unwrap();
-        connection.execute_batch(SCHEMA).unwrap();
-        connection.execute_batch(TABLES).unwrap();
-        TempFile(path)
-    }
-
-    fn context(&self) -> Db {
-        open_connection(rusqlite::Connection::open(&self.0).unwrap())
-    }
+fn seeded() -> TempFile {
+    let file = TempFile::seeded("tracking");
+    file.open().execute_batch(TABLES).unwrap();
+    file
 }
 
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// A context of its own on the database in `file`.
+fn context(file: &TempFile) -> Db {
+    open_connection(file.open())
 }
 
 #[test]
 fn a_stale_concurrency_token_fails_and_writes_nothing() {
-    let file = TempFile::seeded();
-    let (first, second) = (file.context(), file.context());
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
     let mut mine = first.account.find(1).execute().unwrap().unwrap();
     let mut theirs = second.account.find(1).execute().unwrap().unwrap();
 
@@ -691,8 +677,8 @@ fn a_stale_concurrency_token_fails_and_writes_nothing() {
 
 #[test]
 fn a_stale_row_version_fails() {
-    let file = TempFile::seeded();
-    let (first, second) = (file.context(), file.context());
+    let file = seeded();
+    let (first, second) = (context(&file), context(&file));
     let mut mine = first.document.find(1).execute().unwrap().unwrap();
     let mut theirs = second.document.find(1).execute().unwrap().unwrap();
     mine.title = "Mine".into();
@@ -793,23 +779,57 @@ async fn an_async_save_that_fails_can_be_corrected() {
 }
 
 #[tokio::test]
-async fn a_cancelled_async_save_keeps_its_changes_replaceable() {
-    use std::future::Future;
-    use std::task::{Context, Poll, Waker};
+async fn an_entity_can_change_again_after_a_cancelled_save() {
+    at_every_wait(async |polls| {
+        let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+        conn.lock().await.unwrap().execute(TABLES).await.unwrap();
+        let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        let mut document = documents.find_async(1).await.unwrap().unwrap();
+        document.title = "Review".into();
+        let updated = documents.update(&document);
+        let added = documents.add(&Document { id: 0, title: "New".into(), version: 1 });
+        let ended = cancel_after(polls, conn.save_changes_async()).await;
+        document.title = "Final".into();
+        documents.update(&document);
+        conn.save_changes_async().await.unwrap_or_else(|error| panic!("after {polls} polls: {error}"));
+        let saved = query!(documents.as_no_tracking().order_by(|d| d.id)).to_list_async().await.unwrap();
+        let saved: Vec<_> = saved.iter().map(|document| (document.id, document.title.as_str(), document.version)).collect();
+        assert_eq!(saved, [(1, "Final", 3), (2, "New", 1)], "after {polls} polls");
+        assert_eq!((updated.row_version(), added.key()), (Some(2), Some(2)), "after {polls} polls");
+        assert!(!conn.has_changes(), "after {polls} polls");
+        ended
+    })
+    .await;
+}
 
-    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
-    conn.lock().await.unwrap().execute(TABLES).await.unwrap();
-    let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
-    let mut document = documents.find_async(1).await.unwrap().unwrap();
-    document.title = "Review".into();
-    documents.update(&document);
-    let finished = {
-        let mut save = std::pin::pin!(conn.save_changes_async());
-        matches!(save.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(_))
-    };
-    document.title = "Final".into();
-    documents.update(&document);
-    conn.save_changes_async().await.unwrap();
-    let saved = documents.as_no_tracking().find_async(1).await.unwrap().unwrap();
-    assert_eq!((saved.title.as_str(), saved.version), ("Final", 3), "finished in one poll: {finished}");
+/// The commit that was cancelled ends, or it gives up, before the connection is used again.
+#[tokio::test]
+async fn a_save_cancelled_while_it_commits_is_tracked_once_its_outcome_is_known() {
+    for gives_up in [false, true] {
+        let file = seeded();
+        let conn = SharedConnection::connect(&file.url()).await.unwrap();
+        conn.lock().await.unwrap().execute("PRAGMA busy_timeout = 400").await.unwrap();
+        let documents: Table<Document, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        let mut document = documents.find_async(1).await.unwrap().unwrap();
+        document.title = "Review".into();
+        let updated = documents.update(&document);
+        let added = documents.add(&Document { id: 0, title: "New".into(), version: 1 });
+
+        let reader = cancel_commit(&file, conn.save_changes_async()).await;
+        // Nobody knows yet whether the changes were written, so they still are pending.
+        assert_eq!((conn.pending_changes().len(), added.key()), (2, None));
+        document.title = "Final".into();
+        documents.update(&document);
+        if gives_up {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        drop(reader);
+
+        assert_eq!(conn.save_changes_async().await.unwrap(), 1, "the first save was committed, gives up: {gives_up}");
+        assert_eq!((updated.row_version(), added.key()), (Some(2), Some(2)));
+        assert!(!conn.has_changes());
+        let saved = query!(documents.as_no_tracking().order_by(|d| d.id)).to_list_async().await.unwrap();
+        let saved: Vec<_> = saved.iter().map(|document| (document.id, document.title.as_str(), document.version)).collect();
+        assert_eq!(saved, [(1, "Final", 3), (2, "New", 1)]);
+    }
 }

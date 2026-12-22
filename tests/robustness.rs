@@ -5,7 +5,7 @@ mod query_common;
 
 use std::time::Duration;
 
-use db_common::{File, SCHEMA, TempFile, cancel_after};
+use db_common::{File, SCHEMA, TempFile, at_every_wait, cancel_after, cancel_commit};
 use linqrs::query;
 use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
 use linqrs::query::sqlx::{Executor as _, SqliteConnection};
@@ -80,13 +80,9 @@ fn concurrent_blocking_saves_write_each_change_once() {
 
 // Cancellation
 
-// Each test cancels an operation after its first poll, its second and so on until it ends in
-// time, so it stops at every place where the operation waits for the database.
-
 #[tokio::test]
 async fn a_cancelled_save_leaves_no_savepoint_open() {
-    let mut polls = 1;
-    loop {
+    at_every_wait(async |polls| {
         let file = TempFile::seeded("cancelled_save");
         let conn = SharedConnection::connect(&file.url()).await.unwrap();
         let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
@@ -97,18 +93,57 @@ async fn a_cancelled_save_leaves_no_savepoint_open() {
         conn.save_changes_async().await.unwrap();
         assert_eq!(committed_names(&file), seeded_and(&["Finn", "Gwen", "Hugo"]), "after {polls} polls");
         assert!(!conn.has_changes());
-        if ended {
-            break;
-        }
-        polls += 1;
+        ended
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_save_cancelled_while_its_commit_fails_keeps_its_changes() {
+    at_every_wait(async |polls| {
+        let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+        conn.lock().await.unwrap().execute(DEFERRED_FOREIGN_KEY).await.unwrap();
+        let children: Table<Child, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        children.add(&Child { id: 0, parent_id: 99 });
+        let ended = cancel_after(polls, conn.save_changes_async()).await;
+        assert_eq!(children.count_async().await.unwrap(), 0, "after {polls} polls");
+        assert_eq!(conn.pending_changes().len(), 1, "after {polls} polls");
+        conn.lock().await.unwrap().execute("INSERT INTO parent (id) VALUES (99)").await.unwrap();
+        assert_eq!(conn.save_changes_async().await.unwrap(), 1, "after {polls} polls");
+        assert_eq!(children.count_async().await.unwrap(), 1, "after {polls} polls");
+        ended
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_save_cancelled_in_a_transaction_that_rolls_back_stays_queued() {
+    for dropped in [true, false] {
+        at_every_wait(async |polls| {
+            let file = TempFile::seeded("cancelled_save_in_transaction");
+            let conn = SharedConnection::connect(&file.url()).await.unwrap();
+            let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+            let transaction = conn.begin_transaction_async().await.unwrap();
+            users.add(&user("Finn", 30));
+            let ended = cancel_after(polls, conn.save_changes_async()).await;
+            if dropped {
+                drop(transaction);
+            } else {
+                transaction.rollback_async().await.unwrap();
+            }
+            conn.save_changes_async().await.unwrap();
+            // A save that ended was rolled back with the transaction, as in Entity Framework.
+            let added: &[&str] = if ended { &[] } else { &["Finn"] };
+            assert_eq!(committed_names(&file), seeded_and(added), "after {polls} polls, dropped: {dropped}");
+            ended
+        })
+        .await;
     }
-    assert!(polls > 1, "the save was never cancelled");
 }
 
 #[tokio::test]
 async fn a_cancelled_begin_leaves_no_transaction_open() {
-    let mut polls = 1;
-    loop {
+    at_every_wait(async |polls| {
         let file = TempFile::seeded("cancelled_begin");
         let conn = SharedConnection::connect(&file.url()).await.unwrap();
         let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
@@ -117,18 +152,14 @@ async fn a_cancelled_begin_leaves_no_transaction_open() {
         users.add(&user("Finn", 30));
         conn.save_changes_async().await.unwrap();
         assert_eq!(committed_names(&file), seeded_and(&["Finn"]), "after {polls} polls");
-        if ended {
-            break;
-        }
-        polls += 1;
-    }
-    assert!(polls > 1, "the transaction was never cancelled");
+        ended
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_cancelled_commit_keeps_everything_or_nothing() {
-    let mut polls = 1;
-    loop {
+    at_every_wait(async |polls| {
         let file = TempFile::seeded("cancelled_commit");
         let conn = SharedConnection::connect(&file.url()).await.unwrap();
         let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
@@ -145,18 +176,14 @@ async fn a_cancelled_commit_keeps_everything_or_nothing() {
             names == seeded_and(&["Finn", "Gwen", "Hugo"]) || (!ended && names == seeded_and(&["Hugo"])),
             "after {polls} polls: {names:?}"
         );
-        if ended {
-            break;
-        }
-        polls += 1;
-    }
-    assert!(polls > 1, "the commit was never cancelled");
+        ended
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_cancelled_batch_leaves_no_savepoint_open() {
-    let mut polls = 1;
-    loop {
+    at_every_wait(async |polls| {
         let file = TempFile::seeded("cancelled_batch");
         let conn = SharedConnection::connect(&file.url()).await.unwrap();
         let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
@@ -164,18 +191,48 @@ async fn a_cancelled_batch_leaves_no_savepoint_open() {
         users.add(&user("Finn", 30));
         conn.save_changes_async().await.unwrap();
         assert_eq!(committed_names(&file), seeded_and(&["Finn"]), "after {polls} polls");
-        if ended {
-            break;
-        }
-        polls += 1;
-    }
-    assert!(polls > 1, "the batch was never cancelled");
+        ended
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pooled_connection_left_in_a_save_is_not_reused() {
+    at_every_wait(async |polls| {
+        let file = TempFile::seeded("pooled_save");
+        let pool = SqlitePoolOptions::new().max_connections(1).connect(&file.url()).await.unwrap();
+        pool.execute(DEFERRED_FOREIGN_KEY).await.unwrap();
+        let conn = SharedConnection::acquire(&pool).await.unwrap();
+        let children: Table<Child, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+        children.add(&Child { id: 0, parent_id: 99 });
+        let ended = cancel_after(polls, conn.save_changes_async()).await;
+        drop((children, conn));
+        pool.execute("INSERT INTO users (name, age) VALUES ('Finn', 30)").await.unwrap();
+        assert_eq!(committed_names(&file), seeded_and(&["Finn"]), "after {polls} polls");
+        ended
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pooled_connection_left_in_a_commit_is_not_reused() {
+    let file = TempFile::seeded("pooled_commit");
+    let pool = SqlitePoolOptions::new().max_connections(1).connect(&file.url()).await.unwrap();
+    let conn = SharedConnection::acquire(&pool).await.unwrap();
+    conn.lock().await.unwrap().execute("PRAGMA busy_timeout = 300").await.unwrap();
+    let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
+    users.add(&user("Gwen", 40));
+    let reader = cancel_commit(&file, conn.save_changes_async()).await;
+    // The commit gives up, which leaves the savepoint open.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop((reader, users, conn));
+    pool.execute("INSERT INTO users (name, age) VALUES ('Finn', 30)").await.unwrap();
+    assert_eq!(committed_names(&file).last().unwrap(), "Finn");
 }
 
 #[tokio::test]
 async fn a_pooled_connection_left_in_a_transaction_is_not_reused() {
-    let mut polls = 1;
-    loop {
+    at_every_wait(async |polls| {
         let file = TempFile::seeded("pooled_transaction");
         let pool = SqlitePoolOptions::new().max_connections(1).connect(&file.url()).await.unwrap();
         let conn = SharedConnection::acquire(&pool).await.unwrap();
@@ -183,11 +240,9 @@ async fn a_pooled_connection_left_in_a_transaction_is_not_reused() {
         drop(conn);
         pool.execute("INSERT INTO users (name, age) VALUES ('Finn', 30)").await.unwrap();
         assert_eq!(committed_names(&file), seeded_and(&["Finn"]), "after {polls} polls");
-        if ended {
-            break;
-        }
-        polls += 1;
-    }
+        ended
+    })
+    .await;
 }
 
 // Transactions of several connections

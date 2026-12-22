@@ -233,8 +233,7 @@ mod shared {
             if save.changes.is_empty() {
                 return Ok(0);
             }
-            // The keys the database generated reach their `Added` only once the save commits.
-            let mut keys = Vec::new();
+            let mut returned = Vec::new();
             let mut conflict = None;
             let written = scoped(&connection, &Scope::SAVE, || {
                 save.changes.iter().enumerate().try_fold(0, |written, (position, change)| {
@@ -243,7 +242,7 @@ mod shared {
                         Some(slot) => {
                             let rows = fetch(&connection, &query)?;
                             if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
-                                keys.push((Arc::clone(slot), *key));
+                                returned.push((Arc::clone(slot), *key));
                             }
                             rows.len()
                         }
@@ -259,10 +258,7 @@ mod shared {
             let mut tracker = self.tracker();
             match written {
                 Ok(written) => {
-                    tracker.take_changes(&mut save);
-                    for (slot, key) in keys {
-                        let _ = slot.set(key);
-                    }
+                    save.returned = returned;
                     tracker.finish_save(save);
                     Ok(written)
                 }

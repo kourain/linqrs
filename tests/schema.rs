@@ -4,7 +4,7 @@
 mod db_common;
 mod query_common;
 
-use db_common::{File, TempFile, cancel_after};
+use db_common::{File, TempFile, at_every_wait, cancel_after};
 use linqrs::query;
 use linqrs::query::sqlx::{Executor as _, SqlitePool};
 use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
@@ -376,8 +376,7 @@ async fn an_async_rebuild_keeps_the_rows_that_refer_to_the_table() {
 
 #[tokio::test]
 async fn a_cancelled_migration_leaves_nothing_behind() {
-    let mut polls = 1;
-    loop {
+    at_every_wait(async |polls| {
         let file = TempFile::new("cancelled_migration");
         let conn = SharedConnection::connect(&file.url()).await.unwrap();
         let ended = cancel_after(polls, conn.migrate_async(REBUILT)).await;
@@ -386,12 +385,9 @@ async fn a_cancelled_migration_leaves_nothing_behind() {
         // What was cancelled runs again, and what was applied does not.
         assert_eq!(conn.migrate_async(REBUILT).await.unwrap().len(), 2 - applied, "after {polls} polls");
         assert_eq!(number(&file.open(), "SELECT COUNT(*) FROM member"), 3, "after {polls} polls");
-        if ended {
-            break;
-        }
-        polls += 1;
-    }
-    assert!(polls > 1, "the migration was never cancelled");
+        ended
+    })
+    .await;
 }
 
 // Names that exist already

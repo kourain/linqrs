@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use linqrs::query::Entity;
 
@@ -136,4 +137,40 @@ pub async fn cancel_after<F: Future>(polls: usize, future: F) -> bool {
         }
     })
     .await
+}
+
+/// Runs `test` with one poll, with two and so on, until the operation that it cancels after that
+/// many polls ends before. So the operation stops at every place where it waits for the database.
+/// The database may answer before it is waited for: the test runs again when nothing was cancelled.
+pub async fn at_every_wait(mut test: impl AsyncFnMut(usize) -> bool) {
+    for _ in 0..50 {
+        let mut polls = 1;
+        while !test(polls).await {
+            polls += 1;
+        }
+        if polls > 1 {
+            return;
+        }
+    }
+    panic!("the operation was never cancelled");
+}
+
+/// Runs `save` until its commit waits for another connection that reads, and cancels it there.
+/// Returns the connection that reads: the commit can go on once it is dropped.
+pub async fn cancel_commit<F: Future>(file: &TempFile, save: F) -> rusqlite::Connection {
+    let reader = file.open();
+    reader.execute_batch("BEGIN; SELECT * FROM sqlite_schema;").unwrap();
+    // Nobody else can begin to read while the commit waits.
+    let other = file.open();
+    other.busy_timeout(Duration::ZERO).unwrap();
+    let commit_waits = async {
+        while other.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = save => panic!("the commit did not wait for the reader"),
+        () = commit_waits => {}
+    }
+    reader
 }

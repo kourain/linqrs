@@ -292,7 +292,33 @@ mod shared {
                 }
                 self.ran_deferred(deferred.len());
             }
+            if self.tracker().is_committing() {
+                // A save was cancelled while it committed. When it fails now, its changes wait
+                // for the next save, which returns the error.
+                let _ = self.commit_save(&mut cell, true).await;
+            }
             Ok(MutexGuard::map(cell, |cell| &mut **cell))
+        }
+
+        /// Commits the save the tracker holds as committing, and records the outcome. When the
+        /// commit fails, as it does for a deferred foreign key that is not satisfied, what the
+        /// save wrote is rolled back. Cancelled before it ends, it runs again on the next use of
+        /// the connection, with `again` set.
+        async fn commit_save(&self, connection: &mut SqliteConnection, again: bool) -> Result<(), QueryError> {
+            match run(connection, Scope::SAVE.commit).await {
+                // The commit that was cancelled ended after all, and left no savepoint to commit.
+                Err(error) if !(again && error.to_string().contains("no such savepoint")) => {
+                    self.tracker().end_commit(false);
+                    let cleanup = Cleanup::new(self, Scope::SAVE.rollback);
+                    let failed = end_scope(connection, &Scope::SAVE, Err(error)).await;
+                    cleanup.disarm();
+                    failed
+                }
+                _ => {
+                    self.tracker().end_commit(true);
+                    Ok(())
+                }
+            }
         }
 
         /// Starts a transaction that covers every query and `save_changes_async` on the
@@ -342,7 +368,9 @@ mod shared {
 
         /// Writes the pending changes in their order, all or none, and returns the number of
         /// rows they changed, like `SaveChangesAsync`. When one fails, the changes written
-        /// before it are rolled back and every change stays pending.
+        /// before it are rolled back and every change stays pending. When the save is cancelled,
+        /// they stay pending too, unless the next use of the connection finds that the database
+        /// had committed them.
         ///
         /// ```ignore
         /// db.user.add(&user);
@@ -360,14 +388,13 @@ mod shared {
             run(&mut connection, Scope::SAVE.begin).await?;
             let mut written = 0;
             let mut failure = None;
-            // The keys the database generated reach their `Added` only once the save commits.
-            let mut keys = Vec::new();
+            let mut returned = Vec::new();
             for (position, change) in save.changes.iter().enumerate() {
                 let query = change.to_sql(&Sqlite);
                 let result = match change.returning_slot() {
                     Some(slot) => fetch_on(&mut connection, query).await.map(|rows| {
                         if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
-                            keys.push((Arc::clone(slot), *key));
+                            returned.push((Arc::clone(slot), *key));
                         }
                         rows.len()
                     }),
@@ -391,23 +418,10 @@ mod shared {
                 self.tracker().fail_save(save, conflict);
                 return failed;
             }
-            // The changes leave the queue before the release, which commits them. Cancelled
-            // during the release, the save is completed on the next use of the connection,
-            // so a change is never written twice.
+            save.returned = returned;
             cleanup.disarm();
-            self.tracker().take_changes(&mut save);
-            let cleanup = Cleanup::new(self, &["RELEASE linqrs_save_changes", "ROLLBACK TO linqrs_save_changes", "RELEASE linqrs_save_changes"]);
-            let released = end_scope(&mut connection, &Scope::SAVE, Ok(written)).await;
-            cleanup.disarm();
-            if released.is_err() {
-                // A deferred constraint failed: the changes wait for the next save again.
-                self.tracker().restore_changes(save);
-                return released;
-            }
-            for (slot, key) in keys {
-                let _ = slot.set(key);
-            }
-            self.tracker().finish_save(save);
+            self.tracker().start_commit(save);
+            self.commit_save(&mut connection, false).await?;
             Ok(written)
         }
 
@@ -606,6 +620,10 @@ mod shared {
         /// it rolls it back.
         async fn end(&mut self, statement: &'static str, end: TransactionEnd) -> Result<(), QueryError> {
             let shared = self.connection().clone();
+            if end == TransactionEnd::RolledBack {
+                // Whether a cancelled save was committed no longer matters.
+                shared.tracker().end_commit(false);
+            }
             let mut connection = shared.lock().await?;
             // Cancelled while it commits, the transaction may have been committed or not.
             self.set_committing(end == TransactionEnd::Committed);

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
+use super::change::KeySlot;
 use super::value::ValueKey;
 use super::{Change, EntityValues, Snapshot, Updated, Value};
 
@@ -124,9 +125,10 @@ pub(crate) enum TransactionEnd {
 /// The changes a save is writing. While it exists, the tracker leaves them in the queue.
 pub(crate) struct Save {
     pub(crate) changes: Vec<Change>,
+    /// The keys and row versions the database returned for them. They reach the `Added` and
+    /// `Updated` of the changes only once the save commits.
+    pub(crate) returned: Vec<(KeySlot, i64)>,
     generation: u64,
-    /// What was known of their rows, once `take_changes` set it aside.
-    known: Vec<(RowId, KnownRow)>,
     _running: Arc<()>,
 }
 
@@ -160,6 +162,10 @@ pub(crate) struct Tracker {
     before: Option<HashMap<RowId, Option<KnownRow>>>,
     /// The save that is running, if any: a cancelled one is dropped.
     saving: Weak<()>,
+    /// The save that is committing. It stays here when it is cancelled, since the database may
+    /// have kept what it wrote: the next use of the connection finds out. Its changes stay in
+    /// front of the queue until then.
+    committing: Option<Save>,
 }
 
 impl Tracker {
@@ -374,33 +380,21 @@ impl Tracker {
         self.saving = Arc::downgrade(&running);
         Save {
             changes: self.changes.clone(),
+            returned: Vec::new(),
             generation: self.generation,
-            known: Vec::new(),
             _running: running,
         }
     }
 
-    /// Takes the changes of `save` out of the queue, just before the statement that commits
-    /// them, so that they are never written twice. Changes queued meanwhile stay queued. What is
-    /// known of their rows is set aside until [`finish_save`](Self::finish_save): when the
-    /// commit is cancelled, nothing certain is known.
-    pub(crate) fn take_changes(&mut self, save: &mut Save) {
+    /// Records that `save` was written: its changes leave the queue, and what the database
+    /// returned reaches their entities. Changes queued meanwhile stay queued.
+    pub(crate) fn finish_save(&mut self, save: Save) {
+        for (slot, value) in save.returned {
+            let _ = slot.set(value);
+        }
         if self.generation == save.generation {
             self.changes.drain(..save.changes.len());
             self.failed = 0;
-        }
-        for row in save.changes.iter().filter_map(Change::row) {
-            if let Some(known) = self.set(row.clone(), None) {
-                save.known.push((row, known));
-            }
-        }
-        self.refresh_pending();
-    }
-
-    /// Records what the changes of `save` wrote, with the keys the database gave them.
-    pub(crate) fn finish_save(&mut self, save: Save) {
-        for (row, known) in save.known {
-            self.set(row, Some(known));
         }
         for change in &save.changes {
             if let Some(row) = change.row() {
@@ -408,21 +402,6 @@ impl Tracker {
                 self.set(row, after);
             }
         }
-        self.refresh_pending();
-    }
-
-    /// Puts the changes of `save` back in front of the queue, when the statement that commits
-    /// them failed.
-    #[cfg(feature = "db-sqlite-async")]
-    pub(crate) fn restore_changes(&mut self, save: Save) {
-        if self.generation != save.generation {
-            return;
-        }
-        for (row, known) in save.known {
-            self.set(row, Some(known));
-        }
-        self.failed = save.changes.len();
-        self.changes.splice(0..0, save.changes);
         self.refresh_pending();
     }
 
@@ -439,6 +418,28 @@ impl Tracker {
                 before.insert(row, None);
             }
             self.refresh_pending();
+        }
+    }
+
+    /// Records that the statement that commits `save` is about to run.
+    #[cfg(feature = "db-sqlite-async")]
+    pub(crate) fn start_commit(&mut self, save: Save) {
+        self.committing = Some(save);
+    }
+
+    /// Whether a save is committing, or was cancelled while it did.
+    #[cfg(feature = "db-sqlite-async")]
+    pub(crate) fn is_committing(&self) -> bool {
+        self.committing.is_some()
+    }
+
+    /// Records whether the database kept what the committing save wrote. Otherwise its changes
+    /// wait for the next save.
+    pub(crate) fn end_commit(&mut self, kept: bool) {
+        match self.committing.take() {
+            Some(save) if kept => self.finish_save(save),
+            Some(save) => self.fail_save(save, None),
+            None => {}
         }
     }
 
@@ -459,6 +460,8 @@ impl Tracker {
         if end == TransactionEnd::Committed {
             return;
         }
+        // A save that was cancelled while it committed is rolled back with the transaction.
+        self.end_commit(false);
         for (row, known) in before {
             let current = self.rows.remove(&row);
             if let Some(mut known) = known.filter(|_| end == TransactionEnd::RolledBack) {
