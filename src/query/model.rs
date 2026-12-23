@@ -1,6 +1,3 @@
-#[cfg(any(feature = "sql", feature = "sea-query"))]
-use std::borrow::Cow;
-
 use super::filters::QueryFilters;
 use super::{Node, RawSql, Value};
 
@@ -17,7 +14,8 @@ pub struct QueryModel {
     pub group_by: Vec<Node>,
     /// The `HAVING` condition of a grouped query.
     pub having: Option<Node>,
-    /// The selected expressions, or `None` for every column of the source.
+    /// The selected expressions, or `None` for every column of the source. Empty in a
+    /// [`Node::Exists`] that asks only for a row, which translators write as `SELECT 1`.
     pub projection: Option<Vec<Node>>,
     pub ordering: Vec<(Node, Direction)>,
     pub distinct: bool,
@@ -110,24 +108,54 @@ impl QueryModel {
         }
     }
 
-    /// The query with the columns qualified that it reads from SQL written by hand, which gets the
-    /// alias `j0`. The SQL may lack one of them, and SQLite takes a quoted name that is no column
-    /// for a string, unless it is qualified.
-    #[cfg(any(feature = "sql", feature = "sea-query"))]
-    pub(crate) fn qualified(&self) -> Cow<'_, Self> {
-        if !matches!(self.source, Source::Sql { alias: None, .. }) {
-            return Cow::Borrowed(self);
+    /// The query of one row that `aggregate` makes of the rows of this one: over its source and filter
+    /// when it is plain, otherwise over the whole query as a subquery.
+    pub(crate) fn aggregated(self, aggregate: Node) -> Self {
+        let mut model = if self.is_plain() {
+            self
+        } else {
+            QueryModel::new(Source::Subquery {
+                query: Box::new(self),
+                alias: None,
+            })
+        };
+        model.ordering.clear();
+        model.projection = Some(vec![aggregate]);
+        model
+    }
+
+    /// Calls `visit` with every expression of the query, and of the queries that it reads from.
+    pub(crate) fn expressions(&self, visit: &mut dyn FnMut(&Node)) {
+        self.source.expressions(visit);
+        let conditions = self.filter.iter().chain(&self.having);
+        let values = self.group_by.iter().chain(self.projection.iter().flatten());
+        for node in conditions.chain(values).chain(self.ordering.iter().map(|(key, _)| key)) {
+            visit(node);
         }
-        let mut model = self.clone();
-        if let Source::Sql { alias, .. } = &mut model.source {
-            *alias = Some(0);
+    }
+}
+
+#[cfg(feature = "sql")]
+impl QueryModel {
+    /// Whether the query, or one in it, may read `table`: what SQL written by hand reads is not known.
+    pub(crate) fn reads(&self, table: &str) -> bool {
+        let mut reads = self.source.reads(table);
+        self.expressions(&mut |node| reads |= node.reads(table));
+        reads
+    }
+}
+
+#[cfg(feature = "sql")]
+impl Source {
+    /// Whether the rows may come from `table`, without the subqueries in expressions.
+    fn reads(&self, table: &str) -> bool {
+        match self {
+            Source::Table { name, .. } => name.eq_ignore_ascii_case(table),
+            Source::Sql { .. } => true,
+            Source::Subquery { query, .. } => query.source.reads(table),
+            Source::Join { left, right, .. } => left.reads(table) || right.reads(table),
+            Source::Compound { left, right, .. } => left.source.reads(table) || right.source.reads(table),
         }
-        let conditions = model.filter.iter_mut().chain(&mut model.having);
-        let values = model.group_by.iter_mut().chain(model.projection.iter_mut().flatten());
-        for node in conditions.chain(values).chain(model.ordering.iter_mut().map(|(key, _)| key)) {
-            node.qualify(0);
-        }
-        Cow::Owned(model)
     }
 }
 
@@ -176,6 +204,33 @@ pub enum Source {
         /// although the SQL may lack one of them: the translators of this crate qualify them.
         alias: Option<u8>,
     },
+}
+
+impl Source {
+    fn expressions(&self, visit: &mut dyn FnMut(&Node)) {
+        match self {
+            Source::Table { .. } | Source::Sql { .. } => {}
+            Source::Subquery { query, .. } => query.expressions(visit),
+            Source::Join { left, right, on, .. } => {
+                left.expressions(visit);
+                right.expressions(visit);
+                on.iter().for_each(visit);
+            }
+            Source::Compound { left, right, .. } => {
+                left.expressions(visit);
+                right.expressions(visit);
+            }
+        }
+    }
+
+    /// The number of tables and subqueries that a join puts beside each other.
+    #[cfg(any(feature = "sql", feature = "sea-query"))]
+    pub(crate) fn tables(&self) -> usize {
+        match self {
+            Source::Join { left, right, .. } => left.tables() + right.tables(),
+            _ => 1,
+        }
+    }
 }
 
 /// The kind of a [`Source::Join`].

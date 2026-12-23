@@ -41,6 +41,154 @@ const QUERY_METHODS: &[&str] = &[
     "execute_update_on_async",
 ];
 
+/// The operators that return another query, which a subquery in a closure can have before the one that
+/// ends it.
+const QUERY_OPERATORS: &[&str] = &[
+    "where_",
+    "select",
+    "order_by",
+    "order_by_descending",
+    "then_by",
+    "then_by_descending",
+    "reverse",
+    "shuffle",
+    "skip",
+    "take",
+    "distinct",
+    "union",
+    "concat",
+    "intersect",
+    "except",
+    "join",
+    "left_join",
+    "right_join",
+    "select_many",
+    "group_by",
+    "count_by",
+    "from_sql",
+    "as_no_tracking",
+    "ignore_query_filters",
+    "ignore_query_filters_named",
+];
+
+/// The operators that return one value, which end a subquery in a closure. `contains` is another one.
+const SCALAR_OPERATORS: &[&str] = &[
+    "any",
+    "all",
+    "count",
+    "long_count",
+    "sum",
+    "min",
+    "max",
+    "average",
+    "first",
+    "first_or_default",
+    "single",
+    "single_or_default",
+    "last",
+    "last_or_default",
+    "element_at",
+    "element_at_or_default",
+    "min_by",
+    "max_by",
+];
+
+/// The methods that return an iterator, those of `linqrs` among them, beside every one whose name ends
+/// with `iter`. An iterator has operators with the names of those of a query, whose closures are Rust.
+const ITERATORS: &[&str] = &[
+    "iter_mut",
+    "by_ref",
+    "drain",
+    "range",
+    "range_mut",
+    "intersection",
+    "difference",
+    "symmetric_difference",
+    "keys",
+    "values",
+    "values_mut",
+    "into_keys",
+    "into_values",
+    "chars",
+    "char_indices",
+    "bytes",
+    "lines",
+    "split",
+    "splitn",
+    "rsplit",
+    "rsplitn",
+    "split_inclusive",
+    "split_terminator",
+    "rsplit_terminator",
+    "split_whitespace",
+    "split_ascii_whitespace",
+    "matches",
+    "rmatches",
+    "match_indices",
+    "rmatch_indices",
+    "windows",
+    "chunks",
+    "chunks_exact",
+    "rchunks",
+    "chunk_by",
+    "map",
+    "map_while",
+    "filter",
+    "filter_map",
+    "flat_map",
+    "flatten",
+    "enumerate",
+    "zip",
+    "chain",
+    "rev",
+    "cloned",
+    "copied",
+    "skip_while",
+    "take_while",
+    "step_by",
+    "peekable",
+    "inspect",
+    "scan",
+    "fuse",
+    "cycle",
+    "where_indexed",
+    "select_indexed",
+    "select_many_with",
+    "skip_while_indexed",
+    "take_while_indexed",
+    "take_range",
+    "take_last",
+    "skip_last",
+    "chunk",
+    "order",
+    "order_descending",
+    "order_with",
+    "then_with",
+    "group_by_with",
+    "group_join",
+    "aggregate_by",
+    "distinct_by",
+    "union_by",
+    "intersect_by",
+    "except_by",
+    "append",
+    "prepend",
+    "default_if_empty",
+    "default_if_empty_with",
+];
+
+/// The operators whose argument is a value.
+const VALUE_ARGUMENTS: &[&str] = &[
+    "skip",
+    "take",
+    "element_at",
+    "element_at_or_default",
+    "contains",
+    "element_at_async",
+    "element_at_or_default_async",
+    "contains_async",
+];
+
 /// The methods whose closure may also take a setter builder, `|u, s| { s.set(u.age, 1); }`.
 const UPDATE_METHODS: &[&str] = &["execute_update", "execute_update_on", "execute_update_async", "execute_update_on_async", "to_update_sql"];
 
@@ -59,7 +207,7 @@ fn update_closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
         Pat::Ident(ident) if ident.by_ref.is_none() && ident.subpat.is_none() => ident.ident.clone(),
         other => return Err(syn::Error::new(other.span(), "the second parameter of an update closure must be a name, such as `|u, s| ...`")),
     };
-    let translator = Translator { params };
+    let translator = Translator { scopes: vec![params] };
     let mut body = (*closure.body).clone();
     let mut rewriter = SetterRewriter {
         setter: &setter,
@@ -164,14 +312,16 @@ impl VisitMut for SetterRewriter<'_> {
             self.errors.push(syn::Error::new(call.args[0].span(), "the first argument of `set` must be a column, such as `u.age`"));
             return;
         }
-        match self.translator.expr(&call.args[1]) {
+        match self.translator.body(&call.args[1]) {
             Ok(value) => call.args[1] = Expr::Verbatim(value),
             Err(error) => self.errors.push(error),
         }
     }
 }
 
-pub fn closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
+/// Translates a query closure. `outer` has the parameters of the closures around it, whose queries it
+/// is in a subquery of, from the outermost one.
+pub fn closure(closure: &ExprClosure, outer: &[Vec<Ident>]) -> syn::Result<TokenStream> {
     if closure.inputs.len() != 1 {
         return Err(syn::Error::new(closure.span(), "a query closure takes exactly one parameter, the entity's columns"));
     }
@@ -180,13 +330,21 @@ pub fn closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
     }
     let mut params = Vec::new();
     let pattern = parameter(&closure.inputs[0], &mut params)?;
-    let body = Translator { params }.expr(&closure.body)?;
+    let mut scopes = outer.to_vec();
+    scopes.push(params);
+    let body = Translator { scopes }.body(&closure.body)?;
     let capture = &closure.capture;
     Ok(quote_spanned!(closure.span()=> #capture |#pattern| #body))
 }
 
-pub fn chain(mut expr: Expr) -> syn::Result<TokenStream> {
-    let mut rewriter = Rewriter { errors: Vec::new() };
+/// Translates the closures of the query operators in `expr`, inside the closures whose parameters are
+/// `outer`.
+pub fn chain(mut expr: Expr, outer: &[Vec<Ident>]) -> syn::Result<TokenStream> {
+    let mut rewriter = Rewriter {
+        outer,
+        is_value: false,
+        errors: Vec::new(),
+    };
     rewriter.visit_expr_mut(&mut expr);
     match rewriter.errors.into_iter().reduce(|mut first, next| {
         first.combine(next);
@@ -197,30 +355,129 @@ pub fn chain(mut expr: Expr) -> syn::Result<TokenStream> {
     }
 }
 
-struct Rewriter {
+struct Rewriter<'a> {
+    outer: &'a [Vec<Ident>],
+    /// Whether the expression is a value beside the query, such as the number of `take`, which an
+    /// iterator may calculate.
+    is_value: bool,
     errors: Vec<syn::Error>,
 }
 
-impl VisitMut for Rewriter {
+impl VisitMut for Rewriter<'_> {
     fn visit_expr_method_call_mut(&mut self, call: &mut ExprMethodCall) {
-        self.visit_expr_mut(&mut call.receiver);
         let method = call.method.to_string();
-        let translate = QUERY_METHODS.contains(&method.as_str());
+        let translate = QUERY_METHODS.contains(&method.as_str()) && !(self.is_value && is_iterator(&call.receiver));
         let update = UPDATE_METHODS.contains(&method.as_str());
+        self.visit_expr_mut(&mut call.receiver);
+        let is_value = self.is_value;
+        self.is_value |= VALUE_ARGUMENTS.contains(&method.as_str());
         for arg in call.args.iter_mut() {
             match arg {
                 Expr::Closure(setters) if update && setters.inputs.len() == 2 => match update_closure(setters) {
                     Ok(tokens) => *arg = Expr::Verbatim(tokens),
                     Err(error) => self.errors.push(error),
                 },
-                Expr::Closure(query_closure) if translate => match closure(query_closure) {
+                Expr::Closure(query_closure) if translate => match closure(query_closure, self.outer) {
                     Ok(tokens) => *arg = Expr::Verbatim(tokens),
                     Err(error) => self.errors.push(error),
                 },
                 _ => self.visit_expr_mut(arg),
             }
         }
+        self.is_value = is_value;
     }
+}
+
+/// Opens each `query!(...)` in a closure that uses its parameters: they are known only when both are
+/// translated together. Another one is a value of Rust, like any macro.
+struct Opener<'a> {
+    translator: &'a Translator,
+}
+
+impl VisitMut for Opener<'_> {
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if let Some(query) = nested_query(expr)
+            && self.translator.mentions(expr)
+        {
+            *expr = query;
+        }
+        visit_mut::visit_expr_mut(self, expr);
+    }
+}
+
+/// The query of `query!(...)`, in parentheses.
+fn nested_query(expr: &Expr) -> Option<Expr> {
+    let Expr::Macro(call) = expr else {
+        return None;
+    };
+    let is_query = call.mac.path.segments.last().is_some_and(|segment| segment.ident == "query");
+    let query: Expr = is_query.then(|| call.mac.parse_body().ok())??;
+    Some(syn::parse_quote!((#query)))
+}
+
+/// What a chain of query operators is called on: the table, or a variable that holds a query.
+fn start_of(expr: &Expr) -> &Expr {
+    let is_operator = |method: &Ident| [QUERY_OPERATORS, SCALAR_OPERATORS].iter().any(|names| names.iter().any(|name| method == name));
+    match expr {
+        Expr::MethodCall(call) if is_operator(&call.method) => start_of(&call.receiver),
+        Expr::Paren(paren) => start_of(&paren.expr),
+        Expr::Group(group) => start_of(&group.expr),
+        _ => expr,
+    }
+}
+
+/// Whether `expr` is an iterator with the operators that `linqrs` has for iterators, as far as its
+/// tokens tell.
+fn is_iterator(expr: &Expr) -> bool {
+    match start_of(expr) {
+        Expr::MethodCall(call) => ITERATORS.iter().any(|name| call.method == name) || call.method.to_string().ends_with("iter"),
+        // `std::iter::once(1)` or `linqrs::range(1, 3)`.
+        Expr::Call(call) => {
+            let module = |path: &syn::ExprPath| path.path.segments.iter().rev().nth(1).map(|segment| segment.ident.to_string());
+            matches!(&*call.func, Expr::Path(path) if matches!(module(path).as_deref(), Some("iter" | "linqrs")))
+        }
+        Expr::Range(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a query operator in `expr` has a closure to translate. Such an expression is a query and not
+/// a value of Rust, although it does not use the parameter of the closure around it.
+fn has_query(expr: &Expr) -> bool {
+    struct Search(bool);
+
+    impl VisitMut for Search {
+        fn visit_expr_method_call_mut(&mut self, call: &mut ExprMethodCall) {
+            let takes_closure = QUERY_METHODS.iter().any(|name| call.method == name);
+            let has_closure = call.args.iter().any(|arg| matches!(arg, Expr::Closure(closure) if closure.inputs.len() == 1));
+            self.0 |= takes_closure && has_closure && !is_iterator(&call.receiver);
+            visit_mut::visit_expr_method_call_mut(self, call);
+        }
+    }
+
+    let mut search = Search(false);
+    search.visit_expr_mut(&mut expr.clone());
+    search.0
+}
+
+/// Whether an operator in `expr` takes a query without a closure, such as `db.post.count() > 5`. The
+/// query is a value of its own here, for Rust has no such operator for it.
+fn combines_query(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary(binary) => is_count(&binary.left) || is_count(&binary.right),
+        Expr::Unary(unary) => is_count(&unary.expr),
+        Expr::Cast(cast) => is_count(&cast.expr),
+        Expr::Paren(paren) => is_count(&paren.expr),
+        Expr::Group(group) => is_count(&group.expr),
+        Expr::Call(call) => is_some(&call.func) && call.args.iter().any(is_count),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a query that nothing but its end tells from a value of Rust, or combines one.
+fn is_count(expr: &Expr) -> bool {
+    let is_end = |method: &Ident| method == "any" || method == "count" || method == "long_count";
+    matches!(expr, Expr::MethodCall(call) if is_end(&call.method) && call.args.is_empty() && !is_iterator(expr)) || combines_query(expr)
 }
 
 /// Checks the closure's parameter pattern and collects the names it binds: one name such as
@@ -286,6 +543,26 @@ fn arguments(method: &str) -> Option<usize> {
     }
 }
 
+/// Whether `expr` is `g.key()` of a group, or a part of it such as `g.key().0`.
+fn is_key(expr: &Expr) -> bool {
+    match expr {
+        Expr::MethodCall(call) => call.method == "key",
+        Expr::Field(field) => is_key(&field.base),
+        Expr::Paren(paren) => is_key(&paren.expr),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is the literal `None`, or a reference to it as in `contains(&None)`.
+fn is_none(expr: &Expr) -> bool {
+    match expr {
+        Expr::Path(path) => path.qself.is_none() && path.path.is_ident("None"),
+        Expr::Reference(reference) => is_none(&reference.expr),
+        Expr::Paren(paren) => is_none(&paren.expr),
+        _ => false,
+    }
+}
+
 /// Whether `function` is `Some`, or a path to it such as `Option::Some`.
 fn is_some(function: &Expr) -> bool {
     let Expr::Path(path) = function else {
@@ -311,19 +588,20 @@ fn converts_to(function: &Expr) -> Option<TokenStream> {
 }
 
 struct Translator {
-    params: Vec<Ident>,
+    /// The parameters of the closure, after those of the closures around it.
+    scopes: Vec<Vec<Ident>>,
 }
 
 impl Translator {
     fn mentions(&self, expr: &Expr) -> bool {
         let tokens = expr.to_token_stream();
-        self.params.iter().any(|param| mentions(tokens.clone(), param))
+        self.scopes.iter().flatten().any(|param| mentions(tokens.clone(), param))
     }
 
     fn is_param(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Paren(paren) => self.is_param(&paren.expr),
-            Expr::Path(path) => path.qself.is_none() && self.params.iter().any(|param| path.path.is_ident(param)),
+            Expr::Path(path) => path.qself.is_none() && self.scopes.iter().flatten().any(|param| path.path.is_ident(param)),
             _ => false,
         }
     }
@@ -332,6 +610,34 @@ impl Translator {
         match expr {
             Expr::Field(field) => self.is_param(&field.base) || self.is_column(&field.base),
             Expr::Paren(paren) => self.is_column(&paren.expr),
+            _ => false,
+        }
+    }
+
+    /// How many closures around this one the parameter belongs to that `expr` starts with: 0 for the
+    /// closure's own.
+    fn depth(&self, expr: &Expr) -> usize {
+        match expr {
+            Expr::Field(field) => self.depth(&field.base),
+            Expr::Paren(paren) => self.depth(&paren.expr),
+            Expr::MethodCall(call) => self.depth(&call.receiver),
+            Expr::Path(path) => self.scopes.iter().rev().position(|params| params.iter().any(|param| path.path.is_ident(param))).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// Marks `tokens` as an expression of the query that the parameter of `expr` belongs to.
+    fn in_scope(&self, expr: &Expr, tokens: TokenStream) -> TokenStream {
+        (0..self.depth(expr)).fold(tokens, |tokens, _| support("outer", expr.span(), &[tokens]))
+    }
+
+    /// Whether `expr` is a chain of query operators on a table or on a variable of Rust, which ends
+    /// with one of `operators`.
+    fn is_chain(&self, expr: &Expr, operators: &[&str]) -> bool {
+        match expr {
+            Expr::MethodCall(call) => operators.iter().any(|name| call.method == name) && !is_iterator(expr) && !self.mentions(start_of(expr)),
+            Expr::Paren(paren) => self.is_chain(&paren.expr, operators),
+            Expr::Group(group) => self.is_chain(&group.expr, operators),
             _ => false,
         }
     }
@@ -359,7 +665,7 @@ impl Translator {
                     .args
                     .iter()
                     .map(|arg| match arg {
-                        Expr::Closure(inner) => closure(inner),
+                        Expr::Closure(inner) => closure(inner, &self.scopes[..self.scopes.len() - 1]),
                         _ => Ok(arg.to_token_stream()),
                     })
                     .collect::<syn::Result<Vec<_>>>()?;
@@ -375,6 +681,13 @@ impl Translator {
         }
     }
 
+    /// Translates the body of the closure, or the value of a `set`.
+    fn body(&self, expr: &Expr) -> syn::Result<TokenStream> {
+        let mut expr = expr.clone();
+        Opener { translator: self }.visit_expr_mut(&mut expr);
+        self.expr(&expr)
+    }
+
     fn branch(&self, block: &syn::Block) -> syn::Result<TokenStream> {
         match block.stmts.as_slice() {
             [Stmt::Expr(inner, None)] => self.expr(inner),
@@ -384,14 +697,15 @@ impl Translator {
 
     fn expr(&self, expr: &Expr) -> syn::Result<TokenStream> {
         let span = expr.span();
-        if let Expr::Path(path) = expr
-            && path.qself.is_none()
-            && path.path.is_ident("None")
-        {
+        if is_none(expr) {
             return Ok(quote_spanned!(span=> ::linqrs::query::macro_support::null()));
         }
-        if !self.mentions(expr) {
+        if !self.mentions(expr) && !has_query(expr) && !combines_query(expr) {
             return Ok(quote_spanned!(span=> ::linqrs::query::macro_support::value(&(#expr))));
+        }
+        if self.is_chain(expr, SCALAR_OPERATORS) {
+            let query = chain(expr.clone(), &self.scopes)?;
+            return Ok(quote_spanned!(span=> ::linqrs::query::macro_support::value(&(#query))));
         }
         match expr {
             Expr::Paren(paren) => self.expr(&paren.expr),
@@ -401,11 +715,22 @@ impl Translator {
                 Stmt::Expr(inner, None) => self.expr(inner),
                 _ => Err(syn::Error::new(span, "a query closure body must be a single expression")),
             },
-            _ if self.is_builder(expr) => self.builder(expr),
-            Expr::Field(_) if self.is_column(expr) => Ok(quote_spanned!(span=> ::linqrs::query::IntoExpr::into_expr(#expr))),
+            _ if self.is_builder(expr) => {
+                if self.depth(expr) > 0 && !is_key(expr) {
+                    return Err(syn::Error::new(span, "a subquery can use the key of the group around it, but not a value of all its rows, such as `count` or `sum`"));
+                }
+                Ok(self.in_scope(expr, self.builder(expr)?))
+            }
+            Expr::Field(_) if self.is_column(expr) => Ok(self.in_scope(expr, quote_spanned!(span=> ::linqrs::query::IntoExpr::into_expr(#expr)))),
+            Expr::Field(field) if self.is_chain(&field.base, SCALAR_OPERATORS) => {
+                Err(syn::Error::new(field.member.span(), "a query in a closure returns one value, not a row: choose the column before its end, as in `.select(|p| p.title).first()`"))
+            }
             // The parameter: a column itself, or else a type error. The span is that of generated code,
             // or Clippy would take `|age| age` for a closure that only calls a function.
-            Expr::Path(_) => Ok(support("parameter", Span::mixed_site().located_at(span), &[expr.to_token_stream()])),
+            Expr::Path(_) => {
+                let column = support("parameter", Span::mixed_site().located_at(span), &[expr.to_token_stream()]);
+                Ok(self.in_scope(expr, column))
+            }
             Expr::If(branch) => {
                 let condition = self.expr(&branch.cond)?;
                 let then = self.branch(&branch.then_branch)?;
@@ -485,7 +810,7 @@ impl Translator {
 
     /// An operand that may also be one flag beside a set of flags.
     fn part(&self, expr: &Expr) -> syn::Result<TokenStream> {
-        if self.mentions(expr) { self.expr(expr) } else { Ok(support("part", expr.span(), &[quote!(&(#expr))])) }
+        if self.mentions(expr) || has_query(expr) || combines_query(expr) { self.expr(expr) } else { Ok(support("part", expr.span(), &[quote!(&(#expr))])) }
     }
 
     fn method(&self, call: &ExprMethodCall) -> syn::Result<TokenStream> {
@@ -497,7 +822,16 @@ impl Translator {
             let value = self.expr(&call.args[0])?;
             return Ok(quote_spanned!(span=> (#column).set(#value)));
         }
-        if self.mentions(&call.receiver) {
+        if name == "contains" && call.args.len() == 1 && self.is_chain(&call.receiver, QUERY_OPERATORS) {
+            return self.is_in(call, chain((*call.receiver).clone(), &self.scopes)?);
+        }
+        if QUERY_OPERATORS.contains(&name.as_str()) && !self.mentions(start_of(&call.receiver)) && !is_iterator(&call.receiver) {
+            return Err(syn::Error::new(
+                call.method.span(),
+                "a query in a closure must return one value: end it with `any()`, `count()`, `sum(...)`, `first_or_default()` or `contains(&column)`",
+            ));
+        }
+        if self.mentions(&call.receiver) || has_query(&call.receiver) {
             let mut args = vec![self.expr(&call.receiver)?];
             if arguments(&name) != Some(call.args.len()) {
                 return Err(syn::Error::new(call.method.span(), format!("method `{name}` cannot be translated to SQL")));
@@ -509,10 +843,98 @@ impl Translator {
             return Ok(support(&name, span, &args));
         }
         if name == "contains" && call.args.len() == 1 {
-            let target = self.expr(&call.args[0])?;
-            let values = &call.receiver;
-            return Ok(quote_spanned!(span=> ::linqrs::query::macro_support::is_in(#target, (#values).iter())));
+            return self.is_in(call, call.receiver.to_token_stream());
         }
         Err(syn::Error::new(call.method.span(), format!("method `{name}` cannot be translated to SQL")))
+    }
+
+    /// `candidates.contains(&column)`, on a list or on a query, which gets a method `iter` here.
+    fn is_in(&self, call: &ExprMethodCall, candidates: TokenStream) -> syn::Result<TokenStream> {
+        let target = self.expr(&call.args[0])?;
+        Ok(quote_spanned!(call.span()=> {
+            #[allow(unused_imports)]
+            use ::linqrs::query::macro_support::IterRows as _;
+            ::linqrs::query::macro_support::is_in(#target, (#candidates).iter())
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    /// The expansion of `query!(expr)`, without spaces and the path of the functions.
+    fn expanded(expr: Expr) -> String {
+        let tokens = chain(expr, &[]).unwrap().to_string().replace(' ', "");
+        tokens.replace("::linqrs::query::macro_support::", "").replace("::linqrs::query::IntoExpr::into_expr", "column")
+    }
+
+    fn error(expr: Expr) -> String {
+        chain(expr, &[]).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_subquery_marks_what_is_not_its_own() {
+        assert_eq!(
+            expanded(parse_quote!(db.blog.where_(|b| db.post.where_(|p| p.blog_id == b.id).any()))),
+            "db.blog.where_(|b|value(&(db.post.where_(|p|eq(column(p.blog_id),outer(column(b.id)))).any())))"
+        );
+        // One mark for each query between the column and its own.
+        assert_eq!(
+            expanded(parse_quote!(db.blog.where_(|b| db.post.where_(|p| db.tag.where_(|t| t.id == b.id && t.id == p.id).any()).any()))),
+            "db.blog.where_(|b|value(&(db.post.where_(|p|value(&(db.tag.where_(|t|and(eq(column(t.id),outer(outer(column(b.id)))),eq(column(t.id),outer(column(p.id))))).any()))).any())))"
+        );
+        // A name belongs to the innermost closure that has it.
+        assert_eq!(expanded(parse_quote!(db.post.where_(|p| db.post.where_(|p| p.id > 1).any()))), "db.post.where_(|p|value(&(db.post.where_(|p|gt(column(p.id),value(&(1)))).any())))");
+        assert_eq!(
+            expanded(parse_quote!(db.post.group_by(|p| p.blog_id).where_(|g| db.blog.where_(|b| b.id == g.key().0).any()))),
+            "db.post.group_by(|p|column(p.blog_id)).where_(|g|value(&(db.blog.where_(|b|eq(column(b.id),outer((g.key()).0))).any())))"
+        );
+    }
+
+    #[test]
+    fn a_nested_macro_that_uses_the_closure_is_opened() {
+        let opened = expanded(parse_quote!(db.blog.where_(|b| query!(db.post.where_(|p| p.blog_id == b.id)).any())));
+        assert_eq!(opened, "db.blog.where_(|b|value(&((db.post.where_(|p|eq(column(p.blog_id),outer(column(b.id))))).any())))");
+        assert_eq!(expanded(parse_quote!(db.blog.where_(|b| b.id > 1 && query!(db.post.any())))), "db.blog.where_(|b|and(gt(column(b.id),value(&(1))),value(&(query!(db.post.any())))))");
+    }
+
+    #[test]
+    fn iterators_are_values_of_rust() {
+        for value in ["names.iter().all(|n| n.len() > 1)", "(1..4).all(|n| n > 0)", "std::iter::once(1).all(|n| n > 0)", "numbers.iter().append(&1).where_(|n| **n > 1).count() == 3"] {
+            let (value, plain): (Expr, String) = (syn::parse_str(value).unwrap(), value.replace(' ', ""));
+            assert_eq!(expanded(parse_quote!(db.blog.where_(|b| b.is_new && #value))), format!("db.blog.where_(|b|and(column(b.is_new),value(&({plain}))))"));
+        }
+        assert_eq!(expanded(parse_quote!(db.blog.take(numbers.iter().where_(|n| **n > 1).count()))), "db.blog.take(numbers.iter().where_(|n|**n>1).count())");
+        // What the macro is for is a query, by whatever name a method returns it.
+        assert_eq!(expanded(parse_quote!(db.lines().where_(|l| l.id > 1))), "db.lines().where_(|l|gt(column(l.id),value(&(1))))");
+    }
+
+    #[test]
+    fn a_query_without_a_closure_is_an_operand() {
+        assert_eq!(expanded(parse_quote!(db.blog.where_(|_| db.post.count() > 5))), "db.blog.where_(|_|gt(value(&(db.post.count())),value(&(5))))");
+        assert_eq!(expanded(parse_quote!(db.blog.where_(|_| flag && !db.post.any()))), "db.blog.where_(|_|and(value(&(flag)),not(value(&(db.post.any())))))");
+        assert_eq!(expanded(parse_quote!(db.blog.select(|_| Some(db.post.count() as i64)))), "db.blog.select(|_|some(cast::<_,i64>(value(&(db.post.count())))))");
+        for value in ["names.iter().count() > 5", "pattern.find_iter(text).count() > 5", "years.range(2000..).count() == 2", "old.difference(&new).any()"] {
+            let (value, plain): (Expr, String) = (syn::parse_str(value).unwrap(), value.replace(' ', ""));
+            assert_eq!(expanded(parse_quote!(db.blog.where_(|_| #value))), format!("db.blog.where_(|_|value(&({plain})))"));
+        }
+    }
+
+    #[test]
+    fn what_is_not_one_value_is_an_error() {
+        let rows = "a query in a closure must return one value: end it with `any()`, `count()`, `sum(...)`, `first_or_default()` or `contains(&column)`";
+        assert_eq!(error(parse_quote!(db.blog.where_(|b| db.post.where_(|p| p.blog_id == b.id)))), rows);
+        assert_eq!(error(parse_quote!(db.blog.where_(|b| db.post.where_(|p| p.blog_id == b.id).to_list()))), rows);
+        assert_eq!(
+            error(parse_quote!(db.blog.where_(|b| db.post.where_(|p| p.blog_id == b.id).first().title == b.name))),
+            "a query in a closure returns one value, not a row: choose the column before its end, as in `.select(|p| p.title).first()`"
+        );
+        assert_eq!(
+            error(parse_quote!(db.post.group_by(|p| p.blog_id).where_(|g| db.blog.where_(|b| b.id == g.count()).any()))),
+            "a subquery can use the key of the group around it, but not a value of all its rows, such as `count` or `sum`"
+        );
+        assert_eq!(error(parse_quote!(db.blog.where_(|b| names.iter().any(|name| *name == b.name)))), "method `any` cannot be translated to SQL");
     }
 }

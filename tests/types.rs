@@ -1,8 +1,8 @@
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use linqrs::query;
 use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
 use linqrs::query::sqlx::{Executor as _, SqliteConnection, SqlitePool};
 use linqrs::query::{Entity, MySql, Postgres, SharedConnection, SqlValue, Sqlite, Table, TableSchema, Value};
+use linqrs::{query, sql};
 use uuid::Uuid;
 
 const SCHEMA: &str = "
@@ -379,6 +379,29 @@ fn decimals_group_by_their_value() {
 }
 
 #[test]
+fn decimals_of_subqueries_are_numbers() {
+    for price_type in ["TEXT", "NUMERIC", "DECIMAL(10, 2)", ""] {
+        let connection = shop(price_type);
+        let products: Table<Product, &rusqlite::Connection> = Table::from_source(&connection);
+        let ids = |query: Table<Product, &rusqlite::Connection>| query!(query.order_by(|p| p.product_id).select(|p| p.product_id)).to_list().unwrap();
+        // The text of 9.5 is larger than that of 10.0 and of 100.0.
+        assert_eq!(ids(query!(products.where_(|p| products.where_(|q| q.price < p.price).count() == 2))), [1], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| products.max(|q| q.price) == Some(p.price)))), [3], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| p.price > products.where_(|q| q.product_id == 1).select(|q| q.price).first()))), [2, 3], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| products.where_(|q| q.product_id < p.product_id).sum(|q| q.price) > Decimal::from(100)))), [4, 5], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| products.where_(|q| q.price == p.price * Decimal::from(10)).any()))), [2], "{price_type}");
+        let by_price = query!(products.order_by(|p| products.where_(|q| q.product_id == p.product_id).select(|q| q.price).first()).select(|p| p.product_id));
+        assert_eq!(by_price.to_list().unwrap(), [5, 4, 1, 2, 3], "{price_type}");
+        // Among the values of a column, and among those that SQLite calculates as text.
+        assert_eq!(ids(query!(products.where_(|p| products.where_(|q| q.product_id > 2).select(|q| q.price).contains(&p.price)))), [3, 4, 5], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| products.select(|q| q.price * Decimal::from(10)).contains(&p.price)))), [3], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| products.select(|q| q.price).contains(&(p.price * Decimal::from(10)))))), [2], "{price_type}");
+        assert_eq!(ids(query!(products.where_(|p| products.where_(|q| q.product_id != 2).select(|q| q.discount).contains(&p.discount)))), [1, 3, 4, 5], "{price_type}");
+        assert_eq!(query!(products.where_(|p| p.product_id < 3).select(|p| products.where_(|q| q.price > p.price).min(|q| q.price)).to_list()).unwrap(), [Some(Decimal::from(10)), Some(Decimal::from(100))], "{price_type}");
+    }
+}
+
+#[test]
 fn decimals_that_do_not_fit_or_read_fail() {
     let connection = shop("TEXT");
     let products: Table<Product, &rusqlite::Connection> = Table::from_source(&connection);
@@ -475,6 +498,31 @@ fn times_with_an_offset_compare_as_moments() {
     assert_eq!(query!(events.min_by(|e| e.local).source()).total_changes(), 3, "the query is bound to the connection");
     let groups = query!(events.group_by(|e| e.local).order_by_descending(|g| g.key()).select(|g| (g.key(), g.count()))).to_list().unwrap();
     assert_eq!(groups.iter().map(|(_, count)| *count).collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
+fn times_of_subqueries_compare_as_moments() {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(SCHEMA).unwrap();
+    connection.execute_batch(MOMENTS).unwrap();
+    let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
+    let ids = |query: Table<Event, &rusqlite::Connection>| query!(query.order_by(|e| e.id).select(|e| e.id)).to_list().unwrap();
+    let eight = Utc.from_utc_datetime(&at(8, 0, 0, 0)).fixed_offset();
+    assert_eq!(ids(query!(events.where_(|e| events.where_(|o| o.local == e.local && o.id != e.id).any()))), [1, 3]);
+    assert_eq!(ids(query!(events.where_(|e| events.where_(|o| o.id != e.id).min(|o| o.local) == Some(e.local)))), [1, 3]);
+    // Only the column of the outer query tells that the text is a time.
+    assert_eq!(ids(query!(events.where_(|e| events.where_(|o| o.id == e.id && e.local == eight).any()))), [1, 3]);
+    // So does either side of `contains` alone, also of a union, of a page of it, and of SQL by hand.
+    let third = query!(events.where_(|e| e.id == 3).select(|e| e.local));
+    assert_eq!(ids(query!(events.where_(|e| third.contains(&e.local)))), [1, 3]);
+    assert_eq!(ids(query!(events.where_(|e| events.where_(|o| o.id == 1).select(|_| eight).contains(&e.local)))), [1, 3]);
+    assert!(third.contains(&eight).execute().unwrap());
+    let either = third.union(query!(events.where_(|e| e.id == 2).select(|e| e.local)));
+    assert!(either.contains(&eight).execute().unwrap());
+    let earliest = query!(either.order_by(|e| e.local).take(1).where_(|e| e.local <= eight));
+    assert!(earliest.contains(&eight).execute().unwrap());
+    let by_hand = sql!("SELECT local FROM events WHERE id = 3").query::<DateTime<FixedOffset>>();
+    assert_eq!(ids(query!(events.where_(|e| by_hand.contains(&eight) && e.id > 1))), [2, 3]);
 }
 
 #[tokio::test]

@@ -123,6 +123,10 @@ name = "query_filters"
 required-features = ["sea-query", "dbctx", "db-sqlite", "db-sqlite-async"]
 
 [[test]]
+name = "subqueries"
+required-features = ["sea-query", "dbctx", "db-sqlite", "db-sqlite-async"]
+
+[[test]]
 name = "flags"
 required-features = ["enumflags2", "sea-query", "dbctx", "db-sqlite", "db-sqlite-async"]
 

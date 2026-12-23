@@ -170,6 +170,11 @@ impl<E, R, O, S> Queryable<E, R, O, S> {
         &mut self.state
     }
 
+    /// The model, also of a query whose `E` is no source of rows for the compiler.
+    pub(crate) fn model_ref(&self) -> &QueryModel {
+        &self.state
+    }
+
     fn retype<R2, O2>(self) -> Queryable<E, R2, O2, S> {
         Queryable::from_parts(self.state, self.source)
     }
@@ -1076,7 +1081,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// assert_eq!(sql.sql, r#"SELECT EXISTS (SELECT "id", "name", "age", "email" FROM "users" WHERE "age" > $1)"#);
     /// ```
     pub fn any(&self) -> Scalar<bool, S> {
-        self.clone().scalar(ScalarKind::Exists)
+        Scalar::exists(self.state.clone(), self.source.clone())
     }
 
     /// Checks whether every row satisfies `predicate`, as `NOT EXISTS` of a row that does
@@ -1136,18 +1141,18 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
             // The argument is about the columns of the entity, whatever `select` chose.
             state.projection = None;
         }
-        let argument = if state.is_plain() {
-            semantics::value(&state.source, argument)
+        let aggregate = Node::Aggregate(function, Some(Box::new(argument)));
+        let aggregate = if state.is_plain() {
+            semantics::value(&state.source, aggregate)
         } else {
             assert!(E::TABLES == 1, "{JOINED}");
             let rows = Source::Subquery {
                 query: Box::new(state.clone()),
                 alias: None,
             };
-            semantics::value(&rows, argument)
+            semantics::value(&rows, aggregate)
         };
-        let aggregate = complete(Node::Aggregate(function, Some(Box::new(argument))));
-        Scalar::new(state, self.source.clone(), ScalarKind::Aggregate(aggregate))
+        Scalar::new(state, self.source.clone(), ScalarKind::Aggregate(complete(aggregate)))
     }
 
     /// The sum of `selector` over the rows, with `COALESCE(SUM(...), 0)` so that no rows
@@ -1519,8 +1524,46 @@ impl<T, S> Scalar<T, S> {
         Self::new(state, source, ScalarKind::Count)
     }
 
-    pub(crate) fn exists(state: QueryModel, source: S) -> Self {
+    pub(crate) fn exists(mut state: QueryModel, source: S) -> Self {
+        if state.distinct && state.skip.is_some() {
+            // SQLite leaves `DISTINCT` out of an `EXISTS`, and would skip rows that are equal.
+            state = QueryModel::new(Source::Subquery {
+                query: Box::new(state),
+                alias: None,
+            });
+            state.projection = Some(Vec::new());
+        }
         Self::new(state, source, ScalarKind::Exists)
+    }
+
+    /// The scalar as a subquery, in an expression of another query.
+    pub(crate) fn to_node(&self) -> Node {
+        let mut query = self.state.clone();
+        if !query.is_paged() {
+            // Which rows there are does not depend on their order.
+            query.ordering.clear();
+        }
+        match &self.kind {
+            // SQL cannot report a second row here: `single` takes the first one, as in Entity Framework.
+            ScalarKind::Rows(_) => {
+                query.take = query.take.map(|take| take.min(1));
+                Node::Subquery(Box::new(query))
+            }
+            ScalarKind::Count => Node::Subquery(Box::new(query.aggregated(Node::Aggregate(AggregateFunction::Count, None)))),
+            ScalarKind::Aggregate(expression) => Node::Subquery(Box::new(query.aggregated(expression.clone()))),
+            ScalarKind::Exists | ScalarKind::NotExists => {
+                // Nor does it matter which values they have, or whether they are equal.
+                (query.projection, query.distinct) = (Some(Vec::new()), false);
+                Node::Exists {
+                    query: Box::new(query),
+                    negated: matches!(self.kind, ScalarKind::NotExists),
+                }
+            }
+            ScalarKind::Contains(value) => Node::InQuery {
+                target: Box::new(Node::Value(value.clone())),
+                query: Box::new(query),
+            },
+        }
     }
 
     /// The source the query runs on: `()` for a query that is not bound to a database.

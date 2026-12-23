@@ -1,8 +1,10 @@
 //! Functions the macros expand to. Not a stable API.
 
+use std::marker::PhantomData;
+
 use super::entity::HISTORY_TABLE;
 use super::expr::{BinaryOp, Function, LikeKind, Node};
-use super::{Column, Expr, IntoExpr, Number, NumberType, RawSql, SqlValue, Value};
+use super::{Column, Expr, FromValue, IntoExpr, Number, NumberType, QueryModel, Queryable, RawSql, Scalar, SqlValue, Value};
 
 /// Panics for the name of the history, which no entity can take. In a constant, as
 /// `#[derive(Entity)]` calls it, that is a compile error. Names have no case in SQLite.
@@ -116,8 +118,68 @@ fn binary<T, R>(op: BinaryOp, left: Expr<T>, right: Expr<T>) -> Expr<R> {
     Expr::new(Node::Binary(op, boxed(left), boxed(right)))
 }
 
-pub fn value<T, V: SqlValue<T> + ?Sized>(value: &V) -> Expr<T> {
-    Expr::new(Node::Value(value.to_value()))
+/// What a query closure can use beside its columns: a value, which becomes a parameter, or a query of
+/// one value, which becomes a subquery. `M` keeps the two apart.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a value for a column of type `{T}`",
+    note = "an enum is one with `#[derive(DbEnum)]`, and a type of your own when it implements `SqlValue`",
+    note = "a set of flags is compared with a set: `BitFlags::from(flag)`",
+    note = "a query in a closure returns one value, not a row: `db.post.select(|p| p.title).first_or_default()`"
+)]
+pub trait Operand<T, M> {
+    fn operand(&self) -> Expr<T>;
+}
+
+pub struct Captured;
+
+#[diagnostic::do_not_recommend]
+impl<T, V: SqlValue<T> + ?Sized> Operand<T, Captured> for V {
+    fn operand(&self) -> Expr<T> {
+        Expr::new(Node::Value(self.to_value()))
+    }
+}
+
+pub struct Subquery;
+
+#[diagnostic::do_not_recommend]
+impl<R: OneValue, S> Operand<R::Type, Subquery> for Scalar<R, S> {
+    fn operand(&self) -> Expr<R::Type> {
+        Expr::new(self.to_node())
+    }
+}
+
+#[diagnostic::do_not_recommend]
+impl<R: OneValue, S> Operand<R::Type, Subquery> for &Scalar<R, S> {
+    fn operand(&self) -> Expr<R::Type> {
+        (**self).operand()
+    }
+}
+
+/// What a query can return as a subquery. `NULL` stands for a missing row and for a missing value: SQL
+/// does not tell them apart, nor does C#.
+pub trait OneValue {
+    type Type;
+}
+
+impl<T: FromValue> OneValue for T {
+    type Type = T;
+}
+
+impl<T: FromValue> OneValue for Option<T> {
+    type Type = Self;
+}
+
+impl<T: FromValue> OneValue for Option<Option<T>> {
+    type Type = Option<T>;
+}
+
+pub fn value<T, M, V: Operand<T, M> + ?Sized>(value: &V) -> Expr<T> {
+    value.operand()
+}
+
+/// An expression of the closure around the one that uses it.
+pub fn outer<T>(expr: Expr<T>) -> Expr<T> {
+    Expr::new(Node::Outer(boxed(expr)))
 }
 
 pub fn null<T>() -> Expr<Option<T>> {
@@ -409,15 +471,67 @@ pub fn is_some<T>(operand: Expr<Option<T>>) -> Expr<bool> {
     })
 }
 
-pub fn is_in<'a, T, V, I>(target: Expr<T>, values: I) -> Expr<bool>
+/// What `contains` looks among: the values of a list, or the rows of a query. `M` keeps the two apart.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no values of type `{T}`",
+    note = "a query has them when it selects one column of that type: `db.post.select(|p| p.blog_id).contains(&b.id)`",
+    note = "values that can be missing are compared with `Some`: `contains(&Some(b.id))`"
+)]
+pub trait Candidates<T, M> {
+    fn among(self, target: Node) -> Node;
+}
+
+#[diagnostic::do_not_recommend]
+impl<'a, T, V, I> Candidates<T, V> for I
 where
     V: SqlValue<T> + 'a,
     I: IntoIterator<Item = &'a V>,
 {
-    Expr::new(Node::In {
-        target: boxed(target),
-        values: values.into_iter().map(SqlValue::to_value).collect(),
-    })
+    fn among(self, target: Node) -> Node {
+        Node::In {
+            target: Box::new(target),
+            values: self.into_iter().map(SqlValue::to_value).collect(),
+        }
+    }
+}
+
+/// The rows of a query of one column.
+pub struct Rows<R> {
+    model: QueryModel,
+    _type: PhantomData<fn() -> R>,
+}
+
+#[diagnostic::do_not_recommend]
+impl<R> Candidates<R, Subquery> for Rows<R> {
+    fn among(self, target: Node) -> Node {
+        Node::InQuery {
+            target: Box::new(target),
+            query: Box::new(self.model),
+        }
+    }
+}
+
+/// Gives a query the method that the expansion of `contains` calls on a list.
+pub trait IterRows {
+    type Rows;
+
+    fn iter(&self) -> Self::Rows;
+}
+
+impl<E, R, O, S> IterRows for Queryable<E, R, O, S> {
+    type Rows = Rows<R>;
+
+    fn iter(&self) -> Rows<R> {
+        let mut model = self.model_ref().clone();
+        if !model.is_paged() {
+            model.ordering.clear();
+        }
+        Rows { model, _type: PhantomData }
+    }
+}
+
+pub fn is_in<T, M, C: Candidates<T, M>>(target: Expr<T>, candidates: C) -> Expr<bool> {
+    Expr::new(candidates.among(target.into_node()))
 }
 
 /// Calls `on_model_creating` of a new context that implements it: a method of the type itself comes

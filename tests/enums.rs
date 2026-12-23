@@ -240,6 +240,19 @@ fn queries_sort_group_join_include_and_select_an_enum() {
     assert_eq!(shown, [Priority::Low, Priority::High, Priority::Normal, Priority::Low]);
 }
 
+#[test]
+fn subqueries_compare_and_return_an_enum() {
+    let db = open();
+    let slow = query!(db.ticket.where_(|t| db.rule.where_(|r| r.priority == t.priority).select(|r| r.hours).first() > 10).order_by(|t| t.id).select(|t| t.id));
+    assert_eq!(slow.to_list().unwrap(), [1, 3]);
+    let states = query!(db.ticket.order_by(|t| t.id).select(|t| db.rule.where_(|r| Some(r.priority) == t.requested).select(|r| r.state).first_or_default()));
+    assert_eq!(states.to_list().unwrap(), [None, Some(Status::Open), None, Some(Status::Open)]);
+    let used = query!(db.rule.where_(|r| db.ticket.where_(|t| t.id > 1).select(|t| t.priority).contains(&r.priority)).order_by(|r| r.hours).select(|r| r.priority));
+    assert_eq!(used.to_list().unwrap(), [Priority::High, Priority::Normal]);
+    let previous = query!(db.ticket.where_(|t| db.ticket.select(|o| Some(o.status)).contains(&t.previous)).order_by(|t| t.id).select(|t| t.id));
+    assert_eq!(previous.to_list().unwrap(), [2, 3, 4]);
+}
+
 /// `o.status as i32` is valid Rust, and `(int)o.Status` valid in Entity Framework.
 #[test]
 fn an_enum_converts_to_its_number() {

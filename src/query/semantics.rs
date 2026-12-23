@@ -34,21 +34,42 @@ pub(crate) fn values(source: &Source, nodes: Vec<Node>) -> Vec<Node> {
     values
 }
 
+/// Whether one of the values that `query` selects is `value`, true or false also for `NULL`.
+#[cfg(any(feature = "sql", feature = "sea-query"))]
+pub(crate) fn contains(query: QueryModel, value: Value) -> Node {
+    Nulls::default().value(in_query(Node::Value(value), query)).0
+}
+
 /// Panics when `node` uses a column that the rows of `source` do not have. The database may not
 /// report it: SQLite takes a quoted name that is no column for a string.
+///
+/// Panics also for an aggregate in a subquery whose values all come from the query around it, for
+/// SQL takes that for an aggregate over the rows of the outer query.
 #[track_caller]
 pub(crate) fn check(source: &Source, node: &Node) {
-    let mut missing = None;
-    node.walk(&mut |node| {
-        if let Node::Column { table, name, .. } = node
-            && !source.has(*table, name)
-        {
-            missing = Some(*name);
-        }
+    let (mut missing, mut is_outer) = (None, false);
+    node.walk(&mut |node| match node {
+        Node::Column { table, name, .. } if !source.has(*table, name) => missing = Some(*name),
+        Node::Aggregate(_, Some(argument)) => is_outer |= is_from_outside(argument),
+        _ => {}
     });
     if let Some(name) = missing {
         panic!("the query has no column `{name}` here: after `distinct`, a group, a set operation or a join, only the columns that `select` chose before it are left");
     }
+    assert!(
+        !is_outer,
+        "an aggregate in a subquery needs a column of the subquery: SQL calculates one of the outer columns alone over the rows of the outer query"
+    );
+}
+
+/// Whether `node` has columns, but only of the queries around its own.
+fn is_from_outside(node: &Node) -> bool {
+    let (mut own, mut outer) = (false, false);
+    node.walk(&mut |node| {
+        own |= matches!(node, Node::Column { .. });
+        outer |= matches!(node, Node::Outer(_));
+    });
+    outer && !own
 }
 
 /// Whether the outer query can sort the rows of `source`, a subquery, by the `key` that the
@@ -64,13 +85,22 @@ pub(crate) fn sorts(source: &Source, key: &Node) -> bool {
 }
 
 /// Whether the one column that `model` selects can be `NULL`.
-#[cfg(any(feature = "sql", feature = "sea-query"))]
-pub(crate) fn selects_null(model: &QueryModel) -> bool {
+fn selects_null(model: &QueryModel) -> bool {
     match (&model.projection, &model.source) {
         (Some(nodes), source) => nodes.iter().any(|node| Nulls::of(source).value(node.clone()).1),
         (None, Source::Subquery { query, .. }) => selects_null(query),
         (None, Source::Compound { left, right, .. }) => selects_null(left) || selects_null(right),
         (None, _) => false,
+    }
+}
+
+/// Whether the value of a subquery can be `NULL`, which it is without a row, unless the one row is an
+/// aggregate of all the others.
+fn is_null_without_rows(query: &QueryModel) -> bool {
+    match query.projection.as_deref() {
+        Some([Node::Aggregate(AggregateFunction::Count, _)]) if query.group_by.is_empty() => false,
+        Some([Node::Coalesce(value, fallback)]) if matches!(**value, Node::Aggregate(..)) && query.group_by.is_empty() => is_none(fallback),
+        _ => true,
     }
 }
 
@@ -99,7 +129,11 @@ impl QueryModel {
 }
 
 /// Which expressions can be `NULL`. The functions return a node with whether it can be.
+#[derive(Default)]
 struct Nulls {
+    /// Whether the columns belong to a query around this one, whose joins are not known here: those of
+    /// every table in a join can be `NULL`.
+    is_outer: bool,
     /// The tables of an outer join whose columns are all `NULL` in a row without a match.
     optional: Vec<u8>,
     /// The columns that another part of the condition tests for `NULL`.
@@ -122,7 +156,7 @@ impl Nulls {
         }
         let mut optional = Vec::new();
         collect(source, false, &mut optional);
-        Self { optional, tested: Vec::new() }
+        Self { optional, ..Self::default() }
     }
 
     /// The same for the other side of an `AND` or `OR` that has `side` on one: in
@@ -143,6 +177,7 @@ impl Nulls {
         let mut tested = self.tested.clone();
         collect(op, side, &mut tested);
         Self {
+            is_outer: self.is_outer,
             optional: self.optional.clone(),
             tested,
         }
@@ -193,6 +228,18 @@ impl Nulls {
                     }
                 }
             }
+            Node::Exists { .. } => (node, false),
+            Node::InQuery { target, query } => {
+                let ((target, target_null), query_null) = (self.value(*target), selects_null(&query));
+                if is_none(&target) {
+                    (in_query(target, *query), false)
+                } else if target_null && query_null {
+                    let both = binary(BinaryOp::And, null(&target), in_query(Node::Value(Value::Null), (*query).clone()));
+                    (binary(BinaryOp::Or, in_query(target, *query), both), true)
+                } else {
+                    (in_query(target, *query), target_null || query_null)
+                }
+            }
             Node::Case { branches, otherwise } => self.case(branches, *otherwise, Self::condition),
             node => self.value(node),
         }
@@ -202,9 +249,23 @@ impl Nulls {
     fn value(&self, node: Node) -> (Node, bool) {
         match node {
             Node::Column { table, nullable, .. } => {
-                let is_optional = table.is_some_and(|table| self.optional.contains(&table));
+                let is_optional = table.is_some_and(|table| self.is_outer || self.optional.contains(&table));
                 let nullable = (nullable || is_optional) && !self.tested.contains(&node);
                 (node, nullable)
+            }
+            Node::Outer(node) => {
+                let outer = Self {
+                    is_outer: true,
+                    ..Self::default()
+                };
+                let (node, nullable) = outer.value(*node);
+                let node = Node::Outer(Box::new(node));
+                let nullable = nullable && !self.tested.contains(&node);
+                (node, nullable)
+            }
+            Node::Subquery(query) => {
+                let nullable = is_null_without_rows(&query);
+                (Node::Subquery(query), nullable)
             }
             Node::Value(value) => {
                 let nullable = value == Value::Null;
@@ -283,6 +344,7 @@ impl Nulls {
                     (false, _) => binary(BinaryOp::Or, not(one_of(target, values)), is_null),
                 }
             }
+            Node::Exists { query, negated } => Node::Exists { query, negated: !negated },
             node => not(self.definite(node)),
         }
     }
@@ -314,6 +376,13 @@ fn candidates(mut values: Vec<Value>) -> (Vec<Value>, bool) {
 
 fn one_of(target: Node, values: Vec<Value>) -> Node {
     Node::In { target: Box::new(target), values }
+}
+
+fn in_query(target: Node, query: QueryModel) -> Node {
+    Node::InQuery {
+        target: Box::new(target),
+        query: Box::new(query),
+    }
 }
 
 fn null(node: &Node) -> Node {

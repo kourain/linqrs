@@ -114,6 +114,8 @@ let sql = users.to_sql(&Postgres);
 | `to_lowercase()`, `to_uppercase()`, `len()` | `LOWER`, `UPPER`, the character length function |
 | `is_none()`, `is_some()`, `== None`, `!= None` | `IS NULL`, `IS NOT NULL` |
 | `list.contains(&u.id)` on a captured collection | `IN (...)`, or `1 = 0` for an empty list |
+| `db.order.where_(\|o\| o.user_id == u.id).any()`, or another query that returns one value | a [subquery](#subqueries): `EXISTS (SELECT ...)`, `(SELECT COUNT(*) ...)` |
+| `db.order.select(\|o\| o.user_id).contains(&u.id)` | `IN (SELECT ...)` |
 | `u.email.unwrap_or(x)` | `COALESCE("email", x)` |
 | `if c { a } else if d { b } else { e }` | `CASE WHEN c THEN a WHEN d THEN b ELSE e END` |
 | `trim()`, `trim_start()`, `trim_end()`, `replace(a, b)`, `is_empty()` | `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `= ''` |
@@ -126,7 +128,7 @@ let sql = users.to_sql(&Postgres);
 
 Anything else that uses `u`, such as an unknown method, is a compile error that points at the expression. What a closure cannot express, write as [SQL by hand](#sql-by-hand).
 
-A comparison with a missing value is true or false, as in Rust and C#, and not unknown as in SQL. `u.email != Some("a")` and `!(u.email == Some("a"))` keep the users without an email, `![Some("a"), None].contains(&u.email)` leaves them out, and two missing values are equal. Like Entity Framework, the query adds the checks for `NULL` that this takes, `"email" <> ? OR "email" IS NULL`, and only for a column that can be `NULL`: an `Option`, or one on the side of an outer join that has no match. `<` and the other order comparisons with a missing value are false, as in C#; in Rust, `None` comes before every value.
+A comparison with a missing value is true or false, as in Rust and C#, and not unknown as in SQL. `u.email != Some("a")` and `!(u.email == Some("a"))` keep the users without an email, `![Some("a"), None].contains(&u.email)` leaves them out, and two missing values are equal. Like Entity Framework, the query adds the checks for `NULL` that this takes, `"email" <> ? OR "email" IS NULL`, and only for what can be `NULL`: an `Option`, a column on the side of an outer join that has no match, or a subquery that finds no row. `<` and the other order comparisons with a missing value are false, as in C#; in Rust, `None` comes before every value.
 
 `Queryable` follows `System.Linq.Queryable` of .NET 10 as far as SQL can express it:
 
@@ -181,7 +183,7 @@ Current limits:
 - `right_join` needs SQLite 3.39 or later. `floor`, `ceil`, `sqrt`, `powi` and `powf` call SQLite's math functions, which the SQLite bundled with `rusqlite` and `sqlx` lacks: the executors of this crate define them on a connection before a statement that calls them. SQL from `to_sql` that runs elsewhere needs SQLite built with its math functions.
 - Dates and times need the `chrono` feature, GUIDs the `uuid` feature and decimals the `rust_decimal` feature.
 - SQL for SQLite compares, sorts and calculates decimals and times with an offset with functions named `linqrs_...`, which the executors of this crate define on a connection. To run SQL from `to_sql` elsewhere, implement `Dialect` with `has_decimals` true, which compares them as the text they are. SQL from `SeaQuery` always does. An index on such a column is not used to compare or sort it.
-- `SeaQuery` writes number conversions with the type names of the SQL standard, which MySQL does not accept in a `CAST`. MySQL has `INTERSECT` and `EXCEPT` from version 8.0.31, and `contains(&None)` on a query uses `INTERSECT`.
+- `SeaQuery` writes number conversions with the type names of the SQL standard, which MySQL does not accept in a `CAST`. MySQL has `INTERSECT` and `EXCEPT` from version 8.0.31, and `contains` on a query uses `INTERSECT` to find a missing value.
 
 The same query through sea-query:
 
@@ -193,6 +195,38 @@ let (sql, values) = users.translate(&SeaQuery).build(PostgresQueryBuilder);
 ```
 
 With sea-query, a pattern taken from a column, such as `u.name.starts_with(u.code)`, uses `CONCAT`, which SQLite supports from version 3.44. A `skip` without `take` adds `LIMIT 9223372036854775807`, because sea-query writes a bare `OFFSET` that MySQL and SQLite reject.
+
+### Subqueries
+
+A closure can use another query, like `db.Posts.Any(p => p.BlogId == b.Id)` in a `Where` of Entity Framework. The closures of that query use its own columns and those of the queries around it. It returns one value, so it ends with an operator such as `any`, `count` or `first_or_default`, or it is asked with `contains` whether it has a value:
+
+```rust
+let active = query!(db.blog
+    .where_(|b| db.post.where_(|p| p.blog_id == b.id && p.stars > 3).any())
+    .select(|b| (b.name, db.post.where_(|p| p.blog_id == b.id).count())));
+// SELECT "name", (SELECT COUNT(*) FROM "posts" AS "t0" WHERE "t0"."blog_id" = "blogs"."id") FROM "blogs"
+// WHERE EXISTS (SELECT 1 FROM "posts" AS "t1" WHERE "t1"."blog_id" = "blogs"."id" AND "t1"."stars" > ?)
+
+let tagged = query!(db.post.where_(|p| db.tag.select(|t| t.post_id).contains(&p.id)).select(|p| p.title));
+// SELECT "title" FROM "posts" WHERE "id" IN (SELECT "t0"."post_id" FROM "tags" AS "t0")
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `Where(b => db.Posts.Any(p => p.BlogId == b.Id))` | `where_(\|b\| db.post.where_(\|p\| p.blog_id == b.id).any())` |
+| `Where(b => db.Posts.Count(p => p.BlogId == b.Id) > 1)` | `where_(\|b\| db.post.where_(\|p\| p.blog_id == b.id).count() > 1)` |
+| `Where(b => db.Posts.Select(p => p.BlogId).Contains(b.Id))` | `where_(\|b\| db.post.select(\|p\| p.blog_id).contains(&b.id))` |
+| `Where(p => p.Likes > db.Posts.Average(q => q.Likes))` | `where_(\|p\| Some(p.likes as f64) > db.post.average(\|q\| q.likes))` |
+| `Select(b => db.Posts.Where(p => p.BlogId == b.Id).OrderBy(p => p.Id).Select(p => p.Title).FirstOrDefault())` | `select(\|b\| db.post.where_(\|p\| p.blog_id == b.id).order_by(\|p\| p.id).select(\|p\| p.title).first_or_default())` |
+| `ExecuteUpdate(s => s.SetProperty(b => b.PostCount, b => db.Posts.Count(p => p.BlogId == b.Id)))` | `execute_update(\|b\| b.post_count.set(db.post.where_(\|p\| p.blog_id == b.id).long_count()))` |
+
+- Every closure takes subqueries: also those of `order_by`, `group_by`, a join, `has_query_filter` and `execute_update`, and those of another subquery. A query that a variable holds is one too: after `let average = query!(db.post.average(|p| p.likes));`, write `where_(|p| Some(p.likes as f64) > average)`.
+- A subquery without a row is a missing value: `first_or_default`, `min`, `max` and `average` return an `Option`, and one `Option` where the column has one already. `FirstOrDefault()` of a number is 0 in Entity Framework.
+- SQL reports no missing row, and no second one, inside a statement. `single` takes the first row, as in Entity Framework, and `first` without a row is `NULL`, which fails when it is read as a type that is no `Option`.
+- A list of rows is no value. To load the posts of each blog, use [`include_many`](#loading-related-rows).
+- A subquery runs in the statement of the query around it, on the source of that one, like the other side of a join.
+- In the closure of a group, a subquery can use `g.key()`, but no value of the group's rows, such as `g.count()`.
+- Iterators in a closure stay Rust, such as `names.iter().all(|n| n.len() > 1)`. Their operators have the names of those of a query, so the macro looks for a method that returns an iterator: call `into_iter()` on one that a variable holds.
 
 ## Running queries
 
@@ -437,6 +471,8 @@ let changed = query!(db.user.where_(|u| u.id == 1).execute_update_async(|u, s| {
 
 A query that only filters uses its `WHERE` clause. A query with `skip`, `take`, `distinct` or `from_sql` finds its rows by key, `WHERE "id" IN (SELECT "id" ...)`, and panics for an entity without a key.
 
+A value can come from another table, with a [subquery](#subqueries). On SQLite, a subquery that reads the table of the update itself would see the rows that the statement has already changed, so the new values are all read first, with `UPDATE ... SET ... FROM (SELECT ...)`, which SQLite has from version 3.33.
+
 ### Query filters
 
 A query filter is a condition that every query of a table applies, like `HasQueryFilter` of Entity Framework: to leave out the rows that are marked as deleted, or to show only those of one tenant. A context declares its filters in `OnModelCreating`, which `new` calls:
@@ -492,15 +528,15 @@ let orders = query!(db.order.where_(|o| o.total > 5.0)).to_list_async().await?; 
 | `IgnoreQueryFilters()` | `ignore_query_filters()` |
 | `IgnoreQueryFilters(["SoftDeletion"])` (EF 10) | `ignore_query_filters_named(["SoftDeletion"])` |
 
-- Every query that starts from the table has its filters: `count`, `find`, `group_by`, both sides of a join, a union, the rows of an include, `from_sql`, `execute_update` and `execute_delete`. As in Entity Framework, `reload`, `save_changes`, `sql_query` and `execute_sql` have none.
+- Every query that starts from the table has its filters: `count`, `find`, `group_by`, both sides of a join, a union, a subquery, the rows of an include, `from_sql`, `execute_update` and `execute_delete`. As in Entity Framework, `reload`, `save_changes`, `sql_query` and `execute_sql` have none.
 - `find` reads the database each time, so it never returns a row that the filters hide. `Find` returns one that the context tracks.
 - A filter belongs to the field of the context, not to the entity: a second table of the same entity has its own, and `User::query()` has none.
-- `ignore_query_filters` is about the tables that a query reads so far, on both sides of a join and in an include, and one that is joined or included later keeps its filters. So one table alone can go without them, as in `db.blog.join(db.post.ignore_query_filters(), ...)`. In Entity Framework, it is always about the whole query.
+- `ignore_query_filters` is about the tables that a query reads so far, on both sides of a join, in a subquery and in an include, and one that is joined or included later keeps its filters. So one table alone can go without them, as in `db.blog.join(db.post.ignore_query_filters(), ...)`. In Entity Framework, it is always about the whole query.
 - `include_one` returns `None` for a row that is filtered out, and the entity itself stays. Entity Framework drops an entity whose required navigation is filtered out.
 - A filter keeps the values it was given with. After one changed, such as `db.tenant`, call `db.on_model_creating()`: a filter takes the place of the one with its name. `db.blog = db.blog.ignore_query_filters_named(["SoftDeletion"])` takes one away.
 - Filters are about what is read. `add` and `update` write the tenant that the entity has.
 - `remove` deletes the row, as `Remove` does. To mark it as deleted instead, set the field and `update` the entity, or use `execute_update(|b| b.is_deleted.set(true))`.
-- A filter compares the columns of its own table. One that needs another table, which `HasQueryFilter` reaches through a navigation, goes into a `where_` after the join.
+- A filter reaches another table with a [subquery](#subqueries), where `HasQueryFilter` uses a navigation: `self.post.has_query_filter("Blog", |p| self.blog.where_(|b| b.id == p.blog_id).any())`. The subquery has the filters that `self.blog` has by then, so declare those first. A subquery on the same table starts from `Post::query()`, since `self.post` is being changed.
 
 ### SQL by hand
 

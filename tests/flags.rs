@@ -151,6 +151,10 @@ fn members_are_found_by_their_flags() {
     assert_eq!(ids!(db, |m| m.requested == Some(Delete | Share)), [3]);
     assert_eq!(ids!(db, |m| m.requested.unwrap_or(Permissions::empty()).contains(Read)), [1]);
 
+    // The set of another member, and the others that have what a member has.
+    assert_eq!(ids!(db, |m| m.granted.contains(db.member.where_(|o| o.id == 3).select(|o| o.granted).first())), [3, 4]);
+    assert_eq!(ids!(db, |m| db.member.where_(|o| o.id != m.id && o.granted.contains(m.granted)).count() > 1), [1, 2]);
+
     assert_eq!(query!(db.member.order_by(|m| m.id).select(|m| (m.granted, m.granted & Write | Delete))).to_list().unwrap()[3], (Permissions::all(), Write | Delete));
     assert_eq!(query!(db.member.group_by(|m| m.granted & Read).order_by(|g| g.key()).select(|g| (g.key(), g.count()))).to_list().unwrap(), [(Permissions::empty(), 1), (Read.into(), 3)]);
 }

@@ -40,16 +40,23 @@ impl QueryModel {
         self.filter = conditions.cloned().map(Some).reduce(and).flatten();
     }
 
-    /// Takes the filters whose name `is_ignored` accepts from every table of the query. What is left
-    /// is the query as it would be if the tables did not have them.
+    /// Takes the filters whose name `is_ignored` accepts from every table of the query, also from those
+    /// in its subqueries. What is left is the query as it would be if the tables did not have them.
     pub(crate) fn ignore_query_filters(&mut self, is_ignored: &dyn Fn(&str) -> bool) {
-        if !self.query_filters.named.is_empty() {
-            self.query_filters.named.retain(|(name, _)| !is_ignored(name));
+        let mut ignore = |node: &mut Node| node.subqueries_mut(&mut |query| query.ignore_query_filters(is_ignored));
+        if self.query_filters.named.is_empty() {
+            self.filter.iter_mut().for_each(&mut ignore);
+        } else {
+            let QueryFilters { named, own } = &mut self.query_filters;
+            named.retain(|(name, _)| !is_ignored(name));
+            named.iter_mut().map(|(_, condition)| condition).chain(own).for_each(&mut ignore);
             self.combine_query_filters();
             if self.query_filters.named.is_empty() {
                 self.query_filters.own.clear();
             }
         }
+        let values = self.group_by.iter_mut().chain(&mut self.having).chain(self.projection.iter_mut().flatten());
+        values.chain(self.ordering.iter_mut().map(|(key, _)| key)).for_each(&mut ignore);
         self.source.ignore_query_filters(is_ignored);
     }
 
@@ -72,9 +79,12 @@ impl Source {
                     *self = join_operand((**query).clone(), position);
                 }
             }
-            Source::Join { left, right, .. } => {
+            Source::Join { left, right, on, .. } => {
                 left.ignore_query_filters(is_ignored);
                 right.ignore_query_filters(is_ignored);
+                if let Some(on) = on {
+                    on.subqueries_mut(&mut |query| query.ignore_query_filters(is_ignored));
+                }
             }
             Source::Compound { left, right, .. } => {
                 left.ignore_query_filters(is_ignored);
@@ -105,6 +115,9 @@ impl<E: Entity, S> Queryable<E, E, Unordered, S> {
     /// the filter again when they change. To take one away, assign the table without it:
     /// `self.post = self.post.ignore_query_filters_named(["Tenant"])`.
     ///
+    /// A filter reaches another table with a subquery, where Entity Framework uses a navigation. The
+    /// subquery has the filters of the other table that are declared before.
+    ///
     /// # Panics
     ///
     /// Panics when it is called on a query, after an operator such as `where_` or `take`.
@@ -123,6 +136,14 @@ impl<E: Entity, S> Queryable<E, E, Unordered, S> {
     /// let sql = query!(posts.where_(|p| p.id > 100).select(|p| p.id)).to_sql(&Postgres);
     /// assert_eq!(sql.sql, r#"SELECT "id" FROM "posts" WHERE NOT "is_deleted" AND "tenant_id" = $1 AND "id" > $2"#);
     /// assert_eq!(sql.params, [Value::Int(7), Value::Int(100)]);
+    ///
+    /// #[derive(Entity)]
+    /// #[entity(table = "tags")]
+    /// struct Tag { id: i64, post_id: i64 }
+    ///
+    /// let mut tags = Tag::query();
+    /// query!(tags.has_query_filter("Post", |t| posts.where_(|p| p.id == t.post_id).any()));
+    /// assert!(tags.to_sql(&Postgres).sql.ends_with(r#"AND "t0"."tenant_id" = $1 AND "t0"."id" = "tags"."post_id")"#));
     /// ```
     #[track_caller]
     pub fn has_query_filter<F>(&mut self, name: &'static str, predicate: F) -> &mut Self
@@ -141,7 +162,8 @@ impl<E, R, O, S: Clone> Queryable<E, R, O, S> {
     /// The same query without the query filters of its tables, like `IgnoreQueryFilters()`: see
     /// [`has_query_filter`](Queryable::has_query_filter).
     ///
-    /// It is about every table that the query reads so far, on both sides of a join and in a union.
+    /// It is about every table that the query reads so far, on both sides of a join, in a union and in a
+    /// subquery.
     /// A table that is joined or included later keeps its filters, so call it last, or on that table.
     /// In Entity Framework, it is always about the whole query.
     ///

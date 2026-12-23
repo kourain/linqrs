@@ -111,6 +111,21 @@ pub trait Dialect {
         true
     }
 
+    /// Whether an `UPDATE` reads all that it needs before it changes the first row, as the SQL
+    /// standard says. On SQLite, a subquery in `SET` that reads the same table sees the rows that the
+    /// statement has already changed, so `execute_update` reads the values first, with
+    /// `UPDATE ... FROM`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite};
+    ///
+    /// assert!(Postgres.reads_before_update());
+    /// assert!(!Sqlite.reads_before_update());
+    /// ```
+    fn reads_before_update(&self) -> bool {
+        true
+    }
+
     /// Whether the database has types for decimals and for times with an offset. SQLite has
     /// neither and stores both as text, so queries compare, sort and calculate them with
     /// functions that this crate defines on the connections it runs them on.
@@ -177,6 +192,10 @@ impl Dialect for Sqlite {
     }
 
     fn has_decimals(&self) -> bool {
+        false
+    }
+
+    fn reads_before_update(&self) -> bool {
         false
     }
 

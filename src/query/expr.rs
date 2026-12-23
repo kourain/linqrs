@@ -1,7 +1,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::{FromRow, Value, ValueKind};
+use super::{FromRow, QueryModel, Value, ValueKind};
 
 /// The untyped expression tree that a [`Dialect`](super::Dialect) renders as SQL.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +52,29 @@ pub enum Node {
         /// The candidates, each bound as a parameter.
         values: Vec<Value>,
     },
+    /// An expression of the query around this one, in a subquery: a column of the outer closure's
+    /// parameter, such as `b.id` in `db.blog.where_(|b| db.post.where_(|p| p.blog_id == b.id).any())`.
+    /// One `Outer` in another is about the query around that one.
+    Outer(Box<Node>),
+    /// `(SELECT ...)`, from a query in a closure that ends with `count`, `sum`, `first_or_default` or
+    /// another operator that returns one value. The query has one column and at most one row; without
+    /// a row, the value is `NULL`.
+    Subquery(Box<QueryModel>),
+    /// `EXISTS (SELECT ...)`, from a query in a closure that ends with `any`, or with `all`.
+    Exists {
+        /// The query. Its projection is empty when the values it selects do not matter.
+        query: Box<QueryModel>,
+        /// `true` for `NOT EXISTS`, from `all`, which looks for a row that does not satisfy it.
+        negated: bool,
+    },
+    /// `target IN (SELECT ...)`, from `query.contains(&target)`. A [`Value::Null`] as the target asks
+    /// whether one of the values is `NULL`, which `IN` does not find.
+    InQuery {
+        /// The expression to look for, of the query around the subquery.
+        target: Box<Node>,
+        /// The query, of one column.
+        query: Box<QueryModel>,
+    },
     /// A call to a scalar SQL function.
     Function(Function, Vec<Node>),
     /// A call to an aggregate function over the rows of a query or a group. `None` as the
@@ -89,49 +112,69 @@ impl Node {
         }
     }
 
-    /// Calls `visit` with this node and every node below it.
-    pub(crate) fn walk(&self, visit: &mut dyn FnMut(&Node)) {
-        visit(self);
+    /// The nodes right below this one, without the query of a subquery.
+    fn children(&self) -> Vec<&Node> {
         match self {
-            Node::Column { .. } | Node::Value(_) | Node::Aggregate(_, None) => {}
-            Node::Binary(_, left, right) | Node::Coalesce(left, right) | Node::Like { target: left, pattern: right, .. } => {
-                left.walk(visit);
-                right.walk(visit);
-            }
-            Node::Not(operand) | Node::Neg(operand) | Node::Cast { operand, .. } | Node::Aggregate(_, Some(operand)) => operand.walk(visit),
-            Node::IsNull { target, .. } | Node::In { target, .. } => target.walk(visit),
-            Node::Function(_, args) => args.iter().for_each(|arg| arg.walk(visit)),
-            Node::Case { branches, otherwise } => {
-                for (condition, value) in branches {
-                    condition.walk(visit);
-                    value.walk(visit);
-                }
-                otherwise.walk(visit);
-            }
+            Node::Column { .. } | Node::Value(_) | Node::Aggregate(_, None) | Node::Subquery(_) | Node::Exists { .. } => Vec::new(),
+            Node::Binary(_, left, right) | Node::Coalesce(left, right) | Node::Like { target: left, pattern: right, .. } => vec![left, right],
+            Node::Not(operand) | Node::Neg(operand) | Node::Outer(operand) | Node::Cast { operand, .. } | Node::Aggregate(_, Some(operand)) => vec![operand],
+            Node::IsNull { target, .. } | Node::In { target, .. } | Node::InQuery { target, .. } => vec![target],
+            Node::Function(_, args) => args.iter().collect(),
+            Node::Case { branches, otherwise } => branches.iter().flat_map(|(condition, value)| [condition, value]).chain([&**otherwise]).collect(),
         }
     }
 
-    /// Qualifies the columns of this node and of every node below it that are not qualified with the
-    /// table at `position`.
-    #[cfg(any(feature = "sql", feature = "sea-query"))]
-    pub(crate) fn qualify(&mut self, position: u8) {
+    /// The same nodes, to change them.
+    fn children_mut(&mut self) -> Vec<&mut Node> {
         match self {
-            Node::Column { table, .. } => *table = table.or(Some(position)),
-            Node::Value(_) | Node::Aggregate(_, None) => {}
-            Node::Binary(_, left, right) | Node::Coalesce(left, right) | Node::Like { target: left, pattern: right, .. } => {
-                left.qualify(position);
-                right.qualify(position);
-            }
-            Node::Not(operand) | Node::Neg(operand) | Node::Cast { operand, .. } | Node::Aggregate(_, Some(operand)) => operand.qualify(position),
-            Node::IsNull { target, .. } | Node::In { target, .. } => target.qualify(position),
-            Node::Function(_, args) => args.iter_mut().for_each(|arg| arg.qualify(position)),
-            Node::Case { branches, otherwise } => {
-                for (condition, value) in branches {
-                    condition.qualify(position);
-                    value.qualify(position);
-                }
-                otherwise.qualify(position);
-            }
+            Node::Column { .. } | Node::Value(_) | Node::Aggregate(_, None) | Node::Subquery(_) | Node::Exists { .. } => Vec::new(),
+            Node::Binary(_, left, right) | Node::Coalesce(left, right) | Node::Like { target: left, pattern: right, .. } => vec![left, right],
+            Node::Not(operand) | Node::Neg(operand) | Node::Outer(operand) | Node::Cast { operand, .. } | Node::Aggregate(_, Some(operand)) => vec![operand],
+            Node::IsNull { target, .. } | Node::In { target, .. } | Node::InQuery { target, .. } => vec![target],
+            Node::Function(_, args) => args.iter_mut().collect(),
+            Node::Case { branches, otherwise } => branches.iter_mut().flat_map(|(condition, value)| [condition, value]).chain([&mut **otherwise]).collect(),
+        }
+    }
+
+    /// Calls `visit` with this node and every node below it that is about the rows of the same query,
+    /// also with those that a subquery takes from it.
+    pub(crate) fn walk(&self, visit: &mut dyn FnMut(&Node)) {
+        self.walk_in(0, visit);
+    }
+
+    /// `depth` is the number of subqueries around this node, up to the query whose nodes are visited.
+    fn walk_in(&self, depth: usize, visit: &mut dyn FnMut(&Node)) {
+        if depth == 0 {
+            visit(self);
+        }
+        match self {
+            Node::Outer(node) if depth > 0 => return node.walk_in(depth - 1, visit),
+            Node::Outer(_) => return,
+            Node::Subquery(query) | Node::Exists { query, .. } | Node::InQuery { query, .. } => query.expressions(&mut |node| node.walk_in(depth + 1, visit)),
+            _ => {}
+        }
+        for child in self.children() {
+            child.walk_in(depth, visit);
+        }
+    }
+
+    /// Whether a subquery in this node may read `table`.
+    #[cfg(feature = "sql")]
+    pub(crate) fn reads(&self, table: &str) -> bool {
+        let query = match self {
+            Node::Subquery(query) | Node::Exists { query, .. } | Node::InQuery { query, .. } => Some(query),
+            _ => None,
+        };
+        query.is_some_and(|query| query.reads(table)) || self.children().iter().any(|child| child.reads(table))
+    }
+
+    /// Calls `change` with the query of every subquery in this node, but not with those in that query.
+    pub(crate) fn subqueries_mut(&mut self, change: &mut dyn FnMut(&mut QueryModel)) {
+        if let Node::Subquery(query) | Node::Exists { query, .. } | Node::InQuery { query, .. } = self {
+            change(query);
+        }
+        for child in self.children_mut() {
+            child.subqueries_mut(change);
         }
     }
 }

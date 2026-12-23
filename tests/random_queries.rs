@@ -1,7 +1,9 @@
 //! Random queries find on SQLite what the same code finds in memory, through both translators.
 //! The seeds are fixed, so a failure repeats.
 
-use linqrs::query::macro_support as sql;
+use std::collections::HashSet;
+
+use linqrs::query::macro_support::{self as sql, IterRows};
 use linqrs::query::{Entity, Expr, FromRow, IntoExpr, JoinOperand, QuerySource, Queryable, SeaQuery, SqlRows, Sqlite};
 use linqrs::sql;
 use rusqlite::Connection;
@@ -49,25 +51,49 @@ fn assert_filters_are_ignored<E: QuerySource, R>([query, without_size, without_a
     assert_eq!(without_any.ignore_query_filters().model(), without_any.model(), "{text}");
 }
 
-/// The items, from their table or from SQL written by hand, which of them the query filters show, and
-/// how the query was built.
-fn source(random: &mut Random, items: &[Item]) -> (Queries<Item, Item>, Vec<Item>, String) {
-    let (size, has_count, is_table) = (random.flip().then(|| random.below(3) as i64), random.flip(), random.flip());
-    let build = |with_size: bool, with_count: bool| {
+/// Which of the query filters "Size" and "Count" the tables have, in the order of [`Queries`].
+const FILTERS: [[bool; 2]; 3] = [[true, true], [false, true], [false, false]];
+
+/// The items, from their table or from SQL written by hand, and which of them the query filters show.
+#[derive(Debug, Clone)]
+struct Origin {
+    size: Option<i64>,
+    has_count: bool,
+    is_table: bool,
+}
+
+impl Origin {
+    fn random(random: &mut Random) -> Self {
+        Self {
+            size: random.flip().then(|| random.below(3) as i64),
+            has_count: random.flip(),
+            is_table: random.flip(),
+        }
+    }
+
+    fn query(&self, [with_size, with_count]: [bool; 2]) -> Queryable<Item, Item> {
         let mut table = Item::query();
-        if let Some(size) = size
+        if let Some(size) = self.size
             && with_size
         {
             table.has_query_filter("Size", |i| sql::ne(i.size.into_expr(), sql::value(&Some(size))));
         }
-        if has_count && with_count {
+        if self.has_count && with_count {
             table.has_query_filter("Count", |i| sql::eq(i.count.into_expr(), sql::value(&1i64)));
         }
-        if is_table { table } else { table.from_sql(sql!("SELECT name, id, count, size FROM items WHERE id > {}", 0)) }
-    };
-    let is_shown = |item: &&Item| size.is_none_or(|size| item.size != Some(size)) && (!has_count || item.count == 1);
-    let log = format!("items(size != {size:?}, count == 1: {has_count}){}", if is_table { "" } else { ".from_sql(...)" });
-    ([build(true, true), build(false, true), build(false, false)], items.iter().filter(is_shown).cloned().collect(), log)
+        if self.is_table { table } else { table.from_sql(sql!("SELECT name, id, count, size FROM items WHERE id > {}", 0)) }
+    }
+
+    fn shows(&self, item: &Item) -> bool {
+        self.size.is_none_or(|size| item.size != Some(size)) && (!self.has_count || item.count == 1)
+    }
+}
+
+/// The items of a random [`Origin`], and how the query was built.
+fn source(random: &mut Random, items: &[Item]) -> (Queries<Item, Item>, Vec<Item>, String) {
+    let origin = Origin::random(random);
+    let log = format!("items(size != {:?}, count == 1: {}){}", origin.size, origin.has_count, if origin.is_table { "" } else { ".from_sql(...)" });
+    (FILTERS.map(|filters| origin.query(filters)), items.iter().filter(|item| origin.shows(item)).cloned().collect(), log)
 }
 
 /// A xorshift generator.
@@ -88,9 +114,173 @@ impl Random {
 
 type Columns = <Item as Entity>::Columns;
 
+/// The columns that an expression uses: those of its own query, and of the queries around it.
+struct Names<'a> {
+    own: &'a Columns,
+    outer: Option<&'a Names<'a>>,
+    filters: [bool; 2],
+}
+
+impl<'a> Names<'a> {
+    fn new(own: &'a Columns, filters: [bool; 2]) -> Self {
+        Self { own, outer: None, filters }
+    }
+
+    fn inside(&'a self, own: &'a Columns) -> Self {
+        Self { own, outer: Some(self), filters: self.filters }
+    }
+}
+
+/// The row that an expression is about, those of the queries around it, and all rows of the table.
+struct Place<'a> {
+    own: &'a Item,
+    outer: Option<&'a Place<'a>>,
+    table: &'a [Item],
+}
+
+impl<'a> Place<'a> {
+    fn new(own: &'a Item, table: &'a [Item]) -> Self {
+        Self { own, outer: None, table }
+    }
+
+    fn inside(&'a self, own: &'a Item) -> Self {
+        Self { own, outer: Some(self), table: self.table }
+    }
+}
+
+/// How large a random expression gets: the operators in each other, and the subqueries in each other,
+/// of which `around` are around it already.
+#[derive(Clone, Copy)]
+struct Limits {
+    depth: u32,
+    around: u32,
+    inside: u32,
+}
+
+impl Limits {
+    fn operators(depth: u32) -> Self {
+        Self { depth, around: 0, inside: 0 }
+    }
+
+    fn operand(self) -> Self {
+        Self { depth: self.depth.saturating_sub(1), ..self }
+    }
+
+    fn subquery(self) -> Self {
+        Self {
+            depth: self.depth.saturating_sub(1),
+            around: self.around + 1,
+            inside: self.inside - 1,
+        }
+    }
+}
+
+/// A step of a subquery after its source.
+#[derive(Debug, Clone)]
+enum Step {
+    Where(Condition),
+    /// A page in the order of the ids: whether it is the reverse one, and what it skips and takes.
+    Page(bool, u64, u64),
+    Distinct,
+    /// One of the four set operators with another query.
+    Combine(u64, Inner),
+}
+
+/// A query of the items in an expression of another one.
+#[derive(Debug, Clone)]
+struct Inner {
+    origin: Origin,
+    steps: Vec<Step>,
+}
+
+impl Inner {
+    /// `limits` are those of its own expressions.
+    fn random(random: &mut Random, limits: Limits, may_combine: bool) -> Box<Self> {
+        let origin = Origin::random(random);
+        let mut steps = vec![Step::Where(Condition::random(random, limits))];
+        for _ in 0..random.below(3) {
+            steps.push(match random.below(6) {
+                0 | 1 => Step::Where(Condition::random(random, limits.operand())),
+                2 | 3 => Step::Page(random.flip(), random.below(3), random.below(9)),
+                4 if may_combine => Step::Combine(random.below(4), *Inner::random(random, limits.operand(), false)),
+                _ => Step::Distinct,
+            });
+        }
+        Box::new(Self { origin, steps })
+    }
+
+    fn query(&self, around: &Names<'_>) -> Queryable<Item, Item> {
+        self.steps.iter().fold(self.origin.query(around.filters), |query, step| match step {
+            Step::Where(condition) => query.where_(|i| condition.sql(&around.inside(i))),
+            Step::Page(reverse, skip, take) => {
+                let sorted = query.order_by(|i| i.id.into_expr());
+                if *reverse { sorted.reverse() } else { sorted }.skip(*skip).take(*take)
+            }
+            Step::Distinct => query.distinct(),
+            Step::Combine(operator, other) => {
+                let other = other.query(around);
+                match operator {
+                    0 => query.union(other),
+                    1 => query.concat(other),
+                    2 => query.intersect(other),
+                    _ => query.except(other),
+                }
+            }
+        })
+    }
+
+    fn rows<'a>(&self, around: &Place<'a>) -> Vec<&'a Item> {
+        let distinct = |rows: Vec<&'a Item>| {
+            let mut ids = HashSet::new();
+            rows.into_iter().filter(|item| ids.insert(item.id)).collect::<Vec<_>>()
+        };
+        let rows = around.table.iter().filter(|item| self.origin.shows(item)).collect();
+        self.steps.iter().fold(rows, |mut rows: Vec<&'a Item>, step| match step {
+            Step::Where(condition) => {
+                rows.retain(|item| condition.holds(&around.inside(item)));
+                rows
+            }
+            Step::Page(reverse, skip, take) => {
+                rows.sort_by_key(|item| item.id);
+                if *reverse {
+                    rows.reverse();
+                }
+                rows.into_iter().skip(*skip as usize).take(*take as usize).collect()
+            }
+            Step::Distinct => distinct(rows),
+            Step::Combine(operator, other) => {
+                let other = other.rows(around);
+                match operator {
+                    0 => distinct([rows, other].concat()),
+                    1 => [rows, other].concat(),
+                    2 => distinct(rows).into_iter().filter(|item| other.contains(item)).collect(),
+                    _ => distinct(rows).into_iter().filter(|item| !other.contains(item)).collect(),
+                }
+            }
+        })
+    }
+}
+
+/// How a subquery becomes one value.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Count,
+    Sum,
+    Min,
+    Max,
+    First,
+    DistinctCount,
+}
+
 /// A nullable number, as an expression of a query and as a function.
 #[derive(Debug, Clone)]
 enum Number {
+    /// One of the query around this one.
+    Outer(Box<Number>),
+    /// One value of a subquery, from a number of each of its rows.
+    Of(End, Box<Inner>, Box<Number>),
+    /// How many pairs of rows of two subqueries have the same count, where one of the conditions holds.
+    Pairs(Box<[Inner; 2]>, Box<[Condition; 2]>),
     Size,
     Count,
     Literal(Option<i64>),
@@ -101,6 +291,10 @@ enum Number {
 
 #[derive(Debug, Clone)]
 enum Condition {
+    Any(Box<Inner>),
+    All(Box<Inner>, Box<Condition>),
+    /// Whether a number is one of those of a subquery.
+    Among(Number, Box<Inner>, Number),
     Compare(u64, Number, Number),
     Named(Option<&'static str>),
     OneOf(Number, Vec<Option<i64>>),
@@ -113,23 +307,57 @@ enum Condition {
 }
 
 impl Number {
-    fn random(random: &mut Random, depth: u32) -> Self {
-        let inner = |random: &mut Random| Box::new(Number::random(random, depth - 1));
-        match random.below(if depth == 0 { 5 } else { 8 }) {
+    fn random(random: &mut Random, limits: Limits) -> Self {
+        if limits.around > 0 && random.below(3) == 0 {
+            let around = Limits { depth: limits.depth.min(1), around: limits.around - 1, inside: 0 };
+            return Number::Outer(Box::new(Number::random(random, around)));
+        }
+        if limits.inside > 0 && random.below(3) == 0 {
+            let limits = limits.subquery();
+            let rows = Inner::random(random, limits, true);
+            if random.below(8) == 0 {
+                let conditions = [Condition::random(random, limits), Condition::random(random, limits)];
+                return Number::Pairs(Box::new([*rows, *Inner::random(random, limits, false)]), Box::new(conditions));
+            }
+            let end = [End::Count, End::Sum, End::Min, End::Max, End::First, End::DistinctCount][random.below(6) as usize];
+            // An aggregate needs a column of its own rows.
+            let number = Number::Add(Box::new(Number::random(random, limits)), Box::new(Number::Count));
+            return Number::Of(end, rows, Box::new(number));
+        }
+        let inner = |random: &mut Random| Box::new(Number::random(random, limits.operand()));
+        match random.below(if limits.depth == 0 { 5 } else { 8 }) {
             0 | 1 => Number::Size,
             2 => Number::Count,
             3 => Number::Literal(Some(random.below(3) as i64)),
             4 => Number::Literal(None),
             5 => Number::Add(inner(random), inner(random)),
             6 => Number::OrZero(inner(random)),
-            _ => Number::If(Box::new(Condition::random(random, depth - 1)), inner(random), inner(random)),
+            _ => Number::If(Box::new(Condition::random(random, limits.operand())), inner(random), inner(random)),
         }
     }
 
-    fn sql(&self, i: &Columns) -> Expr<Option<i64>> {
+    fn sql(&self, i: &Names<'_>) -> Expr<Option<i64>> {
         match self {
-            Number::Size => i.size.into_expr(),
-            Number::Count => sql::some(i.count.into_expr()),
+            Number::Outer(number) => sql::outer(number.sql(i.outer.unwrap())),
+            Number::Of(end, rows, number) => {
+                let (rows, number) = (rows.query(i), |j: &Columns| number.sql(&i.inside(j)));
+                match end {
+                    End::Count => sql::some(sql::value(&rows.long_count())),
+                    End::Sum => sql::some(sql::value(&rows.sum(|j| sql::unwrap_or(number(j), sql::value(&0i64))))),
+                    End::Min => sql::value(&rows.min(number)),
+                    End::Max => sql::value(&rows.max(number)),
+                    End::First => sql::value(&rows.order_by(|j| j.id.into_expr()).select(number).first_or_default()),
+                    End::DistinctCount => sql::some(sql::value(&rows.select(number).distinct().long_count())),
+                }
+            }
+            Number::Pairs(rows, conditions) => {
+                let [left, right] = [&rows[0], &rows[1]].map(|rows| rows.query(i));
+                let pairs = left.join(right, |a| a.count.into_expr(), |b| b.count.into_expr());
+                let pairs = pairs.where_(|(a, b)| sql::or(conditions[0].sql(&i.inside(a)), conditions[1].sql(&i.inside(b))));
+                sql::some(sql::value(&pairs.long_count()))
+            }
+            Number::Size => i.own.size.into_expr(),
+            Number::Count => sql::some(i.own.count.into_expr()),
             Number::Literal(None) => sql::null(),
             Number::Literal(number) => sql::value(number),
             Number::Add(left, right) => sql::add(left.sql(i), right.sql(i)),
@@ -138,10 +366,30 @@ impl Number {
         }
     }
 
-    fn of(&self, item: &Item) -> Option<i64> {
+    fn of(&self, item: &Place<'_>) -> Option<i64> {
         match self {
-            Number::Size => item.size,
-            Number::Count => Some(item.count),
+            Number::Outer(number) => number.of(item.outer.unwrap()),
+            Number::Of(end, rows, number) => {
+                let mut rows = rows.rows(item);
+                rows.sort_by_key(|item| item.id);
+                let mut numbers = rows.iter().map(|inner| number.of(&item.inside(inner)));
+                match end {
+                    End::Count => Some(rows.len() as i64),
+                    End::Sum => Some(numbers.map(Option::unwrap_or_default).sum()),
+                    End::Min => numbers.flatten().min(),
+                    End::Max => numbers.flatten().max(),
+                    End::First => numbers.next().flatten(),
+                    End::DistinctCount => Some(numbers.collect::<HashSet<_>>().len() as i64),
+                }
+            }
+            Number::Pairs(rows, conditions) => {
+                let [left, right] = [&rows[0], &rows[1]].map(|rows| rows.rows(item));
+                let [on_left, on_right] = [(&left, &conditions[0]), (&right, &conditions[1])].map(|(rows, condition)| rows.iter().map(|inner| condition.holds(&item.inside(inner))).collect::<Vec<_>>());
+                let pairs = left.iter().zip(on_left).map(|(a, holds)| right.iter().zip(&on_right).filter(|(b, or)| a.count == b.count && (holds || **or)).count());
+                Some(pairs.sum::<usize>() as i64)
+            }
+            Number::Size => item.own.size,
+            Number::Count => Some(item.own.count),
             Number::Literal(number) => *number,
             Number::Add(left, right) => Some(left.of(item)? + right.of(item)?),
             Number::OrZero(number) => Some(number.of(item).unwrap_or(0)),
@@ -151,10 +399,19 @@ impl Number {
 }
 
 impl Condition {
-    fn random(random: &mut Random, depth: u32) -> Self {
-        let number = |random: &mut Random| Number::random(random, depth.saturating_sub(1));
-        let inner = |random: &mut Random| Box::new(Condition::random(random, depth - 1));
-        match random.below(if depth == 0 { 7 } else { 13 }) {
+    fn random(random: &mut Random, limits: Limits) -> Self {
+        if limits.inside > 0 && random.below(3) == 0 {
+            let (own, limits) = (limits, limits.subquery());
+            let rows = Inner::random(random, limits, true);
+            return match random.below(3) {
+                0 => Condition::Any(rows),
+                1 => Condition::All(rows, Box::new(Condition::random(random, limits))),
+                _ => Condition::Among(Number::random(random, own.operand()), rows, Number::random(random, limits)),
+            };
+        }
+        let number = |random: &mut Random| Number::random(random, limits.operand());
+        let inner = |random: &mut Random| Box::new(Condition::random(random, limits.operand()));
+        match random.below(if limits.depth == 0 { 7 } else { 13 }) {
             0..=2 => Condition::Compare(random.below(6), number(random), number(random)),
             3 => Condition::Named([None, Some("x"), Some("z")][random.below(3) as usize]),
             4 => {
@@ -170,8 +427,11 @@ impl Condition {
         }
     }
 
-    fn sql(&self, i: &Columns) -> Expr<bool> {
+    fn sql(&self, i: &Names<'_>) -> Expr<bool> {
         match self {
+            Condition::Any(rows) => sql::value(&rows.query(i).any()),
+            Condition::All(rows, condition) => sql::value(&rows.query(i).all(|j| condition.sql(&i.inside(j)))),
+            Condition::Among(target, rows, number) => sql::is_in(target.sql(i), rows.query(i).select(|j| number.sql(&i.inside(j))).iter()),
             Condition::Compare(operator, left, right) => {
                 let (left, right) = (left.sql(i), right.sql(i));
                 match operator {
@@ -183,7 +443,7 @@ impl Condition {
                     _ => sql::ge(left, right),
                 }
             }
-            Condition::Named(name) => sql::ne(i.name.into_expr(), sql::value(name)),
+            Condition::Named(name) => sql::ne(i.own.name.into_expr(), sql::value(name)),
             Condition::OneOf(number, candidates) => sql::is_in(number.sql(i), candidates),
             Condition::IsNone(number) => sql::is_none(number.sql(i)),
             Condition::IsSome(number) => sql::is_some(number.sql(i)),
@@ -194,8 +454,14 @@ impl Condition {
         }
     }
 
-    fn holds(&self, item: &Item) -> bool {
+    fn holds(&self, item: &Place<'_>) -> bool {
         match self {
+            Condition::Any(rows) => !rows.rows(item).is_empty(),
+            Condition::All(rows, condition) => rows.rows(item).iter().all(|inner| condition.holds(&item.inside(inner))),
+            Condition::Among(target, rows, number) => {
+                let target = target.of(item);
+                rows.rows(item).iter().any(|inner| number.of(&item.inside(inner)) == target)
+            }
             Condition::Compare(operator, left, right) => match (operator, left.of(item), right.of(item)) {
                 (0, left, right) => left == right,
                 (1, left, right) => left != right,
@@ -206,7 +472,7 @@ impl Condition {
                 // As in C#: in Rust, `None` comes before every number.
                 _ => false,
             },
-            Condition::Named(name) => item.name.as_deref() != *name,
+            Condition::Named(name) => item.own.name.as_deref() != *name,
             Condition::OneOf(number, candidates) => candidates.contains(&number.of(item)),
             Condition::IsNone(number) => number.of(item).is_none(),
             Condition::IsSome(number) => number.of(item).is_some(),
@@ -224,22 +490,126 @@ fn conditions_hold_for_the_same_rows() {
     items.sort_by_key(|item| item.id);
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
     for _ in 0..1500 {
-        let depth = 1 + random.below(3) as u32;
-        let condition = Condition::random(&mut random, depth);
+        let limits = Limits::operators(1 + random.below(3) as u32);
+        let condition = Condition::random(&mut random, limits);
         let ([query, ..], items, _) = source(&mut random, &items);
-        let holds: Vec<bool> = items.iter().map(|item| condition.holds(item)).collect();
-        let ids: Vec<i64> = items.iter().filter(|item| condition.holds(item)).map(|item| item.id).collect();
+        let holds: Vec<bool> = items.iter().map(|item| condition.holds(&Place::new(item, &[]))).collect();
+        let ids: Vec<i64> = items.iter().zip(&holds).filter(|(_, holds)| **holds).map(|(item, _)| item.id).collect();
+        let sql = |i: &Columns| condition.sql(&Names::new(i, FILTERS[0]));
 
-        let found = query.where_(|i| condition.sql(i)).order_by(|i| i.id.into_expr()).select(|i| i.id.into_expr());
+        let found = query.where_(sql).order_by(|i| i.id.into_expr()).select(|i| i.id.into_expr());
         assert_eq!(found.to_list_on(&connection).unwrap(), ids, "{condition:?}\n{}", found.to_sql(&Sqlite).sql);
         let text = found.translate(&SeaQuery).to_string(sea_query::SqliteQueryBuilder);
         let by_sea_query: Vec<i64> = connection.prepare(&text).unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(by_sea_query, ids, "{condition:?}\n{text}");
 
-        let read = query.order_by(|i| i.id.into_expr()).select(|i| condition.sql(i));
+        let read = query.order_by(|i| i.id.into_expr()).select(sql);
         assert_eq!(read.to_list_on(&connection).unwrap(), holds, "{condition:?}\n{}", read.to_sql(&Sqlite).sql);
-        let all = query.all(|i| condition.sql(i));
+        let all = query.all(sql);
         assert_eq!(all.execute_on(&connection).unwrap(), !holds.contains(&false), "{condition:?}\n{}", all.to_sql(&Sqlite).sql);
+    }
+}
+
+type Pair = (i64, Option<i64>);
+
+/// The ids and numbers that both translators find.
+fn pairs(connection: &Connection, query: &Queryable<Item, Pair>, log: &str) -> Vec<Pair> {
+    let text = query.translate(&SeaQuery).to_string(sea_query::SqliteQueryBuilder);
+    let mut statement = connection.prepare(&text).unwrap_or_else(|error| panic!("{error}\n{log}\n{text}"));
+    let by_sea_query: Vec<Pair> = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect();
+    let found = query.to_list_on(connection).unwrap_or_else(|error| panic!("{error}\n{log}\n{}", query.to_sql(&Sqlite).sql));
+    assert_eq!(found, by_sea_query, "{log}\n{}\n{text}", query.to_sql(&Sqlite).sql);
+    found
+}
+
+#[test]
+fn subqueries_find_the_same_values() {
+    let (connection, mut items) = items();
+    items.sort_by_key(|item| item.id);
+    let mut random = Random(0x6A09_E667_F3BC_C909);
+    for _ in 0..800 {
+        let limits = Limits { depth: random.below(3) as u32, around: 0, inside: 1 + random.below(2) as u32 };
+        let (origin, condition, number) = (Origin::random(&mut random), Condition::random(&mut random, limits), Number::random(&mut random, limits));
+        let log = format!("{origin:?}\nwhere {condition:?}\nselect {number:?}");
+        let values: Vec<Option<i64>> = items.iter().map(|item| number.of(&Place::new(item, &items))).collect();
+        let holds: Vec<bool> = items.iter().map(|item| origin.shows(item) && condition.holds(&Place::new(item, &items))).collect();
+
+        // As a condition, as a value and as a key to sort by, where 0 keeps a number from being the position of a column.
+        let queries: Queries<Item, Pair> = FILTERS.map(|filters| {
+            let number = |i: &Columns| number.sql(&Names::new(i, filters));
+            let sorted = origin.query(filters).where_(|i| condition.sql(&Names::new(i, filters))).order_by(|i| sql::add(number(i), sql::value(&Some(0i64))));
+            sorted.then_by(|i| i.id.into_expr()).select(|i| (i.id.into_expr(), number(i))).where_(|_| sql::value(&true))
+        });
+        let mut expected: Vec<Pair> = items.iter().zip(&values).zip(&holds).filter(|(_, holds)| **holds).map(|((item, value), _)| (item.id, *value)).collect();
+        expected.sort_by_key(|(id, value)| (*value, *id));
+        assert_eq!(pairs(&connection, &queries[0], &log), expected, "{log}\n{}", queries[0].to_sql(&Sqlite).sql);
+        assert_filters_are_ignored(&queries, &log);
+
+        // In a change, which reads the rows as they were before it.
+        let rows = origin.query(FILTERS[0]).where_(|i| condition.sql(&Names::new(i, FILTERS[0])));
+        connection.execute_batch("SAVEPOINT change").unwrap();
+        let update = rows.to_update_sql(&Sqlite, |i| i.size.set(number.sql(&Names::new(i, FILTERS[0]))));
+        let changed = rows.execute_update_on(&connection, |i| i.size.set(number.sql(&Names::new(i, FILTERS[0]))));
+        assert_eq!(changed.unwrap_or_else(|error| panic!("{error}\n{log}\n{}", update.sql)), expected.len(), "{log}\n{}", update.sql);
+        let sizes = Item::query().order_by(|i| i.id.into_expr()).select(|i| i.size.into_expr()).to_list_on(&connection).unwrap();
+        let expected: Vec<Option<i64>> = items.iter().zip(&values).zip(&holds).map(|((item, value), holds)| if *holds { *value } else { item.size }).collect();
+        assert_eq!(sizes, expected, "{log}\n{}", update.sql);
+        connection.execute_batch("ROLLBACK TO change").unwrap();
+        rows.execute_delete_on(&connection).unwrap();
+        let ids = Item::query().order_by(|i| i.id.into_expr()).select(|i| i.id.into_expr()).to_list_on(&connection).unwrap();
+        let expected: Vec<i64> = items.iter().zip(&holds).filter(|(_, holds)| !**holds).map(|(item, _)| item.id).collect();
+        assert_eq!(ids, expected, "{log}\n{}", rows.to_delete_sql(&Sqlite).sql);
+        connection.execute_batch("ROLLBACK TO change; RELEASE change").unwrap();
+    }
+}
+
+#[test]
+fn subqueries_of_joins_find_the_same_pairs() {
+    let (connection, items) = items();
+    let mut random = Random(0xBB67_AE85_84CA_A73B);
+    for _ in 0..300 {
+        let limits = Limits { depth: random.below(3) as u32, around: 0, inside: 1 };
+        let [left, right] = [(); 2].map(|()| (Origin::random(&mut random), Condition::random(&mut random, limits)));
+        let is_left_join = random.flip();
+        let log = format!("{left:?}\nleft join: {is_left_join} {right:?}");
+        let rows = |origin: &Origin| items.iter().filter(|item| origin.shows(item)).collect::<Vec<_>>();
+        let holds = |(_, condition): &(Origin, Condition), item: &Item| condition.holds(&Place::new(item, &items));
+        let mut expected = Vec::new();
+        for a in rows(&left.0) {
+            let matches: Vec<&Item> = rows(&right.0).into_iter().filter(|b| b.size.is_some() && b.size == a.size).collect();
+            // Of a row without a match, only the condition on its own side is asked.
+            expected.extend(matches.iter().filter(|b| holds(&left, a) || holds(&right, b)).map(|b| (a.id, Some(b.id))));
+            if is_left_join && matches.is_empty() && holds(&left, a) {
+                expected.push((a.id, None));
+            }
+        }
+        expected.sort();
+
+        let queries: [Vec<Pair>; 2] = std::array::from_fn(|by_sea_query| {
+            let (outer, inner) = (left.0.query(FILTERS[0]), right.0.query(FILTERS[0]));
+            let [on_left, on_right] = [&left.1, &right.1].map(|condition| move |i: &Columns| condition.sql(&Names::new(i, FILTERS[0])));
+            macro_rules! ids {
+                ($joined:expr, $id:expr) => {{
+                    let found = $joined.where_(|(a, b)| sql::or(on_left(a), sql::and(sql::is_some(sql::some(b.id.into_expr())), on_right(b)))).select(|(a, b)| (a.id.into_expr(), $id(b.id.into_expr())));
+                    if by_sea_query == 0 {
+                        found.to_list_on(&connection).unwrap_or_else(|error| panic!("{error}\n{log}\n{}", found.to_sql(&Sqlite).sql))
+                    } else {
+                        let text = found.translate(&SeaQuery).to_string(sea_query::SqliteQueryBuilder);
+                        let mut statement = connection.prepare(&text).unwrap_or_else(|error| panic!("{error}\n{log}\n{text}"));
+                        statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect()
+                    }
+                }};
+            }
+            if is_left_join {
+                ids!(outer.left_join(inner, |a| a.size.into_expr(), |b| b.size.into_expr()), sql::some)
+            } else {
+                ids!(outer.join(inner, |a| a.size.into_expr(), |b| b.size.into_expr()), sql::some)
+            }
+        });
+        for mut found in queries {
+            found.sort();
+            assert_eq!(found, expected, "{log}");
+        }
     }
 }
 

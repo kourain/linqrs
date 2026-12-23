@@ -6,6 +6,7 @@ use sea_query::{
 };
 
 use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, Node};
+use super::scope::Scopes;
 use super::{Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, semantics};
 
 /// Translates queries into [`sea_query::SelectStatement`]. Build the statement with any
@@ -23,52 +24,20 @@ impl Translator for SeaQuery {
     type Output = SelectStatement;
 
     fn translate(&self, statement: Statement<'_>) -> SelectStatement {
-        let mut aliases = 0;
+        let mut builder = Builder::default();
         match statement {
-            Statement::Select(model) => select(model, &mut aliases),
-            Statement::Count(model) => {
-                let mut query = Query::select();
-                query.expr(Func::count(SeaExpr::col(Asterisk)));
-                over(&mut query, model, &mut aliases);
-                query
-            }
-            Statement::Exists(model) => {
-                let mut query = Query::select();
-                query.expr(SeaExpr::exists(select(model, &mut aliases)));
-                query
-            }
-            Statement::NotExists(model) => {
-                let mut query = Query::select();
-                query.expr(SeaExpr::exists(select(model, &mut aliases)).not());
-                query
-            }
-            Statement::Aggregate { model, expression } => {
-                let mut query = Query::select();
-                query.expr(expr(expression));
-                over(&mut query, model, &mut aliases);
-                query
-            }
-            Statement::Contains { model, value: Value::Null } => {
-                // `NULL IN (...)` is never true, while set operators take `NULL` for a value.
-                let mut null = Query::select();
-                null.expr(value(&Value::Null));
-                let mut rows = operand(model, &mut aliases);
-                rows.union(UnionType::Intersect, null);
-                let mut query = Query::select();
-                query.expr(SeaExpr::exists(rows));
-                query
-            }
-            Statement::Contains { model, value: candidate } => {
-                let found = value(candidate).in_subquery(select(model, &mut aliases));
-                let mut query = Query::select();
-                if semantics::selects_null(model) {
-                    // `IN` is `NULL` when it finds no equal value among some that are `NULL`.
-                    query.expr(Func::coalesce([found, value(&Value::Bool(false))]));
-                } else {
-                    query.expr(found);
-                }
-                query
-            }
+            Statement::Select(model) => builder.select(model, false),
+            Statement::Count(model) => builder.select(&model.clone().aggregated(Node::Aggregate(AggregateFunction::Count, None)), false),
+            Statement::Aggregate { model, expression } => builder.select(&model.clone().aggregated(expression.clone()), false),
+            Statement::Exists(model) => builder.expression(&Node::Exists {
+                query: Box::new(model.clone()),
+                negated: false,
+            }),
+            Statement::NotExists(model) => builder.expression(&Node::Exists {
+                query: Box::new(model.clone()),
+                negated: true,
+            }),
+            Statement::Contains { model, value } => builder.expression(&semantics::contains(model.clone(), value.clone())),
         }
     }
 }
@@ -77,73 +46,10 @@ impl Translator for SeaQuery {
 /// without a take uses the largest limit every backend accepts.
 const NO_LIMIT: u64 = i64::MAX as u64;
 
-fn alias(aliases: &mut usize) -> Alias {
-    let alias = Alias::new(format!("t{aliases}"));
-    *aliases += 1;
-    alias
-}
-
-fn join_alias(position: u8) -> Alias {
-    Alias::new(format!("j{position}"))
-}
-
-/// The `FROM` clause of a count or an aggregate: the query's own source and filter when it
-/// is plain, otherwise the whole query as a subquery.
-fn over(query: &mut SelectStatement, model: &QueryModel, aliases: &mut usize) {
-    if model.is_plain() {
-        from(query, &model.source, aliases);
-        if let Some(filter) = &model.filter {
-            query.and_where(expr(filter));
-        }
-    } else {
-        let inner = select(model, aliases);
-        query.from_subquery(inner, alias(aliases));
-    }
-}
-
-fn from(query: &mut SelectStatement, source: &Source, aliases: &mut usize) {
-    match source {
-        Source::Table { name, alias: None, .. } => {
-            query.from(Alias::new(*name));
-        }
-        Source::Table { name, alias: Some(position), .. } => {
-            query.from_as(Alias::new(*name), join_alias(*position));
-        }
-        Source::Subquery { query: inner, alias: position } => {
-            let inner = select(inner, aliases);
-            let name = match position {
-                Some(position) => join_alias(*position),
-                None => alias(aliases),
-            };
-            query.from_subquery(inner, name);
-        }
-        Source::Join { kind, left, right, on } => {
-            from(query, left, aliases);
-            join(query, *kind, right, on.as_ref(), aliases);
-        }
-        Source::Compound { operator, left, right } => {
-            let mut combined = operand(left, aliases);
-            let union_type = match operator {
-                SetOperator::Union => UnionType::Distinct,
-                SetOperator::UnionAll => UnionType::All,
-                SetOperator::Intersect => UnionType::Intersect,
-                SetOperator::Except => UnionType::Except,
-            };
-            let right = operand(right, aliases);
-            combined.union(union_type, right);
-            query.from_subquery(combined, alias(aliases));
-        }
-        Source::Sql { sql, columns, named, alias } => {
-            query.from(written(sql, columns, *named, *alias));
-        }
-    }
-}
-
 /// SQL written by hand as a table: a function without a name is only its argument in parentheses.
-fn written(sql: &RawSql, columns: &[&str], named: bool, alias: Option<u8>) -> TableRef {
-    let position = alias.unwrap_or(0);
-    let sql = raw(&sql.subquery(position, (!named).then_some(columns)));
-    TableRef::FunctionCall(Func::cust(Alias::new("")).arg(sql), join_alias(position).into_iden())
+fn written(sql: &RawSql, columns: &[&str], named: bool, position: Option<u8>, name: Alias) -> TableRef {
+    let sql = raw(&sql.subquery(position.unwrap_or(0), (!named).then_some(columns)));
+    TableRef::FunctionCall(Func::cust(Alias::new("")).arg(sql), name.into_iden())
 }
 
 /// The text and values of `sql`. sea-query puts values into text where it finds the placeholder of
@@ -167,108 +73,296 @@ fn raw(sql: &RawSql) -> SeaExpr {
     SeaExpr::cust_with_exprs(format!("/* /* */ {}? ${}{numbers}\n", "? ".repeat(count), count + 2), parts)
 }
 
-fn join(query: &mut SelectStatement, kind: JoinKind, right: &Source, on: Option<&Node>, aliases: &mut usize) {
-    let join_type = match kind {
-        JoinKind::Inner => JoinType::InnerJoin,
-        JoinKind::Left => JoinType::LeftJoin,
-        JoinKind::Right => JoinType::RightJoin,
-        JoinKind::Cross => JoinType::CrossJoin,
-    };
-    // A cross join has no condition; sea-query still asks for one and leaves it out.
-    let condition = on.map(expr).unwrap_or_else(|| SeaExpr::cust("1 = 1"));
-    match right {
-        Source::Table { name, alias: Some(position), .. } => {
-            query.join_as(join_type, Alias::new(*name), join_alias(*position), condition);
-        }
-        Source::Subquery { query: inner, alias: Some(position) } => {
-            let inner = select(inner, aliases);
-            // sea-query writes `ON` for every subquery join, which a cross join rejects, so
-            // a cross join with a subquery is an inner join on a condition that always holds.
-            let join_type = if kind == JoinKind::Cross { JoinType::InnerJoin } else { join_type };
-            query.join_subquery(join_type, inner, join_alias(*position), condition);
-        }
-        Source::Sql { sql, columns, named, alias } => {
-            query.join(join_type, written(sql, columns, *named, *alias), condition);
-        }
-        _ => unreachable!("the right side of a join has an alias"),
-    }
+/// Builds the parts of one statement.
+#[derive(Default)]
+struct Builder {
+    scopes: Scopes,
 }
 
-/// One side of a set operator. SQLite allows no `ORDER BY` or `LIMIT` there, so a query with
-/// them becomes a subquery.
-fn operand(model: &QueryModel, aliases: &mut usize) -> SelectStatement {
-    if model.ordering.is_empty() && !model.is_paged() {
-        return select(model, aliases);
+impl Builder {
+    /// The statement that returns the value of `node`.
+    fn expression(&mut self, node: &Node) -> SelectStatement {
+        let mut query = Query::select();
+        query.expr(self.expr(node));
+        query
     }
-    let inner = select(model, aliases);
-    let mut query = Query::select();
-    query.column(Asterisk).from_subquery(inner, alias(aliases));
-    query
-}
 
-fn all_columns(query: &mut SelectStatement, source: &Source) {
-    match source {
-        Source::Table { columns, alias: None, .. } | Source::Sql { columns, alias: None, .. } => {
-            query.columns(columns.iter().map(|column| Alias::new(*column)));
-        }
-        Source::Table { columns, alias: Some(position), .. } | Source::Sql { columns, alias: Some(position), .. } => {
-            query.columns(columns.iter().map(|column| (join_alias(*position), Alias::new(*column))));
-        }
-        Source::Subquery { alias: Some(position), .. } => {
-            query.column((join_alias(*position), Asterisk));
-        }
-        Source::Join { left, right, .. } => {
-            all_columns(query, left);
-            all_columns(query, right);
-        }
-        Source::Subquery { alias: None, .. } | Source::Compound { .. } => {
-            query.column(Asterisk);
-        }
+    /// The name of the table at `position` of the query, which needs one.
+    fn table_name(&mut self, position: Option<u8>) -> Alias {
+        Alias::new(self.scopes.table(position).unwrap_or_else(|| self.scopes.alias()))
     }
-}
 
-fn select(model: &QueryModel, aliases: &mut usize) -> SelectStatement {
-    let model = &*model.qualified();
-    let mut query = Query::select();
-    if model.distinct {
-        query.distinct();
-    }
-    match &model.projection {
-        Some(nodes) => {
-            query.exprs(nodes.iter().map(expr));
+    fn from(&mut self, query: &mut SelectStatement, source: &Source) {
+        match source {
+            Source::Table { name, alias, .. } => {
+                match self.scopes.table(*alias) {
+                    Some(alias) => query.from_as(Alias::new(*name), Alias::new(alias)),
+                    None => query.from(Alias::new(*name)),
+                };
+            }
+            Source::Subquery { query: inner, alias } => {
+                let inner = self.select(inner, false);
+                query.from_subquery(inner, self.table_name(*alias));
+            }
+            Source::Join { kind, left, right, on } => {
+                self.from(query, left);
+                self.join(query, *kind, right, on.as_ref());
+            }
+            Source::Compound { operator, left, right } => {
+                let mut combined = self.operand(left, false);
+                let union_type = match operator {
+                    SetOperator::Union => UnionType::Distinct,
+                    SetOperator::UnionAll => UnionType::All,
+                    SetOperator::Intersect => UnionType::Intersect,
+                    SetOperator::Except => UnionType::Except,
+                };
+                let right = self.operand(right, false);
+                combined.union(union_type, right);
+                query.from_subquery(combined, self.table_name(None));
+            }
+            Source::Sql { sql, columns, named, alias } => {
+                query.from(written(sql, columns, *named, *alias, self.table_name(*alias)));
+            }
         }
-        None => all_columns(&mut query, &model.source),
     }
-    from(&mut query, &model.source, aliases);
-    if let Some(filter) = &model.filter {
-        query.and_where(expr(filter));
-    }
-    if !model.group_by.is_empty() {
-        query.add_group_by(model.group_by.iter().map(expr));
-    }
-    if let Some(having) = &model.having {
-        query.and_having(expr(having));
-    }
-    for (key, direction) in &model.ordering {
-        let order = match direction {
-            Direction::Ascending => Order::Asc,
-            Direction::Descending => Order::Desc,
+
+    fn join(&mut self, query: &mut SelectStatement, kind: JoinKind, right: &Source, on: Option<&Node>) {
+        let join_type = match kind {
+            JoinKind::Inner => JoinType::InnerJoin,
+            JoinKind::Left => JoinType::LeftJoin,
+            JoinKind::Right => JoinType::RightJoin,
+            JoinKind::Cross => JoinType::CrossJoin,
         };
-        query.order_by_expr(expr(key), order);
-    }
-    match (model.take, model.skip) {
-        (Some(take), _) => {
-            query.limit(take);
+        // A cross join has no condition; sea-query still asks for one and leaves it out.
+        let condition = |builder: &mut Self| on.map(|on| builder.expr(on)).unwrap_or_else(|| SeaExpr::cust("1 = 1"));
+        match right {
+            Source::Table { name, alias, .. } => {
+                let alias = self.table_name(*alias);
+                query.join_as(join_type, Alias::new(*name), alias, condition(self));
+            }
+            Source::Subquery { query: inner, alias } => {
+                let inner = self.select(inner, false);
+                let alias = self.table_name(*alias);
+                // sea-query writes `ON` for every subquery join, which a cross join rejects, so
+                // a cross join with a subquery is an inner join on a condition that always holds.
+                let join_type = if kind == JoinKind::Cross { JoinType::InnerJoin } else { join_type };
+                query.join_subquery(join_type, inner, alias, condition(self));
+            }
+            Source::Sql { sql, columns, named, alias } => {
+                let table = written(sql, columns, *named, *alias, self.table_name(*alias));
+                query.join(join_type, table, condition(self));
+            }
+            Source::Join { .. } | Source::Compound { .. } => unreachable!("the right side of a join has an alias"),
         }
-        (None, Some(_)) => {
-            query.limit(NO_LIMIT);
+    }
+
+    /// One side of a set operator. SQLite allows no `ORDER BY` or `LIMIT` there, so a query with
+    /// them becomes a subquery.
+    fn operand(&mut self, model: &QueryModel, is_subquery: bool) -> SelectStatement {
+        let inner = self.select(model, is_subquery);
+        if model.ordering.is_empty() && !model.is_paged() {
+            return inner;
         }
-        (None, None) => {}
+        let mut query = Query::select();
+        query.column(Asterisk).from_subquery(inner, Alias::new(self.scopes.alias()));
+        query
     }
-    if let Some(skip) = model.skip {
-        query.offset(skip);
+
+    fn all_columns(&mut self, query: &mut SelectStatement, source: &Source) {
+        match source {
+            Source::Table { columns, alias, .. } | Source::Sql { columns, alias, .. } => {
+                for column in *columns {
+                    query.expr(self.column(*alias, column));
+                }
+            }
+            Source::Join { left, right, .. } => {
+                self.all_columns(query, left);
+                self.all_columns(query, right);
+            }
+            Source::Subquery { alias, .. } => self.all_of(query, *alias),
+            Source::Compound { .. } => self.all_of(query, None),
+        }
     }
-    query
+
+    /// `*`, of the subquery at `position` in a join.
+    fn all_of(&mut self, query: &mut SelectStatement, position: Option<u8>) {
+        match self.scopes.qualifier(position) {
+            Some(name) => query.column((Alias::new(name), Asterisk)),
+            None => query.column(Asterisk),
+        };
+    }
+
+    fn column(&mut self, position: Option<u8>, name: &str) -> SeaExpr {
+        match self.scopes.qualifier(position) {
+            Some(table) => SeaExpr::col((Alias::new(table), Alias::new(name))),
+            None => SeaExpr::col(Alias::new(name)),
+        }
+    }
+
+    /// The rows of a query, which `is_subquery` tells to be in an expression.
+    fn select(&mut self, model: &QueryModel, is_subquery: bool) -> SelectStatement {
+        let around = self.scopes.enter(&model.source, is_subquery);
+        let mut query = Query::select();
+        if model.distinct {
+            query.distinct();
+        }
+        match &model.projection {
+            Some(nodes) if nodes.is_empty() => {
+                query.expr(SeaExpr::cust("1"));
+            }
+            Some(nodes) => {
+                query.exprs(self.exprs(nodes));
+            }
+            None => self.all_columns(&mut query, &model.source),
+        }
+        self.from(&mut query, &model.source);
+        if let Some(filter) = &model.filter {
+            query.and_where(self.expr(filter));
+        }
+        if !model.group_by.is_empty() {
+            query.add_group_by(self.exprs(&model.group_by));
+        }
+        if let Some(having) = &model.having {
+            query.and_having(self.expr(having));
+        }
+        for (key, direction) in &model.ordering {
+            let order = match direction {
+                Direction::Ascending => Order::Asc,
+                Direction::Descending => Order::Desc,
+            };
+            query.order_by_expr(self.expr(key), order);
+        }
+        match (model.take, model.skip) {
+            (Some(take), _) => {
+                query.limit(take);
+            }
+            (None, Some(_)) => {
+                query.limit(NO_LIMIT);
+            }
+            (None, None) => {}
+        }
+        if let Some(skip) = model.skip {
+            query.offset(skip);
+        }
+        self.scopes.leave(around);
+        query
+    }
+
+    fn exprs(&mut self, nodes: &[Node]) -> Vec<SeaExpr> {
+        nodes.iter().map(|node| self.expr(node)).collect()
+    }
+
+    fn function(&mut self, function: Function, args: &[Node]) -> SeaExpr {
+        let mut args = self.exprs(args).into_iter();
+        let name = match function {
+            Function::Lower => return Func::lower(args.next().expect("one argument")).into(),
+            Function::Upper => return Func::upper(args.next().expect("one argument")).into(),
+            Function::Length => return Func::char_length(args.next().expect("one argument")).into(),
+            Function::Abs => return Func::abs(args.next().expect("one argument")).into(),
+            Function::Random => return Func::random().into(),
+            Function::Trim => "TRIM",
+            Function::TrimStart => "LTRIM",
+            Function::TrimEnd => "RTRIM",
+            Function::Replace => "REPLACE",
+            Function::Substring => "SUBSTR",
+            Function::Round => "ROUND",
+            Function::Floor => "FLOOR",
+            Function::Ceiling => "CEILING",
+            Function::Sqrt => "SQRT",
+            Function::Power => "POWER",
+        };
+        Func::cust(Alias::new(name)).args(args).into()
+    }
+
+    fn aggregate(&mut self, function: AggregateFunction, argument: Option<&Node>) -> SeaExpr {
+        let argument = argument.map(|argument| self.expr(argument)).unwrap_or_else(|| SeaExpr::col(Asterisk));
+        match function {
+            AggregateFunction::Count => Func::count(argument),
+            AggregateFunction::Sum => Func::sum(argument),
+            AggregateFunction::Min => Func::min(argument),
+            AggregateFunction::Max => Func::max(argument),
+            AggregateFunction::Average => Func::avg(argument),
+        }
+        .into()
+    }
+
+    fn expr(&mut self, node: &Node) -> SeaExpr {
+        match node {
+            Node::Column { table, name, .. } => self.column(*table, name),
+            Node::Value(literal) => value(literal),
+            Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if **null == Node::Value(Value::Null) => {
+                let operand = self.expr(operand);
+                if *op == BinaryOp::Eq { operand.is_null() } else { operand.is_not_null() }
+            }
+            Node::Binary(op, left, right) => self.expr(left).binary(binary_operator(*op), self.expr(right)),
+            Node::Not(operand) => self.expr(operand).not(),
+            Node::Neg(operand) => SeaExpr::cust("0").sub(self.expr(operand)),
+            Node::Like { target, pattern, kind } => {
+                let target = self.expr(target);
+                match (&**pattern, kind) {
+                    (Node::Value(Value::Text(text)), LikeKind::Pattern) => target.like(LikeExpr::new(text.clone())),
+                    (Node::Value(Value::Text(text)), _) => target.like(LikeExpr::new(kind.pattern(text)).escape('\\')),
+                    (pattern, LikeKind::Pattern) => target.binary(BinOper::Like, self.expr(pattern)),
+                    (pattern, _) => {
+                        let pattern = self.expr(pattern);
+                        let concat = match kind {
+                            LikeKind::StartsWith => Func::cust(Alias::new("CONCAT")).arg(pattern).arg(SeaExpr::val("%")),
+                            LikeKind::EndsWith => Func::cust(Alias::new("CONCAT")).arg(SeaExpr::val("%")).arg(pattern),
+                            _ => Func::cust(Alias::new("CONCAT")).arg(SeaExpr::val("%")).arg(pattern).arg(SeaExpr::val("%")),
+                        };
+                        target.binary(BinOper::Like, concat)
+                    }
+                }
+            }
+            Node::IsNull { target, negated: false } => self.expr(target).is_null(),
+            Node::IsNull { target, negated: true } => self.expr(target).is_not_null(),
+            Node::In { values, .. } if values.is_empty() => SeaExpr::cust("1 = 0"),
+            Node::In { target, values } => self.expr(target).is_in(values.iter().map(value)),
+            Node::Outer(node) => {
+                let subquery = self.scopes.outer();
+                let node = self.expr(node);
+                self.scopes.leave(subquery);
+                node
+            }
+            Node::Subquery(query) => SeaExpr::SubQuery(None, Box::new(self.select(query, true).into())),
+            Node::Exists { query, negated } => {
+                let exists = SeaExpr::exists(self.select(query, true));
+                if *negated { exists.not() } else { exists }
+            }
+            Node::InQuery { target, query } if **target == Node::Value(Value::Null) => {
+                // `NULL IN (...)` is never true, while set operators take `NULL` for a value.
+                let mut null = Query::select();
+                null.expr(value(&Value::Null));
+                let mut rows = self.operand(query, true);
+                rows.union(UnionType::Intersect, null);
+                SeaExpr::exists(rows)
+            }
+            Node::InQuery { target, query } => self.expr(target).in_subquery(self.select(query, true)),
+            Node::Function(name, args) => self.function(*name, args),
+            Node::Aggregate(function, argument) => self.aggregate(*function, argument.as_deref()),
+            Node::Cast { operand, from, to } if from == to => self.expr(operand),
+            Node::Cast { operand, to, .. } => {
+                // The names of the SQL standard, since the backend is not known yet.
+                let name = match to {
+                    NumberType::SmallInt => "SMALLINT",
+                    NumberType::Integer => "INTEGER",
+                    NumberType::BigInt => "BIGINT",
+                    NumberType::Real => "REAL",
+                    NumberType::Double => "DOUBLE PRECISION",
+                    NumberType::Decimal => "DECIMAL",
+                };
+                self.expr(operand).cast_as(Alias::new(name))
+            }
+            Node::Coalesce(node, fallback) => Func::coalesce([self.expr(node), self.expr(fallback)]).into(),
+            Node::Case { branches, otherwise } => {
+                let mut case = CaseStatement::new();
+                for (condition, result) in branches {
+                    case = case.case(self.expr(condition), self.expr(result));
+                }
+                case.finally(self.expr(otherwise)).into()
+            }
+        }
+    }
 }
 
 fn value(value: &Value) -> SeaExpr {
@@ -299,94 +393,5 @@ fn binary_operator(op: BinaryOp) -> BinOper {
         BinaryOp::Rem => BinOper::Mod,
         BinaryOp::BitAnd => BinOper::BitAnd,
         BinaryOp::BitOr => BinOper::BitOr,
-    }
-}
-
-fn function(function: Function, args: &[Node]) -> SeaExpr {
-    let mut args = args.iter().map(expr);
-    let name = match function {
-        Function::Lower => return Func::lower(args.next().expect("one argument")).into(),
-        Function::Upper => return Func::upper(args.next().expect("one argument")).into(),
-        Function::Length => return Func::char_length(args.next().expect("one argument")).into(),
-        Function::Abs => return Func::abs(args.next().expect("one argument")).into(),
-        Function::Random => return Func::random().into(),
-        Function::Trim => "TRIM",
-        Function::TrimStart => "LTRIM",
-        Function::TrimEnd => "RTRIM",
-        Function::Replace => "REPLACE",
-        Function::Substring => "SUBSTR",
-        Function::Round => "ROUND",
-        Function::Floor => "FLOOR",
-        Function::Ceiling => "CEILING",
-        Function::Sqrt => "SQRT",
-        Function::Power => "POWER",
-    };
-    Func::cust(Alias::new(name)).args(args).into()
-}
-
-fn aggregate(function: AggregateFunction, argument: Option<&Node>) -> SeaExpr {
-    let argument = argument.map(expr).unwrap_or_else(|| SeaExpr::col(Asterisk));
-    match function {
-        AggregateFunction::Count => Func::count(argument),
-        AggregateFunction::Sum => Func::sum(argument),
-        AggregateFunction::Min => Func::min(argument),
-        AggregateFunction::Max => Func::max(argument),
-        AggregateFunction::Average => Func::avg(argument),
-    }
-    .into()
-}
-
-fn expr(node: &Node) -> SeaExpr {
-    match node {
-        Node::Column { table: None, name, .. } => SeaExpr::col(Alias::new(*name)),
-        Node::Column { table: Some(table), name, .. } => SeaExpr::col((join_alias(*table), Alias::new(*name))),
-        Node::Value(literal) => value(literal),
-        Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if **null == Node::Value(Value::Null) => {
-            if *op == BinaryOp::Eq { expr(operand).is_null() } else { expr(operand).is_not_null() }
-        }
-        Node::Binary(op, left, right) => expr(left).binary(binary_operator(*op), expr(right)),
-        Node::Not(operand) => expr(operand).not(),
-        Node::Neg(operand) => SeaExpr::cust("0").sub(expr(operand)),
-        Node::Like { target, pattern, kind } => match (&**pattern, kind) {
-            (Node::Value(Value::Text(text)), LikeKind::Pattern) => expr(target).like(LikeExpr::new(text.clone())),
-            (Node::Value(Value::Text(text)), _) => expr(target).like(LikeExpr::new(kind.pattern(text)).escape('\\')),
-            (pattern, LikeKind::Pattern) => expr(target).binary(BinOper::Like, expr(pattern)),
-            (pattern, _) => {
-                let pattern = expr(pattern);
-                let concat = match kind {
-                    LikeKind::StartsWith => Func::cust(Alias::new("CONCAT")).arg(pattern).arg(SeaExpr::val("%")),
-                    LikeKind::EndsWith => Func::cust(Alias::new("CONCAT")).arg(SeaExpr::val("%")).arg(pattern),
-                    _ => Func::cust(Alias::new("CONCAT")).arg(SeaExpr::val("%")).arg(pattern).arg(SeaExpr::val("%")),
-                };
-                expr(target).binary(BinOper::Like, concat)
-            }
-        },
-        Node::IsNull { target, negated: false } => expr(target).is_null(),
-        Node::IsNull { target, negated: true } => expr(target).is_not_null(),
-        Node::In { values, .. } if values.is_empty() => SeaExpr::cust("1 = 0"),
-        Node::In { target, values } => expr(target).is_in(values.iter().map(value)),
-        Node::Function(name, args) => function(*name, args),
-        Node::Aggregate(function, argument) => aggregate(*function, argument.as_deref()),
-        Node::Cast { operand, from, to } if from == to => expr(operand),
-        Node::Cast { operand, to, .. } => {
-            // The names of the SQL standard, since the backend is not known yet.
-            let name = match to {
-                NumberType::SmallInt => "SMALLINT",
-                NumberType::Integer => "INTEGER",
-                NumberType::BigInt => "BIGINT",
-                NumberType::Real => "REAL",
-                NumberType::Double => "DOUBLE PRECISION",
-                NumberType::Decimal => "DECIMAL",
-            };
-            expr(operand).cast_as(Alias::new(name))
-        }
-        Node::Coalesce(node, fallback) => Func::coalesce([expr(node), expr(fallback)]).into(),
-        Node::Case { branches, otherwise } => {
-            let mut case = CaseStatement::new();
-            for (condition, result) in branches {
-                case = case.case(expr(condition), expr(result));
-            }
-            case.finally(expr(otherwise)).into()
-        }
     }
 }

@@ -23,8 +23,9 @@
 //! assert_eq!(sql.sql, r#"SELECT "id", "name", "age" FROM "users" WHERE "age" >= $1 AND "name" LIKE $2 ESCAPE '\' ORDER BY "name""#);
 //! ```
 //!
-//! What a closure cannot express is SQL written by hand with [`sql!`](macro@crate::sql): see
-//! [`RawSql`].
+//! A closure can use another query that returns one value, such as `any()` or `count()`, which becomes
+//! a subquery. What a closure cannot express is SQL written by hand with [`sql!`](macro@crate::sql):
+//! see [`RawSql`].
 
 #[cfg(feature = "sql")]
 mod dialect;
@@ -52,6 +53,8 @@ mod batch;
 mod queryable;
 mod raw;
 mod row;
+#[cfg(any(feature = "sql", feature = "sea-query"))]
+mod scope;
 mod semantics;
 #[cfg(feature = "dbctx")]
 mod schema;

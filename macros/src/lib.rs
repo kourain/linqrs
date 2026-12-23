@@ -146,7 +146,7 @@ pub fn derive_db_context(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn expr(input: TokenStream) -> TokenStream {
     let closure = parse_macro_input!(input as ExprClosure);
-    translate::closure(&closure).unwrap_or_else(syn::Error::into_compile_error).into()
+    translate::closure(&closure, &[]).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Translates every closure passed to a query method in a method chain, such as
@@ -168,10 +168,35 @@ pub fn expr(input: TokenStream) -> TokenStream {
 /// let sql = query!(User::query().where_(|u| u.age >= min_age).order_by(|u| u.name).select(|u| u.id)).to_sql(&Postgres);
 /// assert_eq!(sql.sql, r#"SELECT "id" FROM "users" WHERE "age" >= $1 ORDER BY "name""#);
 /// ```
+///
+/// A closure can use another query, which becomes a subquery. It ends with an operator that returns one
+/// value, such as `any`, `count` or `first_or_default`, or with `contains(&column)`, and its closures
+/// use the columns of both queries:
+///
+/// ```no_run
+/// use linqrs::query;
+/// use linqrs::query::{Entity, Postgres};
+///
+/// #[derive(Entity)]
+/// #[entity(table = "blogs")]
+/// struct Blog {
+///     id: i64,
+/// }
+///
+/// #[derive(Entity)]
+/// #[entity(table = "posts")]
+/// struct Post {
+///     id: i64,
+///     blog_id: i64,
+/// }
+///
+/// let sql = query!(Blog::query().where_(|b| Post::query().where_(|p| p.blog_id == b.id).any())).to_sql(&Postgres);
+/// assert_eq!(sql.sql, r#"SELECT "id" FROM "blogs" WHERE EXISTS (SELECT 1 FROM "posts" AS "t0" WHERE "t0"."blog_id" = "blogs"."id")"#);
+/// ```
 #[proc_macro]
 pub fn query(input: TokenStream) -> TokenStream {
     let expr = parse_macro_input!(input as syn::Expr);
-    translate::chain(expr).unwrap_or_else(syn::Error::into_compile_error).into()
+    translate::chain(expr, &[]).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// SQL written by hand, for a query that `query!` cannot express. Every value in braces becomes a

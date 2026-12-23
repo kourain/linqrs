@@ -1,4 +1,5 @@
 use super::expr::{AggregateFunction, Assignment, BinaryOp, Function, LikeKind, Node};
+use super::scope::Scopes;
 use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, ValueKind, semantics};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
@@ -17,7 +18,7 @@ pub(crate) fn raw<D: Dialect + ?Sized>(dialect: &D, sql: &RawSql) -> SqlQuery {
 
 /// `DELETE` of the rows of `table` that `model` selects, for `execute_delete`.
 pub(crate) fn delete<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key: &[&'static str], model: &QueryModel) -> SqlQuery {
-    let mut writer = Writer::new(dialect);
+    let mut writer = Writer::about(dialect, table);
     writer.sql.push_str("DELETE FROM ");
     writer.identifier(table);
     writer.rows_of(key, model);
@@ -27,10 +28,14 @@ pub(crate) fn delete<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
 /// `UPDATE` of the rows of `table` that `model` selects, for `execute_update`.
 pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key: &[&'static str], model: &QueryModel, assignments: &[Assignment]) -> SqlQuery {
     assert!(!assignments.is_empty(), "execute_update needs at least one `set`");
-    let mut writer = Writer::new(dialect);
+    let mut writer = Writer::about(dialect, table);
     writer.sql.push_str("UPDATE ");
     writer.identifier(table);
     writer.sql.push_str(" SET ");
+    if !dialect.reads_before_update() && assignments.iter().any(|assignment| assignment.value().reads(table)) {
+        writer.values_first(table, key, model, assignments);
+        return writer.finish();
+    }
     writer.list(assignments, |writer, assignment| {
         writer.identifier(assignment.column());
         writer.sql.push_str(" = ");
@@ -47,9 +52,8 @@ pub(crate) fn rows_of_keys<D: Dialect + ?Sized>(dialect: &D, model: &QueryModel,
     let mut model = model.clone();
     let is_paged = model.is_paged();
     let (skip, take) = (model.skip.take(), model.take.take());
-    if is_paged && (model.distinct || matches!(model.source, Source::Sql { .. })) {
-        // `DISTINCT` applies after the rows are numbered, so it goes into a subquery, and so does
-        // SQL written by hand, whose columns only a `select` qualifies.
+    if is_paged && model.distinct {
+        // `DISTINCT` applies after the rows are numbered, so it goes into a subquery.
         let ordering = std::mem::take(&mut model.ordering);
         model = QueryModel::new(Source::Subquery {
             query: Box::new(model),
@@ -121,10 +125,26 @@ fn binary_precedence(op: BinaryOp) -> u8 {
 fn precedence(node: &Node) -> u8 {
     match node {
         Node::Binary(op, ..) => binary_precedence(*op),
-        Node::Not(_) => NOT,
+        Node::Not(_) | Node::Exists { negated: true, .. } => NOT,
         Node::Like { .. } | Node::IsNull { .. } | Node::In { .. } => COMPARISON,
+        Node::InQuery { target, .. } => if is_null(target) { ATOM } else { COMPARISON },
         Node::Neg(_) => UNARY,
+        Node::Outer(node) => precedence(node),
         Node::Column { .. } | Node::Value(_) | Node::Function(..) | Node::Aggregate(..) | Node::Cast { .. } | Node::Coalesce(..) | Node::Case { .. } => ATOM,
+        Node::Subquery(_) | Node::Exists { negated: false, .. } => ATOM,
+    }
+}
+
+fn is_null(node: &Node) -> bool {
+    *node == Node::Value(Value::Null)
+}
+
+/// How the values of the only column of `model` compare.
+fn kind_of_rows(model: &QueryModel) -> ValueKind {
+    match (model.projection.as_deref(), &model.source) {
+        (Some([item]), _) => kind_of(item),
+        (None, Source::Subquery { query: rows, .. } | Source::Compound { left: rows, .. }) => kind_of_rows(rows),
+        _ => ValueKind::Plain,
     }
 }
 
@@ -135,7 +155,8 @@ fn kind_of(node: &Node) -> ValueKind {
     match node {
         Node::Column { kind, .. } => *kind,
         Node::Binary(op, left, right) if binary_precedence(*op) >= ADDITIVE => first(&mut [&**left, &**right].into_iter()),
-        Node::Neg(operand) => kind_of(operand),
+        Node::Neg(operand) | Node::Outer(operand) => kind_of(operand),
+        Node::Subquery(query) => kind_of_rows(query),
         Node::Cast { to: NumberType::Decimal, .. } => ValueKind::Decimal,
         Node::Function(function, args) if decimal_function(*function).is_some() => first(&mut args.iter()),
         Node::Aggregate(AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max, Some(argument)) => kind_of(argument),
@@ -222,7 +243,7 @@ struct Writer<'d, D: ?Sized> {
     dialect: &'d D,
     sql: String,
     params: Vec<Value>,
-    aliases: usize,
+    scopes: Scopes,
 }
 
 impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
@@ -231,8 +252,20 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             dialect,
             sql: String::new(),
             params: Vec::new(),
-            aliases: 0,
+            scopes: Scopes::default(),
         }
+    }
+
+    /// For a statement that changes the rows of `table`.
+    fn about(dialect: &'d D, table: &'static str) -> Self {
+        let mut writer = Self::new(dialect);
+        let source = Source::Table {
+            name: table,
+            columns: &[],
+            alias: None,
+        };
+        writer.scopes.enter(&source, false);
+        writer
     }
 
     fn finish(self) -> SqlQuery {
@@ -244,16 +277,27 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         self.sql.push_str(&quoted);
     }
 
-    /// A generated name for a subquery outside joins: `t0`, `t1` and so on.
-    fn alias(&mut self) {
-        let alias = format!("t{}", self.aliases);
-        self.aliases += 1;
+    /// `AS` and a new name.
+    fn new_name(&mut self) {
+        let alias = self.scopes.alias();
+        self.sql.push_str(" AS ");
         self.identifier(&alias);
     }
 
-    /// The alias of the table at `position` in a join: `j0`, `j1` and so on.
-    fn join_alias(&mut self, position: u8) {
-        self.identifier(&format!("j{position}"));
+    /// `AS` and the name of the table at `position` of the query, unless it keeps its own.
+    fn table_name(&mut self, position: Option<u8>) {
+        if let Some(alias) = self.scopes.table(position) {
+            self.sql.push_str(" AS ");
+            self.identifier(&alias);
+        }
+    }
+
+    /// What qualifies the columns of the table at `position` of the query, if they need it.
+    fn qualifier(&mut self, position: Option<u8>) {
+        if let Some(name) = self.scopes.qualifier(position) {
+            self.identifier(&name);
+            self.sql.push('.');
+        }
     }
 
     fn param(&mut self, value: Value) {
@@ -277,65 +321,24 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 Some(sql) => self.raw(sql),
                 None => self.select(model),
             },
-            Statement::Count(model) => {
-                self.sql.push_str("SELECT COUNT(*)");
-                self.over(model);
-            }
-            Statement::Exists(model) => {
-                self.sql.push_str("SELECT EXISTS (");
-                self.select(model);
-                self.sql.push(')');
-            }
-            Statement::NotExists(model) => {
-                self.sql.push_str("SELECT NOT EXISTS (");
-                self.select(model);
-                self.sql.push(')');
-            }
-            Statement::Aggregate { model, expression } => {
-                self.sql.push_str("SELECT ");
-                self.node(expression);
-                self.over(model);
-            }
-            Statement::Contains { model, value: Value::Null } => {
-                // `NULL IN (...)` is never true, while set operators take `NULL` for a value.
-                self.sql.push_str("SELECT EXISTS (");
-                self.operand(model);
-                self.sql.push_str(set_keyword(SetOperator::Intersect));
-                self.sql.push_str("SELECT NULL)");
-            }
-            Statement::Contains { model, value } => {
-                // `IN` is `NULL` when it finds no equal value among some that are `NULL`.
-                let finds_null = semantics::selects_null(model);
-                self.sql.push_str(if finds_null { "SELECT COALESCE(" } else { "SELECT " });
-                self.param(value.clone());
-                if let Some([item]) = model.projection.as_deref() {
-                    self.collation(self.kind(item));
-                }
-                self.sql.push_str(" IN (");
-                self.select(model);
-                self.sql.push(')');
-                if finds_null {
-                    self.sql.push_str(", ");
-                    self.param(Value::Bool(false));
-                    self.sql.push(')');
-                }
-            }
+            Statement::Count(model) => self.select(&model.clone().aggregated(Node::Aggregate(AggregateFunction::Count, None))),
+            Statement::Aggregate { model, expression } => self.select(&model.clone().aggregated(expression.clone())),
+            Statement::Exists(model) => self.expression(&Node::Exists {
+                query: Box::new(model.clone()),
+                negated: false,
+            }),
+            Statement::NotExists(model) => self.expression(&Node::Exists {
+                query: Box::new(model.clone()),
+                negated: true,
+            }),
+            Statement::Contains { model, value } => self.expression(&semantics::contains(model.clone(), value.clone())),
         }
     }
 
-    /// The `FROM` clause of a count or an aggregate: the query's own source and filter when
-    /// it is plain, otherwise the whole query as a subquery.
-    fn over(&mut self, model: &QueryModel) {
-        self.sql.push_str(" FROM ");
-        if model.is_plain() {
-            self.source(&model.source);
-            self.filter(model);
-        } else {
-            self.sql.push('(');
-            self.select(model);
-            self.sql.push_str(") AS ");
-            self.alias();
-        }
+    /// The statement that returns the value of `node`.
+    fn expression(&mut self, node: &Node) {
+        self.sql.push_str("SELECT ");
+        self.node(node);
     }
 
     fn raw(&mut self, sql: &RawSql) {
@@ -347,13 +350,20 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         }
     }
 
+    /// A statement, or a query in the `FROM` of one.
     fn select(&mut self, state: &QueryModel) {
-        let state = &*state.qualified();
+        self.rows(state, false);
+    }
+
+    /// The rows of a query, which `is_subquery` tells to be in an expression.
+    fn rows(&mut self, state: &QueryModel, is_subquery: bool) {
+        let around = self.scopes.enter(&state.source, is_subquery);
         self.sql.push_str("SELECT ");
         if state.distinct {
             self.sql.push_str("DISTINCT ");
         }
         match &state.projection {
+            Some(nodes) if nodes.is_empty() => self.sql.push('1'),
             Some(nodes) if state.distinct => self.list(nodes, |writer, node| writer.collated(node)),
             Some(nodes) => self.list(nodes, |writer, node| writer.node(node)),
             None => self.all_columns(&state.source),
@@ -372,6 +382,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         self.ordering(&state.ordering);
         let paging = self.dialect.limit_offset(state.take, state.skip);
         self.sql.push_str(&paging);
+        self.scopes.leave(around);
     }
 
     fn ordering(&mut self, ordering: &[(Node, Direction)]) {
@@ -390,6 +401,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     /// The rows of `model` read as `projection`, from the one at `skip` and at most `take` for
     /// each value of `key`, in the order of `model`.
     fn numbered(&mut self, model: &QueryModel, projection: &[Node], key: &Node, skip: u64, take: Option<u64>) {
+        let around = self.scopes.enter(&model.source, false);
         // The subquery names its columns by position, so that none has the name of the number.
         let column = |index: usize| format!("c{index}");
         self.sql.push_str("SELECT ");
@@ -414,8 +426,9 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         self.sql.push_str(" FROM ");
         self.source(&model.source);
         self.filter(model);
-        self.sql.push_str(") AS ");
-        self.alias();
+        self.scopes.leave(around);
+        self.sql.push(')');
+        self.new_name();
         self.sql.push_str(" WHERE ");
         self.identifier("row");
         self.sql.push_str(&format!(" > {skip}"));
@@ -431,22 +444,22 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     fn all_columns(&mut self, source: &Source) {
         match source {
             Source::Table { columns, alias, .. } | Source::Sql { columns, alias, .. } => self.list(columns, |writer, column| {
-                if let Some(alias) = alias {
-                    writer.join_alias(*alias);
-                    writer.sql.push('.');
-                }
+                writer.qualifier(*alias);
                 writer.identifier(column);
             }),
-            Source::Subquery { alias: Some(alias), .. } => {
-                self.join_alias(*alias);
-                self.sql.push_str(".*");
-            }
             Source::Join { left, right, .. } => {
                 self.all_columns(left);
                 self.sql.push_str(", ");
                 self.all_columns(right);
             }
-            _ => self.sql.push('*'),
+            Source::Subquery { alias, .. } => {
+                self.qualifier(*alias);
+                self.sql.push('*');
+            }
+            Source::Compound { .. } => {
+                self.qualifier(None);
+                self.sql.push('*');
+            }
         }
     }
 
@@ -454,19 +467,13 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         match source {
             Source::Table { name, alias, .. } => {
                 self.identifier(name);
-                if let Some(alias) = alias {
-                    self.sql.push_str(" AS ");
-                    self.join_alias(*alias);
-                }
+                self.table_name(*alias);
             }
             Source::Subquery { query, alias } => {
                 self.sql.push('(');
                 self.select(query);
-                self.sql.push_str(") AS ");
-                match alias {
-                    Some(alias) => self.join_alias(*alias),
-                    None => self.alias(),
-                }
+                self.sql.push(')');
+                self.table_name(*alias);
             }
             Source::Join { kind, left, right, on } => {
                 self.source(left);
@@ -479,32 +486,31 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             }
             Source::Compound { operator, left, right } => {
                 self.sql.push('(');
-                self.operand(left);
+                self.operand(left, false);
                 self.sql.push_str(set_keyword(*operator));
-                self.operand(right);
-                self.sql.push_str(") AS ");
-                self.alias();
+                self.operand(right, false);
+                self.sql.push(')');
+                self.table_name(None);
             }
             Source::Sql { sql, columns, named, alias } => {
-                let position = alias.unwrap_or(0);
                 self.sql.push('(');
-                self.raw(&sql.subquery(position, (!named).then_some(columns)));
-                self.sql.push_str(") AS ");
-                self.join_alias(position);
+                self.raw(&sql.subquery(alias.unwrap_or(0), (!named).then_some(columns)));
+                self.sql.push(')');
+                self.table_name(*alias);
             }
         }
     }
 
     /// One side of a set operator. SQLite allows no `ORDER BY` or `LIMIT` there, so a query
     /// with them becomes a subquery.
-    fn operand(&mut self, model: &QueryModel) {
+    fn operand(&mut self, model: &QueryModel, is_subquery: bool) {
         if model.ordering.is_empty() && !model.is_paged() {
-            self.select(model);
+            self.rows(model, is_subquery);
         } else {
             self.sql.push_str("SELECT * FROM (");
-            self.select(model);
-            self.sql.push_str(") AS ");
-            self.alias();
+            self.rows(model, is_subquery);
+            self.sql.push(')');
+            self.new_name();
         }
     }
 
@@ -531,6 +537,46 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         rows.projection = Some(columns);
         self.select(&rows);
         self.sql.push(')');
+    }
+
+    /// The rest of an `UPDATE` after `SET`, whose values a query in `FROM` reads together with the key
+    /// of their row. SQLite runs that query to its end before it changes the first row.
+    fn values_first(&mut self, table: &'static str, key: &[&'static str], model: &QueryModel, assignments: &[Assignment]) {
+        // Every table without a key has this one.
+        let row_key = if key.is_empty() { &["rowid"] } else { key };
+        let values = self.scopes.alias();
+        let column = |writer: &mut Self, index: usize| {
+            writer.identifier(&values);
+            writer.sql.push('.');
+            writer.identifier(&format!("c{index}"));
+        };
+        for (index, assignment) in assignments.iter().enumerate() {
+            self.sql.push_str(if index > 0 { ", " } else { "" });
+            self.identifier(assignment.column());
+            self.sql.push_str(" = ");
+            column(self, row_key.len() + index);
+        }
+        self.sql.push_str(" FROM (SELECT ");
+        let columns: Vec<Node> = row_key.iter().map(|name| Node::column(name)).collect();
+        for (index, node) in columns.iter().chain(assignments.iter().map(Assignment::value)).enumerate() {
+            self.sql.push_str(if index > 0 { ", " } else { "" });
+            self.node(node);
+            self.sql.push_str(" AS ");
+            self.identifier(&format!("c{index}"));
+        }
+        self.sql.push_str(" FROM ");
+        self.identifier(table);
+        self.rows_of(key, model);
+        self.sql.push_str(") AS ");
+        self.identifier(&values);
+        for (index, name) in row_key.iter().enumerate() {
+            self.sql.push_str(if index > 0 { " AND " } else { " WHERE " });
+            self.identifier(table);
+            self.sql.push('.');
+            self.identifier(name);
+            self.sql.push_str(" = ");
+            column(self, index);
+        }
     }
 
     fn filter(&mut self, state: &QueryModel) {
@@ -620,17 +666,26 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         }
     }
 
+    /// The text of `node`, for the dialect to put into its own. The parameters go to the statement.
+    fn text(&mut self, node: &Node) -> String {
+        let before = std::mem::take(&mut self.sql);
+        self.node(node);
+        std::mem::replace(&mut self.sql, before)
+    }
+
     fn node(&mut self, node: &Node) {
         match node {
             Node::Column { table, name, .. } => {
-                if let Some(table) = table {
-                    self.join_alias(*table);
-                    self.sql.push('.');
-                }
+                self.qualifier(*table);
                 self.identifier(name);
             }
+            Node::Outer(node) => {
+                let subquery = self.scopes.outer();
+                self.node(node);
+                self.scopes.leave(subquery);
+            }
             Node::Value(value) => self.param(value.clone()),
-            Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if **null == Node::Value(Value::Null) => {
+            Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if is_null(null) => {
                 self.child(operand, COMPARISON, true);
                 self.sql.push_str(if *op == BinaryOp::Eq { " IS NULL" } else { " IS NOT NULL" });
             }
@@ -668,11 +723,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                     }
                     (pattern, LikeKind::Pattern) => self.child(pattern, COMPARISON, true),
                     (pattern, _) => {
-                        let mut inner = Writer::new(self.dialect);
-                        inner.params = std::mem::take(&mut self.params);
-                        inner.node(pattern);
-                        self.params = inner.params;
-                        let operand = format!("({})", inner.sql);
+                        let operand = format!("({})", self.text(pattern));
                         let pattern = match kind {
                             LikeKind::StartsWith => self.dialect.concat(&operand, "'%'"),
                             LikeKind::EndsWith => self.dialect.concat("'%'", &operand),
@@ -698,6 +749,36 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.list(values, |writer, value| writer.param(value.clone()));
                 self.sql.push(')');
             }
+            Node::Subquery(query) => {
+                self.sql.push('(');
+                self.rows(query, true);
+                self.sql.push(')');
+            }
+            Node::Exists { query, negated } => {
+                self.sql.push_str(if *negated { "NOT EXISTS (" } else { "EXISTS (" });
+                self.rows(query, true);
+                self.sql.push(')');
+            }
+            Node::InQuery { target, query } if is_null(target) => {
+                // `NULL IN (...)` is never true, while set operators take `NULL` for a value.
+                self.sql.push_str("EXISTS (");
+                self.operand(query, true);
+                self.sql.push_str(set_keyword(SetOperator::Intersect));
+                self.sql.push_str("SELECT NULL)");
+            }
+            Node::InQuery { target, query } => {
+                let rows = if self.dialect.has_decimals() { ValueKind::Plain } else { kind_of_rows(query) };
+                match (self.kind(target), rows) {
+                    (ValueKind::Plain, ValueKind::Plain) => self.child(target, COMPARISON, true),
+                    (ValueKind::Plain, kind) | (kind, _) => {
+                        self.child(target, ATOM, false);
+                        self.collation(kind);
+                    }
+                }
+                self.sql.push_str(" IN (");
+                self.rows(query, true);
+                self.sql.push(')');
+            }
             Node::Function(function, args) => {
                 let decimal = if self.kind(node) == ValueKind::Decimal { decimal_function(*function) } else { None };
                 self.sql.push_str(decimal.unwrap_or_else(|| self.function_name(*function)));
@@ -718,9 +799,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             }
             Node::Cast { operand, .. } if self.kind(node) == ValueKind::Decimal => self.call("linqrs_decimal", &[operand]),
             Node::Cast { operand, from, to } => {
-                let before = std::mem::take(&mut self.sql);
-                self.node(operand);
-                let text = std::mem::replace(&mut self.sql, before);
+                let text = self.text(operand);
                 match self.dialect.cast(&text, *from, *to) {
                     Some(cast) => self.sql.push_str(&cast),
                     None if precedence(operand) == ATOM => self.sql.push_str(&text),
