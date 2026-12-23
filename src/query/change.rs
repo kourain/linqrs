@@ -6,10 +6,12 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 
 use super::entity::assert_key;
 use super::order::Ties;
+use super::temporary::{self, Reference};
 use super::tracker::{KnownRow, RowId};
 use super::{Dialect, EntityValues, SqlQuery, Value};
 
@@ -21,7 +23,7 @@ enum Kind {
 }
 
 /// An insert, update or delete of one entity, waiting for `save_changes`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Change {
     kind: Kind,
     table: &'static str,
@@ -41,16 +43,72 @@ pub struct Change {
     row: Option<RowId>,
     /// What is known of the row once the change is written, `None` for a delete.
     after: Option<KnownRow>,
-    /// The position of the key that an insert leaves to the database.
-    generated: Option<usize>,
+    /// The key that an insert leaves to the database.
+    generated: Option<GeneratedKey>,
+    /// The temporary keys of other changes that this one has, or numbers that look like them.
+    references: Vec<Reference>,
     /// What ties the change to others of the same save.
     ties: Option<Arc<Ties>>,
+}
+
+/// Two changes are equal when they write the same.
+impl PartialEq for Change {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.table == other.table
+            && self.columns == other.columns
+            && self.increment == other.increment
+            && self.conditions == other.conditions
+            && self.returning.as_ref().map(|(column, _)| column) == other.returning.as_ref().map(|(column, _)| column)
+    }
+}
+
+/// The key of an insert that the database generates.
+#[derive(Debug, Clone, Copy)]
+struct GeneratedKey {
+    /// The position of its column.
+    position: usize,
+    /// The number that stands for it until a save has written the row.
+    temporary: i64,
 }
 
 /// Where `save_changes` puts a value the database generated: the key of an insert or the row
 /// version of an update. Clones of the change share it, so the value reaches the [`Added`] or
 /// [`Updated`] that the table returned.
-pub(crate) type KeySlot = Arc<OnceLock<i64>>;
+pub(crate) type KeySlot = Arc<Slot>;
+
+#[derive(Debug, Default)]
+pub(crate) struct Slot {
+    value: OnceLock<i64>,
+    /// Whether the caller asked for the temporary key, so that entities may have it.
+    is_shared: AtomicBool,
+}
+
+impl Slot {
+    /// The value, once a save has committed it.
+    pub(crate) fn get(&self) -> Option<i64> {
+        self.value.get().copied()
+    }
+
+    /// Sets the value, the first time.
+    pub(crate) fn set(&self, value: i64) {
+        let _ = self.value.set(value);
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        self.is_shared.load(Ordering::Relaxed)
+    }
+
+    /// Records that entities may have the temporary key. Returns the real one when there is one
+    /// already, which they get instead.
+    fn share(&self) -> Option<i64> {
+        self.is_shared.store(true, Ordering::Relaxed);
+        // A save in another thread may be setting the key. With its own fence, that save sees this,
+        // or this sees the key.
+        fence(Ordering::SeqCst);
+        self.get()
+    }
+}
 
 impl Change {
     /// Inserts `entity`, like `Add`. A generated key that is `0` is left out, so that the
@@ -68,20 +126,36 @@ impl Change {
     /// assert_eq!(change.to_sql(&Sqlite).sql, r#"INSERT INTO "users" ("name", "age", "email") VALUES (?, ?, ?) RETURNING "id""#);
     /// ```
     pub fn insert<E: EntityValues>(entity: &E) -> Self {
-        let values = entity.values();
-        let generated = |position: usize| E::GENERATED.contains(&position) && values[position] == Value::Int(0);
+        Self::insert_values::<E>(entity.values())
+    }
+
+    /// Inserts an entity with `values`.
+    pub(crate) fn insert_values<E: EntityValues>(mut values: Vec<Value>) -> Self {
+        let is_left_out = |position: usize| E::GENERATED.contains(&position) && values[position] == Value::Int(0);
+        let columns = (0..E::COLUMNS.len())
+            .filter(|&position| !is_left_out(position))
+            .map(|position| (E::COLUMNS[position], values[position].clone()))
+            .collect();
+        let key = E::GENERATED.first().copied().filter(|&position| is_left_out(position));
+        let generated = key.map(|position| GeneratedKey {
+            position,
+            temporary: temporary::next(E::TEMPORARY_KEY),
+        });
+        if let Some(key) = generated {
+            values[key.position] = Value::Int(key.temporary);
+        }
+        let mut references = Reference::among::<E>(&values, |_| true);
+        references.retain(|reference| generated.is_none_or(|key| key.position != reference.position));
         Change {
             kind: Kind::Insert,
             table: E::TABLE,
-            columns: (0..E::COLUMNS.len())
-                .filter(|&position| !generated(position))
-                .map(|position| (E::COLUMNS[position], values[position].clone()))
-                .collect(),
+            columns,
             increment: None,
             conditions: Vec::new(),
             returning: E::GENERATED.first().map(|&position| (E::COLUMNS[position], KeySlot::default())),
             row: RowId::of::<E>(&values),
-            generated: E::GENERATED.first().copied().filter(|&position| generated(position)),
+            generated,
+            references,
             ties: Ties::of::<E>(None, Some(&values), |_| true),
             after: Some(KnownRow::new(values, E::ROW_VERSION)),
         }
@@ -103,8 +177,12 @@ impl Change {
     /// assert_eq!(change.to_sql(&Sqlite).sql, r#"UPDATE "users" SET "name" = ?, "age" = ?, "email" = ? WHERE "id" = ?"#);
     /// ```
     pub fn update<E: EntityValues>(entity: &E) -> Self {
+        Self::update_values::<E>(entity.values())
+    }
+
+    /// Updates every column of the row with the key in `values`, those of an entity.
+    pub(crate) fn update_values<E: EntityValues>(values: Vec<Value>) -> Self {
         const { assert_key::<E>() };
-        let values = entity.values();
         let written: Vec<usize> = (0..E::COLUMNS.len()).filter(|&position| is_written::<E>(position)).collect();
         Self::update_columns::<E>(&KnownRow::new(values.clone(), E::ROW_VERSION), values, &written)
     }
@@ -155,6 +233,8 @@ impl Change {
         if columns.is_empty() && row_version.is_none() {
             columns = E::KEY.iter().map(|&position| (E::COLUMNS[position], known.values[position].clone())).collect();
         }
+        let mut references = Reference::among::<E>(&values, |_| true);
+        references.extend(Reference::among::<E>(&known.values, is_condition::<E>));
         // The update finds the row by its version and increases it by one, so the new version is
         // known before the update runs.
         let mut versions = known.versions;
@@ -179,6 +259,7 @@ impl Change {
                 versions,
             }),
             generated: None,
+            references,
             ties,
         }
     }
@@ -221,6 +302,7 @@ impl Change {
             row: RowId::of::<E>(original),
             after: None,
             generated: None,
+            references: Reference::among::<E>(original, is_condition::<E>),
             ties: Ties::of::<E>(Some(original), None, |_| true),
         }
     }
@@ -259,24 +341,99 @@ impl Change {
         self.ties.as_deref()
     }
 
+    /// The change without its ties, for a save that has put its changes in order.
+    pub(crate) fn untied(&self) -> Self {
+        Change { ties: None, ..self.clone() }
+    }
+
     /// Whether the change writes `row`.
     pub(crate) fn writes(&self, row: &RowId) -> bool {
-        self.known_row() == Some(row)
+        self.queued_row() == Some(row)
     }
 
-    /// The row the change writes, unless it is an insert whose key the database generates: no one
-    /// knows that row yet.
+    /// The row the change writes, as the queue knows it: that of an insert by its temporary key,
+    /// when the database generates the real one. `None` for an entity without a key.
+    pub(crate) fn queued_row(&self) -> Option<&RowId> {
+        self.row.as_ref()
+    }
+
+    /// The same, but `None` for a new row whose temporary key nobody has asked for: no other change
+    /// can be one of that row or refer to it.
     pub(crate) fn known_row(&self) -> Option<&RowId> {
-        self.row.as_ref().filter(|_| self.generated.is_none())
+        self.queued_row().filter(|_| self.temporary_key().is_none_or(|(_, key)| key.is_shared()))
     }
 
-    /// The row the change writes, for the change tracker. `None` for an entity without a key,
-    /// and for an insert until the database has generated its key.
+    /// The row the change writes, for the change tracker: by the key that the database generated,
+    /// once a save has committed it. `None` for an entity without a key.
     pub(crate) fn row(&self) -> Option<RowId> {
-        let row = self.row.clone()?;
-        match self.generated {
-            Some(position) => Some(row.with_key(position, self.generated_key()?)),
-            None => Some(row),
+        let mut row = self.row.clone()?;
+        if let Some((generated, key)) = self.generated.zip(self.generated_key()) {
+            row.replace_key(generated.temporary, key);
+        }
+        Some(row)
+    }
+
+    /// The temporary key of the row that the change inserts, with where the real one will be.
+    pub(crate) fn temporary_key(&self) -> Option<(i64, &KeySlot)> {
+        Some((self.generated?.temporary, self.returning_slot()?))
+    }
+
+    /// The temporary keys that wait for the real ones.
+    pub(crate) fn references(&self) -> &[Reference] {
+        &self.references
+    }
+
+    /// The temporary key that an insert has as the key of its own row, which another insert was
+    /// given before.
+    pub(crate) fn own_reference(&self) -> Option<&Reference> {
+        let (column, _) = self.returning.as_ref().filter(|_| self.is_insert())?;
+        self.references.iter().find(|reference| reference.column == *column)
+    }
+
+    /// Makes an insert with the temporary key `own` one that leaves the key to the database, which
+    /// `slot` receives.
+    pub(crate) fn wait_for(&mut self, own: &Reference, slot: KeySlot) {
+        self.columns.retain(|(column, _)| *column != own.column);
+        self.references.retain(|reference| reference.position != own.position);
+        self.returning = Some((own.column, slot));
+        self.generated = Some(GeneratedKey {
+            position: own.position,
+            temporary: own.number,
+        });
+    }
+
+    /// Keeps the temporary keys for which `needs_key` holds.
+    pub(crate) fn retain_references(&mut self, needs_key: impl FnMut(&mut Reference) -> bool) {
+        self.references.retain_mut(needs_key);
+    }
+
+    /// Puts the real key in place of each temporary one for which `find` has it.
+    pub(crate) fn put_keys(&mut self, find: impl Fn(&Reference) -> Option<i64>) {
+        for reference in std::mem::take(&mut self.references) {
+            match find(&reference) {
+                Some(key) => self.put_key(&reference, key),
+                None => self.references.push(reference),
+            }
+        }
+    }
+
+    fn put_key(&mut self, reference: &Reference, key: i64) {
+        let (temporary, key_value) = (Value::Int(reference.number), Value::Int(key));
+        for (column, value) in self.columns.iter_mut().chain(&mut self.conditions) {
+            if *column == reference.column && *value == temporary {
+                *value = key_value.clone();
+            }
+        }
+        if let Some(after) = &mut self.after
+            && after.values[reference.position] == temporary
+        {
+            Arc::make_mut(&mut after.values)[reference.position] = key_value;
+        }
+        if let Some(row) = &mut self.row {
+            row.replace_key(reference.number, key);
+        }
+        if let Some(ties) = &mut self.ties {
+            Arc::make_mut(ties).replace_key(reference.number, key);
         }
     }
 
@@ -285,10 +442,8 @@ impl Change {
     /// them.
     pub(crate) fn after(&self, known: Option<&KnownRow>) -> Option<KnownRow> {
         let mut after = self.after.clone()?;
-        if let Some((position, key)) = self.generated.zip(self.generated_key()) {
-            let mut values = after.values.to_vec();
-            values[position] = Value::Int(key);
-            after.values = values.into();
+        if let Some((generated, key)) = self.generated.zip(self.generated_key()) {
+            Arc::make_mut(&mut after.values)[generated.position] = Value::Int(key);
         }
         if let (Kind::Update, Some(row), Some(known)) = (self.kind, &self.row, known) {
             let is_written = |position: usize| self.columns.iter().any(|(name, _)| *name == row.column(position));
@@ -297,9 +452,9 @@ impl Change {
         Some(after)
     }
 
-    /// The key the database generated for an insert, once it did.
+    /// The key the database generated for an insert, once a save has committed it.
     fn generated_key(&self) -> Option<i64> {
-        self.returning_slot()?.get().copied()
+        self.returning_slot()?.get()
     }
 
     /// The new row version, for an update of an entity with one.
@@ -384,6 +539,11 @@ fn is_written<E: EntityValues>(position: usize) -> bool {
     Some(position) != E::ROW_VERSION && !E::KEY.contains(&position)
 }
 
+/// Whether an update or delete of an entity finds its row by the column at `position`.
+fn is_condition<E: EntityValues>(position: usize) -> bool {
+    E::KEY.contains(&position) || E::CONCURRENCY_TOKENS.contains(&position)
+}
+
 /// The key, then the concurrency tokens, with their `original` values.
 fn conditions<E: EntityValues>(original: &[Value]) -> Vec<(&'static str, Value)> {
     let tokens = E::CONCURRENCY_TOKENS.iter().filter(|position| !E::KEY.contains(position));
@@ -403,15 +563,62 @@ fn conditions<E: EntityValues>(original: &[Value]) -> Vec<(&'static str, Value)>
 /// ```
 pub struct Added<E> {
     key: Option<KeySlot>,
+    /// The key in the insert: that of the entity, or the temporary one if something puts the real
+    /// one in its place.
+    queued: Option<i64>,
+    references: Keys,
     _entity: PhantomData<fn() -> E>,
 }
 
+/// A type of key that has temporary ones, which [`temporary_key`](Added::temporary_key) returns: an
+/// integer of 32 or 64 bits. Implement it for a type of your own that is made of one, when its
+/// entity sets [`TEMPORARY_KEY`](EntityValues::TEMPORARY_KEY).
+#[diagnostic::on_unimplemented(
+    message = "a key of type `{Self}` has no temporary ones",
+    label = "only a key of 32 or 64 bits that the database generates has a temporary one"
+)]
+pub trait TemporaryKey: TryFrom<i64> {}
+
+impl TemporaryKey for i32 {}
+impl TemporaryKey for u32 {}
+impl TemporaryKey for i64 {}
+impl TemporaryKey for u64 {}
+
+/// The temporary keys that an entity has: the positions of their columns, and where the real ones
+/// will be.
+pub(crate) type Keys = Vec<(usize, KeySlot)>;
+
+/// Writes the real keys into `entity`, those that there are, and returns whether there was one.
+fn assign_keys<E: EntityValues>(entity: &mut E, keys: &Keys) -> bool {
+    let mut assigned = false;
+    for (position, key) in keys.iter().filter_map(|(position, slot)| Some((*position, slot.get()?))) {
+        if E::GENERATED.contains(&position) {
+            entity.set_generated_key(key);
+        } else {
+            entity.set_foreign_key(position, key);
+        }
+        assigned = true;
+    }
+    assigned
+}
+
 impl<E> Added<E> {
-    pub(crate) fn new(change: &Change) -> Self {
+    pub(crate) fn new(change: &Change, references: Keys) -> Self {
         Added {
             key: change.returning_slot().cloned(),
+            queued: change.queued_row().and_then(RowId::number),
+            references,
             _entity: PhantomData,
         }
+    }
+
+    /// For a source that only queues `change`, without a tracker that knows temporary keys.
+    pub(crate) fn untracked(change: &Change) -> Self {
+        let mut added = Self::new(change, Vec::new());
+        if change.temporary_key().is_some() {
+            added.queued = None;
+        }
+        added
     }
 }
 
@@ -425,11 +632,55 @@ impl<E: EntityValues> Added<E> {
     /// let id = added.key().expect("users have a generated key");
     /// ```
     pub fn key(&self) -> Option<i64> {
-        self.key.as_ref().and_then(|slot| slot.get().copied())
+        self.key.as_ref()?.get()
     }
 
-    /// Writes the generated key into `entity`, as Entity Framework does after `SaveChanges`.
-    /// It returns whether there was a key to write.
+    /// The key with which other entities refer to this one before the database has generated it,
+    /// so that one `save_changes` writes them all: the temporary value that Entity Framework gives
+    /// such a key, `Entry(blog).Property(b => b.Id).CurrentValue`, and passes on through the
+    /// navigations. `save_changes` puts the real key in its place in every foreign key to the table
+    /// that the entities declare, and [`assign_key`](Self::assign_key) does so in the entities.
+    ///
+    /// It also finds the entity itself: `update`, `remove`, `detach` and `add` take a copy with this
+    /// key, such as to correct the entity after a save that failed.
+    ///
+    /// It is a number far from the keys of a database, which only the context of the entity knows,
+    /// so a query does not find it. Once `save_changes` committed the entity, this returns the real
+    /// key, and the temporary one still stands for it until `discard_changes`. An entity that was
+    /// added with a key has that one. It does not compile for an entity whose key the database does
+    /// not generate, or whose key has less than 32 bits.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the table is one of a source of your own that only queues changes, since nothing
+    /// would put the real key in place of the temporary one.
+    ///
+    /// ```ignore
+    /// let blog = db.blog.add(&Blog { id: 0, url: "https://example.com".into() });
+    /// db.post.add(&Post { id: 0, blog_id: blog.temporary_key(), title: "First".into() });
+    /// db.post.add(&Post { id: 0, blog_id: blog.temporary_key(), title: "Second".into() });
+    /// assert_eq!(db.save_changes()?, 3);
+    /// ```
+    pub fn temporary_key(&self) -> E::Key
+    where
+        E::Key: TemporaryKey,
+    {
+        const {
+            assert!(
+                !E::GENERATED.is_empty() && temporary::is_first(E::TEMPORARY_KEY),
+                "only a key that the database generates has a temporary one, not one that is a foreign key"
+            );
+        }
+        let real = self.key.as_ref().and_then(|slot| slot.share());
+        let queued = self.queued.expect("the source of the table only queues changes, so it has no temporary keys");
+        let of_its_type = |key: i64| E::Key::try_from(key).ok();
+        let key = real.and_then(of_its_type).or_else(|| of_its_type(queued));
+        key.expect("`EntityValues::TEMPORARY_KEY` must be the one for the type of the key")
+    }
+
+    /// Writes the generated key into `entity`, as Entity Framework does after `SaveChanges`, and
+    /// the real keys into its foreign keys that have the temporary ones of other entities. It
+    /// returns whether there was a key to write.
     ///
     /// ```ignore
     /// let added = db.user.add(&finn);
@@ -437,12 +688,13 @@ impl<E: EntityValues> Added<E> {
     /// assert!(added.assign_key(&mut finn));
     /// ```
     pub fn assign_key(&self, entity: &mut E) -> bool {
+        let assigned = assign_keys(entity, &self.references);
         match self.key() {
             Some(key) => {
                 entity.set_generated_key(key);
                 true
             }
-            None => false,
+            None => assigned,
         }
     }
 }
@@ -464,13 +716,15 @@ impl<E> fmt::Debug for Added<E> {
 /// ```
 pub struct Updated<E> {
     version: Option<KeySlot>,
+    references: Keys,
     _entity: PhantomData<fn() -> E>,
 }
 
 impl<E> Updated<E> {
-    pub(crate) fn new(change: Option<&Change>) -> Self {
+    pub(crate) fn new(change: Option<&Change>, references: Keys) -> Self {
         Updated {
             version: change.and_then(Change::version_slot).cloned(),
+            references,
             _entity: PhantomData,
         }
     }
@@ -486,7 +740,23 @@ impl<E: EntityValues> Updated<E> {
     /// assert_eq!(updated.row_version(), Some(document.version + 1));
     /// ```
     pub fn row_version(&self) -> Option<i64> {
-        self.version.as_ref().and_then(|slot| slot.get().copied())
+        self.version.as_ref()?.get()
+    }
+
+    /// Writes the real keys into `entity` where it has the [`temporary_key`](Added::temporary_key)
+    /// of an added one, once `save_changes` committed that one. A context that tracks the entity
+    /// knows the real key already, so this only keeps `entity` itself up to date. It returns
+    /// whether there was a key to write.
+    ///
+    /// ```ignore
+    /// post.blog_id = blog.temporary_key();
+    /// let updated = db.post.update(&post);
+    /// conn.save_changes()?;
+    /// updated.assign_key(&mut post);
+    /// assert_eq!(Some(post.blog_id), blog.key());
+    /// ```
+    pub fn assign_key(&self, entity: &mut E) -> bool {
+        assign_keys(entity, &self.references)
     }
 
     /// Writes the new row version into `entity`. A context that tracks the entity already

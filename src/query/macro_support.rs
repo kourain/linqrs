@@ -4,8 +4,9 @@ use std::marker::PhantomData;
 
 use super::entity::HISTORY_TABLE;
 use super::expr::{BinaryOp, Function, LikeKind, Node};
-use super::{Column, Expr, FromValue, IntoExpr, Number, NumberType, QueryModel, Queryable, RawSql, Scalar, SqlValue, Value};
+use super::{Column, Expr, FromRow, FromValue, IntoExpr, Number, NumberType, QueryModel, Queryable, RawSql, RowReader, Scalar, SqlValue, Value};
 
+pub use super::entity::first_temporary_key;
 #[cfg(feature = "dbctx")]
 pub use super::schema::context_tables;
 
@@ -46,6 +47,13 @@ impl_refers_to!(F0 K0, F1 K1, F2 K2, F3 K3);
 /// Compiles when fields of type `F` can hold a key of type `K`, as `#[derive(Entity)]` checks each
 /// foreign key.
 pub const fn assert_refers_to<F: RefersTo<K>, K>() {}
+
+/// Sets the field of a foreign key to `key`, when it fits the type of the field.
+pub fn set_foreign_key<T: FromRow>(field: &mut T, key: i64) {
+    if let Ok(key) = T::from_row(&mut RowReader::new(vec![Value::Int(key)])) {
+        *field = key;
+    }
+}
 
 /// Panics for the number of an enum's variant that an integer column cannot hold. In a constant,
 /// as `#[derive(DbEnum)]` calls it, that is a compile error.

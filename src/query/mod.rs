@@ -64,6 +64,8 @@ mod schema;
 #[cfg(feature = "dbctx")]
 mod shared;
 #[cfg(feature = "dbctx")]
+mod temporary;
+#[cfg(feature = "dbctx")]
 mod tracker;
 #[cfg(feature = "sea-query")]
 mod sea;
@@ -84,7 +86,7 @@ pub use dialect::{Dialect, MySql, Postgres, Sqlite};
 #[cfg(feature = "sql")]
 pub use batch::{Batch, BatchItem};
 #[cfg(feature = "dbctx")]
-pub use change::{Added, Change, Updated};
+pub use change::{Added, Change, TemporaryKey, Updated};
 #[cfg(feature = "dbctx")]
 pub use dbctx::{AsyncContext, AsyncDatabase, BlockingContext, BlockingDatabase, ChangeQueue, DataSource, DbContext, OnModelCreating, Table};
 #[cfg(feature = "dbctx")]

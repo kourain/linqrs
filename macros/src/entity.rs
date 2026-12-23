@@ -108,6 +108,27 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         _ => Vec::new(),
     };
 
+    // `linqrs` knows the numbers, and which types are too small for them.
+    let temporary_key = generated.iter().map(|key| {
+        let ty = field_types[*key];
+        quote!(const TEMPORARY_KEY: i64 = ::linqrs::query::macro_support::first_temporary_key(<#ty>::BITS, <#ty>::MIN != 0);)
+    });
+
+    let mut referring = constraints.referring;
+    referring.sort_unstable();
+    referring.dedup();
+    let set_foreign_key = (!referring.is_empty()).then(|| {
+        let names = referring.iter().map(|position| field_names[*position]);
+        quote! {
+            fn set_foreign_key(&mut self, position: usize, key: i64) {
+                match position {
+                    #(#referring => ::linqrs::query::macro_support::set_foreign_key(&mut self.#names, key),)*
+                    _ => {}
+                }
+            }
+        }
+    });
+
     let row_version_position = match row_version {
         Some(position) => quote!(::core::option::Option::Some(#position)),
         None => quote!(::core::option::Option::None),
@@ -207,6 +228,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             type Key = #key_type;
             const KEY: &'static [usize] = &[#(#keys),*];
             const GENERATED: &'static [usize] = &[#(#generated),*];
+            #(#temporary_key)*
             const CONCURRENCY_TOKENS: &'static [usize] = &[#(#tokens),*];
             const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
             const COLUMN_TYPES: &'static [(&'static str, bool)] = &[#(#column_types),*];
@@ -217,6 +239,8 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
 
             #set_generated_key
+
+            #set_foreign_key
 
             #set_row_version
         }

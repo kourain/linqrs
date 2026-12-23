@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::tracker::{Tracker, TransactionEnd};
-use super::{Change, DataSource, EntityValues, Queryable, RawSql, Scalar, Snapshot, SqlRow, SqlRows, Unordered, Updated};
+use super::{Added, Change, DataSource, EntityValues, Queryable, RawSql, Scalar, Snapshot, SqlRow, SqlRows, Unordered, Updated, Value};
 
 mod sealed {
     pub trait Sealed {}
@@ -198,8 +198,8 @@ impl<C: SharedDriver> SharedConnection<C> {
         sql.query().with_source(self.clone())
     }
 
-    /// Queues `change` for the next `save_changes`. Tables call it from `add`, `update` and
-    /// `remove`.
+    /// Queues a `change` of your own for the next `save_changes`. The tables queue those of `add`,
+    /// `update` and `remove`.
     ///
     /// ```ignore
     /// conn.queue(Change::insert(&user));
@@ -231,8 +231,8 @@ impl<C: SharedDriver> SharedConnection<C> {
         !self.tracker().changes().is_empty()
     }
 
-    /// Drops the changes waiting for `save_changes` and forgets the tracked entities, like
-    /// `ChangeTracker.Clear()`.
+    /// Drops the changes waiting for `save_changes` and forgets the tracked entities and the
+    /// temporary keys, like `ChangeTracker.Clear()`.
     ///
     /// ```ignore
     /// conn.discard_changes();
@@ -254,9 +254,8 @@ impl<C: SharedDriver> SharedConnection<C> {
     }
 }
 
-/// The query that loads `entity` again, by its key.
-pub(crate) fn row_of<E: EntityValues>(entity: &E) -> Scalar<Option<E>, ()> {
-    let values = entity.values();
+/// The query that loads an entity with `values` again, by its key.
+pub(crate) fn row_of<E: EntityValues>(values: &[Value]) -> Scalar<Option<E>, ()> {
     E::query().with_key(E::KEY.iter().map(|&position| values[position].clone()).collect())
 }
 
@@ -292,6 +291,10 @@ impl<C: SharedDriver> DataSource for SharedConnection<C> {
 impl<C: SharedDriver> super::ChangeQueue for SharedConnection<C> {
     fn queue(&self, change: Change) {
         SharedConnection::queue(self, change);
+    }
+
+    fn queue_insert<E: EntityValues>(&self, entity: &E) -> Added<E> {
+        self.tracker().add(entity)
     }
 
     fn queue_update<E: EntityValues>(&self, entity: &E) -> Updated<E> {

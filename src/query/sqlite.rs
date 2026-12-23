@@ -153,7 +153,7 @@ impl ToSql for Param<'_> {
 #[cfg(feature = "dbctx")]
 mod shared {
     use std::path::Path;
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Mutex, MutexGuard};
 
     use rusqlite::{Connection, ErrorCode, Transaction};
 
@@ -273,27 +273,26 @@ mod shared {
         pub fn save_changes(&self) -> Result<usize, QueryError> {
             let connection = self.lock();
             let mut save = self.tracker().start_save();
-            if save.changes.is_empty() {
+            if save.len() == 0 {
                 return Ok(0);
             }
-            let mut returned = Vec::new();
             let mut conflict = None;
             let written = scoped(&connection, &Scope::SAVE, || {
-                save.changes.iter().enumerate().try_fold(0, |written, (position, change)| {
-                    let query = change.to_sql(&Sqlite);
-                    let changed = match change.returning_slot() {
-                        Some(slot) => {
-                            let rows = fetch(&connection, &query)?;
-                            if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
-                                returned.push((Arc::clone(slot), *key));
-                            }
-                            rows.len()
+                (0..save.len()).try_fold(0, |written, position| {
+                    let change = save.change(position)?;
+                    let (query, needs_row) = (change.to_sql(&Sqlite), change.needs_row());
+                    let changed = if change.returning_slot().is_some() {
+                        let rows = fetch(&connection, &query)?;
+                        if let Some(Value::Int(value)) = rows.first().and_then(|row| row.first()) {
+                            save.record(position, *value);
                         }
-                        None => rows(execute(&connection, &query)?),
+                        rows.len()
+                    } else {
+                        rows(execute(&connection, &query)?)
                     };
-                    if changed == 0 && change.needs_row() {
+                    if changed == 0 && needs_row {
                         conflict = Some(position);
-                        return Err(QueryError::RowNotFound { sql: query.sql });
+                        return Err(save.not_found(position));
                     }
                     Ok(written + changed)
                 })
@@ -301,7 +300,6 @@ mod shared {
             let mut tracker = self.tracker();
             match written {
                 Ok(written) => {
-                    save.returned = returned;
                     tracker.finish_save(save);
                     Ok(written)
                 }
@@ -518,7 +516,8 @@ mod shared {
         fn reload_blocking<E: EntityValues + FromRow>(&self, entity: &mut E) -> Result<bool, QueryError> {
             // The connection stays locked, so that no save writes the row before it is tracked.
             let connection = self.lock();
-            let loaded = row_of(entity).execute_on(&*connection)?;
+            let (values, _) = self.tracker().values_of(entity);
+            let loaded = row_of(&values).execute_on(&*connection)?;
             Ok(self.tracker().reload(entity, loaded))
         }
 

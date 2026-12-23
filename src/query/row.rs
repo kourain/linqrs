@@ -34,6 +34,17 @@ pub enum QueryError {
         /// The statement that changed no row.
         sql: String,
     },
+    /// A change of `save_changes` has a temporary key that no real one can replace, as Entity
+    /// Framework refuses to save a temporary value. No change was written.
+    TemporaryKey {
+        /// The table that the change writes to.
+        table: &'static str,
+        /// The column with the temporary key.
+        column: &'static str,
+        /// The table of the added row that has the key, when the column is no foreign key to it.
+        /// `None` when no change adds a row with the key before.
+        key_of: Option<&'static str>,
+    },
     /// `execute_update` was given no column to set, which setters written with `if` can do.
     /// Nothing was run.
     NothingToUpdate,
@@ -71,6 +82,15 @@ impl fmt::Display for QueryError {
             QueryError::Conversion { column, expected, found } => write!(f, "column {column}: cannot read {found:?} as `{expected}`"),
             QueryError::MissingColumn { column } => write!(f, "the row has no column {column}"),
             QueryError::RowNotFound { sql } => write!(f, "no row was changed by `{sql}`"),
+            QueryError::TemporaryKey { table, column, key_of: Some(other) } => {
+                write!(
+                    f,
+                    "`{table}.{column}` has the temporary key of a new row of `{other}`, but it is no foreign key to it, which `#[entity(foreign_key = ...)]` declares"
+                )
+            }
+            QueryError::TemporaryKey { table, column, key_of: None } => {
+                write!(f, "`{table}.{column}` has the temporary key of a row that no change adds before it")
+            }
             QueryError::NothingToUpdate => f.write_str("execute_update sets no column"),
             QueryError::Migration { id, source } => write!(f, "migration `{id}` failed: {source}"),
             QueryError::Database(error) => write!(f, "database error: {error}"),

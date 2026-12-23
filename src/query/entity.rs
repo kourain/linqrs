@@ -134,6 +134,15 @@ pub trait EntityValues: Entity {
     /// them out of the `INSERT` when they are `0`.
     const GENERATED: &'static [usize];
 
+    /// Where the temporary keys of the entity begin, the numbers that stand for a generated key
+    /// until the database has made it, or `0` when it has none. `#[derive(Entity)]` sets it for a
+    /// generated key of 32 or 64 bits. An entity written by hand sets the one for the type of its
+    /// key, since `save_changes` knows only these: `i64::MIN + 1000` for an `i64`,
+    /// `i64::MAX - 1000` for a `u64`, `i32::MIN as i64 + 1000` for an `i32` and
+    /// `u32::MAX as i64 - 1000` for a `u32`. They are as far from the keys of a database as those
+    /// of Entity Framework.
+    const TEMPORARY_KEY: i64 = 0;
+
     /// The positions of the columns that `update` and `remove` check against the value the
     /// entity was loaded with, so that a row another user changed meanwhile is not
     /// overwritten, like `[ConcurrencyCheck]`: the fields marked
@@ -194,6 +203,18 @@ pub trait EntityValues: Entity {
         let _ = key;
     }
 
+    /// Sets the foreign key in the column at `position` to `key`, the one that the database
+    /// generated for the row to which it refers. It does nothing for a column that is no foreign
+    /// key, or when `key` does not fit the type of the field.
+    ///
+    /// ```ignore
+    /// post.set_foreign_key(1, 6);
+    /// assert_eq!(post.blog_id, 6);
+    /// ```
+    fn set_foreign_key(&mut self, position: usize, key: i64) {
+        let _ = (position, key);
+    }
+
     /// Sets the row version to `version`, the value the database gave it. It does nothing for
     /// an entity without a [`ROW_VERSION`](Self::ROW_VERSION).
     ///
@@ -203,6 +224,20 @@ pub trait EntityValues: Entity {
     /// ```
     fn set_row_version(&mut self, version: i64) {
         let _ = version;
+    }
+}
+
+/// The first temporary key of a type of `bits` bits, or `0` for one that is too small to have them.
+/// They begin near the lowest number of a signed type and near the highest one of an unsigned type:
+/// a program may give the outermost ones a meaning of their own.
+pub const fn first_temporary_key(bits: u32, is_signed: bool) -> i64 {
+    match (bits, is_signed) {
+        (32, true) => i32::MIN as i64 + 1000,
+        (32, false) => u32::MAX as i64 - 1000,
+        (64, true) => i64::MIN + 1000,
+        // No column can have a `u64` above `i64::MAX`.
+        (64, false) => i64::MAX - 1000,
+        _ => 0,
     }
 }
 

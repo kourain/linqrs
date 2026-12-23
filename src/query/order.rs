@@ -17,7 +17,7 @@ use super::tracker::RowId;
 use super::{Change, DeleteBehavior, EntityValues, Value};
 
 /// What ties a change to others of the same save.
-#[derive(Debug, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Ties {
     /// The rows to which it makes its row refer.
     refers_to: Vec<RowId>,
@@ -31,7 +31,7 @@ pub(crate) struct Ties {
 }
 
 /// The values of a row in the columns of a unique index.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct UniqueValue {
     row: RowId,
     /// The position of the index among those of the entity.
@@ -83,15 +83,22 @@ impl Ties {
         }
         (ties != Ties::default()).then(|| Arc::new(ties))
     }
+
+    /// Puts the real `key` of a row in place of its `temporary` one.
+    pub(crate) fn replace_key(&mut self, temporary: i64, key: i64) {
+        let values = self.gives_up.iter_mut().chain(self.takes.iter_mut().map(|(value, _)| value));
+        let rows = self.refers_to.iter_mut().chain(&mut self.referred_to).chain(values.map(|value| &mut value.row));
+        rows.for_each(|row| row.replace_key(temporary, key));
+    }
 }
 
-/// The changes of the queue in the order in which a save writes them.
+/// The changes of the queue in the order in which a save writes them, without their ties.
 pub(crate) fn in_write_order(changes: &[Change]) -> Vec<Change> {
     if changes.iter().all(|change| change.ties().is_none()) {
         return changes.to_vec();
     }
     let mut unwritten = Unwritten::of(changes);
-    std::iter::from_fn(|| unwritten.write_next()).cloned().collect()
+    std::iter::from_fn(|| unwritten.write_next()).map(Change::untied).collect()
 }
 
 /// How many others a change waits for.

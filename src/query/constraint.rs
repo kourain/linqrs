@@ -125,6 +125,10 @@ pub(crate) struct Principal {
     pub(crate) table: &'static str,
     pub(crate) columns: &'static [&'static str],
     pub(crate) key: &'static [usize],
+    /// The positions of the columns that the database generates.
+    pub(crate) generated: &'static [usize],
+    /// Its own foreign keys, one of which may refer to the table with this one in turn.
+    pub(crate) foreign_keys: fn() -> &'static [ForeignKey],
     /// Its table, which may refer to the table with the foreign key in turn.
     #[cfg(feature = "dbctx")]
     pub(crate) schema: fn() -> TableSchema,
@@ -143,6 +147,8 @@ impl ForeignKey {
                 table: P::TABLE,
                 columns: P::COLUMNS,
                 key: P::KEY,
+                generated: P::GENERATED,
+                foreign_keys: || P::FOREIGN_KEYS,
                 #[cfg(feature = "dbctx")]
                 schema: TableSchema::of::<P>,
             },

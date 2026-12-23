@@ -309,8 +309,11 @@ mod tests {
     fn a_key_in_a_foreign_key_is_not_generated() {
         let generated = |input: DeriveInput| {
             let expanded = expand(&input).unwrap().to_string();
-            assert!(expanded.contains("const GENERATED : & 'static [usize] = & [] ;") || expanded.contains("const GENERATED : & 'static [usize] = & [0usize] ;"), "{expanded}");
-            expanded.contains("& [0usize] ; const CONCURRENCY_TOKENS")
+            let is_generated = expanded.contains("const GENERATED : & 'static [usize] = & [0usize] ;");
+            assert!(is_generated || expanded.contains("const GENERATED : & 'static [usize] = & [] ;"), "{expanded}");
+            // Only such a key has temporary ones.
+            assert_eq!(expanded.contains("const TEMPORARY_KEY"), is_generated, "{expanded}");
+            is_generated
         };
         assert!(generated(parse_quote!(struct Blog { id: i64 })));
         assert!(generated(parse_quote!(struct Post { id: i64, #[entity(foreign_key = Blog)] blog_id: i64 })));

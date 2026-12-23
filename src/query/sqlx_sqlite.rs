@@ -140,7 +140,6 @@ fn value(row: &SqliteRow, column: usize) -> Result<Value, sqlx::Error> {
 mod shared {
     use std::ops::{Deref, DerefMut};
     use std::str::FromStr;
-    use std::sync::Arc;
 
     use sqlx::pool::PoolConnection;
     use sqlx::sqlite::SqliteConnectOptions;
@@ -399,7 +398,7 @@ mod shared {
         pub async fn save_changes_async(&self) -> Result<usize, QueryError> {
             let mut connection = self.lock().await?;
             let mut save = self.tracker().start_save();
-            if save.changes.is_empty() {
+            if save.len() == 0 {
                 return Ok(0);
             }
             // Cancelled while it writes, the save is rolled back and its changes stay queued.
@@ -407,21 +406,28 @@ mod shared {
             run(&mut connection, Scope::SAVE.begin).await?;
             let mut written = 0;
             let mut failure = None;
-            let mut returned = Vec::new();
-            for (position, change) in save.changes.iter().enumerate() {
-                let query = change.to_sql(&Sqlite);
-                let result = match change.returning_slot() {
-                    Some(slot) => fetch_on(&mut connection, query).await.map(|rows| {
-                        if let Some(Value::Int(key)) = rows.first().and_then(|row| row.first()) {
-                            returned.push((Arc::clone(slot), *key));
+            for position in 0..save.len() {
+                let change = match save.change(position) {
+                    Ok(change) => change,
+                    Err(error) => {
+                        failure = Some((error, None));
+                        break;
+                    }
+                };
+                let (query, needs_row) = (change.to_sql(&Sqlite), change.needs_row());
+                let result = if change.returning_slot().is_some() {
+                    fetch_on(&mut connection, query).await.map(|rows| {
+                        if let Some(Value::Int(value)) = rows.first().and_then(|row| row.first()) {
+                            save.record(position, *value);
                         }
                         rows.len()
-                    }),
-                    None => execute_on(&mut connection, query).await.map(rows),
+                    })
+                } else {
+                    execute_on(&mut connection, query).await.map(rows)
                 };
                 match result {
-                    Ok(0) if change.needs_row() => {
-                        failure = Some((QueryError::RowNotFound { sql: change.to_sql(&Sqlite).sql }, Some(position)));
+                    Ok(0) if needs_row => {
+                        failure = Some((save.not_found(position), Some(position)));
                         break;
                     }
                     Ok(changed) => written += changed,
@@ -437,7 +443,6 @@ mod shared {
                 self.tracker().fail_save(save, conflict);
                 return failed;
             }
-            save.returned = returned;
             cleanup.disarm();
             self.tracker().start_commit(save);
             self.commit_save(&mut connection, false).await?;
@@ -675,7 +680,8 @@ mod shared {
         async fn reload_async<E: EntityValues + FromRow>(&self, entity: &mut E) -> Result<bool, QueryError> {
             // The connection stays locked, so that no save writes the row before it is tracked.
             let mut connection = self.lock().await?;
-            let loaded = row_of(entity).execute_on_async(&mut *connection).await?;
+            let (values, _) = self.tracker().values_of(entity);
+            let loaded = row_of(&values).execute_on_async(&mut *connection).await?;
             Ok(self.tracker().reload(entity, loaded))
         }
 

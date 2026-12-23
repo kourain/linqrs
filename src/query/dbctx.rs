@@ -436,12 +436,21 @@ pub trait ChangeQueue: DataSource {
     /// ```
     fn queue(&self, change: Change);
 
+    /// Queues an insert of `entity`.
+    #[doc(hidden)]
+    fn queue_insert<E: EntityValues>(&self, entity: &E) -> Added<E> {
+        let change = Change::insert(entity);
+        let added = Added::untracked(&change);
+        self.queue(change);
+        added
+    }
+
     /// Queues an update of the row of `entity`: every column, or only those that changed for a
     /// source that tracks its entities.
     #[doc(hidden)]
     fn queue_update<E: EntityValues>(&self, entity: &E) -> Updated<E> {
         let change = Change::update(entity);
-        let updated = Updated::new(Some(&change));
+        let updated = Updated::new(Some(&change), Vec::new());
         self.queue(change);
         updated
     }
@@ -467,7 +476,11 @@ where
 {
     /// Queues an insert of `entity` for `save_changes`, like `DbSet.Add`. A generated key
     /// that is `0` is left out, so that the database chooses it, and the returned [`Added`]
-    /// receives that key once `save_changes` commits.
+    /// receives that key once `save_changes` commits. Its [`temporary_key`](Added::temporary_key)
+    /// stands for it until then, for the foreign keys of other entities.
+    ///
+    /// An entity that has the temporary key of one that waits to be added is the same one, so it
+    /// takes its place.
     ///
     /// ```ignore
     /// let mut eve = User { id: 0, name: "Eve".into(), age: 25, email: None };
@@ -476,10 +489,7 @@ where
     /// added.assign_key(&mut eve);
     /// ```
     pub fn add(&self, entity: &E) -> Added<E> {
-        let change = Change::insert(entity);
-        let added = Added::new(&change);
-        self.source().queue(change);
-        added
+        self.source().queue_insert(entity)
     }
 
     /// Queues an insert of every entity, like `DbSet.AddRange`, and returns their [`Added`]
@@ -556,9 +566,9 @@ where
 
     /// Stops tracking `entity` and drops its changes that wait for `save_changes`, like
     /// `Entry(entity).State = EntityState.Detached`. The other entities keep theirs, where
-    /// `discard_changes` drops all. The entity is found by its key, so not one that was added and
-    /// whose key the database has yet to generate. It does not compile for an entity without a
-    /// key.
+    /// `discard_changes` drops all. The entity is found by its key, or by its
+    /// [`temporary_key`](Added::temporary_key) when the database has yet to generate that. It does
+    /// not compile for an entity without a key.
     ///
     /// ```ignore
     /// db.user.update(&user);
