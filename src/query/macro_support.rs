@@ -6,6 +6,9 @@ use super::entity::HISTORY_TABLE;
 use super::expr::{BinaryOp, Function, LikeKind, Node};
 use super::{Column, Expr, FromValue, IntoExpr, Number, NumberType, QueryModel, Queryable, RawSql, Scalar, SqlValue, Value};
 
+#[cfg(feature = "dbctx")]
+pub use super::schema::context_tables;
+
 /// Panics for the name of the history, which no entity can take. In a constant, as
 /// `#[derive(Entity)]` calls it, that is a compile error. Names have no case in SQLite.
 pub const fn check_table_name(name: &str) {
@@ -14,6 +17,35 @@ pub const fn check_table_name(name: &str) {
         "this table name is reserved for the history of the migrations, which `applied_migrations` returns"
     );
 }
+
+/// The type of a field that can hold a key of type `K`: the same type, or an `Option` of it.
+#[diagnostic::on_unimplemented(
+    message = "a foreign key of type `{Self}` cannot hold the key `{K}`",
+    label = "the key it refers to is `{K}`",
+    note = "a foreign key has the type of the key that it refers to, or an `Option` of it; `foreign_key(...)` on the struct lists the fields for a key of several"
+)]
+pub trait RefersTo<K> {}
+
+impl<K> RefersTo<K> for K {}
+
+impl<K> RefersTo<K> for Option<K> {}
+
+/// The fields of a foreign key to a key of several fields, as a tuple.
+pub struct Fields<T>(PhantomData<T>);
+
+macro_rules! impl_refers_to {
+    ($($field:ident $key:ident),+) => {
+        impl<$($field: RefersTo<$key>, $key),+> RefersTo<($($key,)+)> for Fields<($($field,)+)> {}
+    };
+}
+
+impl_refers_to!(F0 K0, F1 K1);
+impl_refers_to!(F0 K0, F1 K1, F2 K2);
+impl_refers_to!(F0 K0, F1 K1, F2 K2, F3 K3);
+
+/// Compiles when fields of type `F` can hold a key of type `K`, as `#[derive(Entity)]` checks each
+/// foreign key.
+pub const fn assert_refers_to<F: RefersTo<K>, K>() {}
 
 /// Panics for the number of an enum's variant that an integer column cannot hold. In a constant,
 /// as `#[derive(DbEnum)]` calls it, that is a compile error.

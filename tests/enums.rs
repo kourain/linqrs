@@ -182,7 +182,7 @@ fn a_column_is_an_integer_or_a_text() {
     // The database generates integer keys, but no enum.
     assert_eq!(
         TableSchema::of::<Rule>().create_sql(),
-        r#"CREATE TABLE IF NOT EXISTS "rules" ("priority" TEXT NOT NULL, "hours" INTEGER NOT NULL, "state" INTEGER NOT NULL, CONSTRAINT "PK_rules" PRIMARY KEY ("priority"))"#
+        r#"CREATE TABLE IF NOT EXISTS "rules" ("priority" TEXT NOT NULL CONSTRAINT "PK_rules" PRIMARY KEY, "hours" INTEGER NOT NULL, "state" INTEGER NOT NULL)"#
     );
     let db = open();
     let stored = "SELECT typeof(status) || ' ' || status || ', ' || typeof(priority) || ' ' || priority || ', ' || typeof(requested) FROM tickets WHERE id = ";

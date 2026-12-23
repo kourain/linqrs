@@ -3,6 +3,8 @@
 use sqlx::sqlite::{SqliteArguments, SqliteRow};
 use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool, TypeInfo, ValueRef};
 
+#[cfg(feature = "dbctx")]
+use super::TableSchema;
 use super::sqlite_functions::{define_functions_async, is_one_write, total_changes};
 use super::execute::next_item;
 use super::{AsyncExecutor, AsyncStreamExecutor, QueryError, Sqlite, SqlQuery, Value};
@@ -25,11 +27,10 @@ impl AsyncExecutor for &SqlitePool {
     }
 
     #[cfg(feature = "dbctx")]
-    async fn prepare_database(self) -> Result<(), QueryError> {
-        // It may wait in a transaction, which needs one connection that is closed when this is
-        // cancelled.
+    async fn create_tables(self, tables: Vec<TableSchema>) -> Result<bool, QueryError> {
+        // The transaction needs one connection, which is closed when this is cancelled.
         let connection = super::SharedConnection::acquire(self).await?;
-        (&connection).prepare_database().await
+        (&connection).create_tables(tables).await
     }
 }
 
@@ -150,11 +151,11 @@ mod shared {
     use crate::query::dbctx::run_non_query;
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
-    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, find_table, plain};
     use crate::query::shared::{Scope, Sealed, row_of};
     use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{AsyncContext, AsyncDatabase, AsyncExecutor, AsyncStreamExecutor, Batch, EntityValues, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
+    use crate::query::{AsyncContext, AsyncDatabase, AsyncExecutor, AsyncStreamExecutor, Batch, EntityValues, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, TableSchema, Value};
 
     /// A connection of its own, or one borrowed from a pool and given back when the last
     /// clone of the [`SharedConnection`] is dropped.
@@ -531,9 +532,10 @@ mod shared {
     }
 
     /// Changes the schema in a transaction, or in a savepoint of the one that is open, and
-    /// returns whether there was anything to change. The first migration creates the database.
+    /// returns whether there was anything to change. The first table and the first migration create
+    /// the database.
     async fn change_schema(shared: &SharedConnection<SqliteConnection>, connection: &mut SqliteConnection, change: &SchemaChange<'_>) -> Result<bool, QueryError> {
-        if matches!(change, SchemaChange::Migrate(_)) {
+        if !matches!(change, SchemaChange::DropAll) {
             use_wal(shared, connection).await?;
         }
         let nested = in_transaction(connection).await?;
@@ -549,6 +551,7 @@ mod shared {
         }
         run(connection, scope.begin).await?;
         let changed = match change {
+            SchemaChange::Create(tables) => create_missing(connection, tables).await,
             SchemaChange::Migrate(migration) => run_migration(connection, migration, unchecked).await,
             SchemaChange::DropAll => drop_all(connection).await,
         };
@@ -558,6 +561,22 @@ mod shared {
         }
         cleanup.disarm();
         changed
+    }
+
+    /// Creates those of `tables` that do not exist in the transaction that is open, and returns
+    /// whether there was one: another process may have created them meanwhile.
+    async fn create_missing(connection: &mut SqliteConnection, tables: &[TableSchema]) -> Result<bool, QueryError> {
+        let mut created = false;
+        for table in tables {
+            if fetch_on(connection, find_table(table.name())).await?.is_empty() {
+                for sql in table.statements() {
+                    // The names are quoted, and the entity vouches for its filters.
+                    sqlx::raw_sql(AssertSqlSafe(sql.to_owned())).execute(&mut *connection).await.map_err(QueryError::database)?;
+                }
+                created = true;
+            }
+        }
+        Ok(created)
     }
 
     /// Runs `migration` in the transaction that is open, and returns whether it did: another
@@ -694,9 +713,15 @@ mod shared {
             execute_on(&mut connection, query).await
         }
 
-        async fn prepare_database(self) -> Result<(), QueryError> {
+        async fn create_tables(self, tables: Vec<TableSchema>) -> Result<bool, QueryError> {
             let mut connection = self.lock().await?;
-            use_wal(self, &mut connection).await
+            for table in &tables {
+                // With every table there, it writes nothing, so that it does not wait for a writer.
+                if fetch_on(&mut connection, find_table(table.name())).await?.is_empty() {
+                    return change_schema(self, &mut connection, &SchemaChange::Create(&tables)).await;
+                }
+            }
+            Ok(false)
         }
     }
 

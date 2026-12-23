@@ -1,4 +1,4 @@
-use super::Queryable;
+use super::{ForeignKey, Index, Queryable};
 
 /// The table that records the applied migrations, like `__EFMigrationsHistory`. Databases hold
 /// it under this name, so it must never change: `migrate` would find no history in them and run
@@ -130,8 +130,8 @@ pub trait EntityValues: Entity {
     const KEY: &'static [usize];
 
     /// The positions of the columns that the database generates when the value is `0`: an
-    /// integer key that is the only key, as in Entity Framework. `add` leaves them out of
-    /// the `INSERT` when they are `0`.
+    /// integer key that is the only key and no foreign key, as in Entity Framework. `add` leaves
+    /// them out of the `INSERT` when they are `0`.
     const GENERATED: &'static [usize];
 
     /// The positions of the columns that `update` and `remove` check against the value the
@@ -149,6 +149,14 @@ pub trait EntityValues: Entity {
     /// [`SQL_TYPE`](super::FromValue::SQL_TYPE) of the field's type, or the type that
     /// `#[entity(sql_type = "...")]` sets, and nullable for an `Option`.
     const COLUMN_TYPES: &'static [(&'static str, bool)] = &[];
+
+    /// The indexes of the table, for `ensure_created`, like `[Index]`: those of
+    /// `#[entity(index)]` and `#[entity(unique)]`.
+    const INDEXES: &'static [Index] = &[];
+
+    /// The foreign keys of the table, for `ensure_created`, like `[ForeignKey]`: those of
+    /// `#[entity(foreign_key = ...)]`.
+    const FOREIGN_KEYS: &'static [ForeignKey] = &[];
 
     /// The value of every column, in the order of [`COLUMNS`](Entity::COLUMNS).
     ///

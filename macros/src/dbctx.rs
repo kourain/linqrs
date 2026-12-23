@@ -151,7 +151,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
 
             fn tables() -> ::std::vec::Vec<::linqrs::query::TableSchema> {
-                ::std::vec![#(::linqrs::query::TableSchema::of::<#entities>()),*]
+                ::linqrs::query::macro_support::context_tables(::std::vec![#(::linqrs::query::TableSchema::of::<#entities>()),*])
             }
         }
     })

@@ -6,20 +6,31 @@
 
 use super::entity::HISTORY_TABLE;
 use super::macro_support::check_table_name;
-use super::{Dialect, EntityValues, QueryError, SqlQuery, Sqlite, Value};
+use super::{DeleteBehavior, Dialect, EntityValues, ForeignKey, Index, QueryError, SqlQuery, Sqlite, Value};
 
-/// The table of an entity, for `ensure_created`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The table of an entity with its indexes and foreign keys, for `ensure_created`.
+#[derive(Debug, Clone)]
 pub struct TableSchema {
     name: &'static str,
     create: String,
+    indexes: Vec<String>,
+    foreign_keys: &'static [ForeignKey],
 }
 
+/// Two tables are equal when the statements that create them are.
+impl PartialEq for TableSchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.statements() == other.statements()
+    }
+}
+
+impl Eq for TableSchema {}
+
 impl TableSchema {
-    /// The table of `E`, with the SQLite statement that creates it as Entity Framework
-    /// creates it: a single generated integer key is `INTEGER PRIMARY KEY AUTOINCREMENT`,
-    /// another key a `PRIMARY KEY` constraint, and a column that is not an `Option` is
-    /// `NOT NULL`.
+    /// The table of `E`, with the SQLite statements that create it as Entity Framework creates
+    /// it: a single generated integer key is `INTEGER PRIMARY KEY AUTOINCREMENT`, another key a
+    /// `PRIMARY KEY` constraint, a column that is not an `Option` is `NOT NULL`, and a foreign key
+    /// has a constraint and an index.
     ///
     /// ```no_run
     /// # use linqrs::query;
@@ -37,34 +48,34 @@ impl TableSchema {
     pub fn of<E: EntityValues>() -> Self {
         // For an entity written by hand: the derive has checked its own.
         const { check_table_name(E::TABLE) };
-        let quote = |name: &str| Sqlite.quote_identifier(name);
-        let primary_key = quote(&format!("PK_{}", E::TABLE));
-        let mut columns: Vec<String> = E::COLUMNS
-            .iter()
-            .enumerate()
-            .map(|(position, name)| {
-                let (sql_type, nullable) = E::COLUMN_TYPES.get(position).copied().unwrap_or(("", true));
-                let mut column = quote(name);
-                if !sql_type.is_empty() {
-                    column.push(' ');
-                    column.push_str(sql_type);
-                }
-                if !nullable {
-                    column.push_str(" NOT NULL");
-                }
-                if E::GENERATED == [position] {
-                    column.push_str(&format!(" CONSTRAINT {primary_key} PRIMARY KEY AUTOINCREMENT"));
-                }
-                column
-            })
-            .collect();
-        if !E::KEY.is_empty() && E::GENERATED.is_empty() {
-            let key: Vec<String> = E::KEY.iter().map(|&position| quote(E::COLUMNS[position])).collect();
-            columns.push(format!("CONSTRAINT {primary_key} PRIMARY KEY ({})", key.join(", ")));
-        }
+        let primary_key = format!("CONSTRAINT {} PRIMARY KEY", quote(&format!("PK_{}", E::TABLE)));
+        let columns = E::COLUMNS.iter().enumerate().map(|(position, name)| {
+            let (sql_type, nullable) = column_type::<E>(position);
+            let mut column = quote(name);
+            if !sql_type.is_empty() {
+                column.push(' ');
+                column.push_str(sql_type);
+            }
+            if !nullable {
+                column.push_str(" NOT NULL");
+            }
+            if E::KEY == [position] {
+                column.push(' ');
+                column.push_str(&primary_key);
+            }
+            if E::GENERATED == [position] {
+                column.push_str(" AUTOINCREMENT");
+            }
+            column
+        });
+        let key = (E::KEY.len() > 1).then(|| format!("{primary_key} ({})", quoted(E::COLUMNS, E::KEY)));
+        let foreign_keys = E::FOREIGN_KEYS.iter().map(foreign_key::<E>);
+        let parts: Vec<String> = columns.chain(key).chain(foreign_keys).collect();
         TableSchema {
             name: E::TABLE,
-            create: format!("CREATE TABLE IF NOT EXISTS {} ({})", quote(E::TABLE), columns.join(", ")),
+            create: format!("CREATE TABLE IF NOT EXISTS {} ({})", quote(E::TABLE), parts.join(", ")),
+            indexes: indexes::<E>().iter().map(create_index::<E>).collect(),
+            foreign_keys: E::FOREIGN_KEYS,
         }
     }
 
@@ -86,7 +97,24 @@ impl TableSchema {
         &self.create
     }
 
-    /// The statement that drops the table when it exists.
+    /// The statements that create the indexes of the table, once it is created: those the entity
+    /// declares, and one for each foreign key that no other index begins with, as in Entity
+    /// Framework.
+    ///
+    /// ```ignore
+    /// let statements = TableSchema::of::<Post>().index_sql();
+    /// ```
+    pub fn index_sql(&self) -> &[String] {
+        &self.indexes
+    }
+
+    /// The statements that create the table and then its indexes.
+    pub(crate) fn statements(&self) -> Vec<&str> {
+        std::iter::once(&self.create).chain(&self.indexes).map(String::as_str).collect()
+    }
+
+    /// The statement that drops the table when it exists. Its indexes go with it, and SQLite first
+    /// deletes its rows, so drop a table before those that its foreign keys refer to.
     ///
     /// ```no_run
     /// # use linqrs::query;
@@ -99,8 +127,125 @@ impl TableSchema {
     /// assert_eq!(TableSchema::of::<User>().drop_sql(), r#"DROP TABLE IF EXISTS "users""#);
     /// ```
     pub fn drop_sql(&self) -> String {
-        format!("DROP TABLE IF EXISTS {}", Sqlite.quote_identifier(self.name))
+        format!("DROP TABLE IF EXISTS {}", quote(self.name))
     }
+}
+
+fn quote(name: &str) -> String {
+    Sqlite.quote_identifier(name)
+}
+
+/// The names of the columns at `positions`, quoted, with commas.
+fn quoted(columns: &[&str], positions: &[usize]) -> String {
+    let names: Vec<String> = positions.iter().map(|&position| quote(columns[position])).collect();
+    names.join(", ")
+}
+
+/// The names of the columns at `positions`, as they are part of a default name.
+fn joined(columns: &[&str], positions: &[usize]) -> String {
+    let names: Vec<&str> = positions.iter().map(|&position| columns[position]).collect();
+    names.join("_")
+}
+
+/// The type of the column at `position` and whether it can be `NULL`.
+fn column_type<E: EntityValues>(position: usize) -> (&'static str, bool) {
+    E::COLUMN_TYPES.get(position).copied().unwrap_or(("", true))
+}
+
+/// The constraint of a foreign key.
+fn foreign_key<E: EntityValues>(key: &ForeignKey) -> String {
+    let principal = &key.principal;
+    let name = match key.name {
+        Some(name) => name.to_owned(),
+        None => format!("FK_{}_{}_{}", E::TABLE, principal.table, joined(E::COLUMNS, key.columns)),
+    };
+    // A row that refers to no other one is not to be deleted with it.
+    let optional = key.columns.iter().any(|&position| column_type::<E>(position).1);
+    let on_delete = match key.on_delete.unwrap_or(if optional { DeleteBehavior::NoAction } else { DeleteBehavior::Cascade }) {
+        DeleteBehavior::Cascade => " ON DELETE CASCADE",
+        DeleteBehavior::SetNull => " ON DELETE SET NULL",
+        DeleteBehavior::Restrict => " ON DELETE RESTRICT",
+        DeleteBehavior::NoAction => "",
+    };
+    format!(
+        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){on_delete}",
+        quote(&name),
+        quoted(E::COLUMNS, key.columns),
+        quote(principal.table),
+        quoted(principal.columns, principal.key)
+    )
+}
+
+/// The indexes that `E` declares, and one for each foreign key, with which the database finds the
+/// rows that refer to a deleted one, unless its columns are the first ones of the key or of
+/// another index.
+fn indexes<E: EntityValues>() -> Vec<Index> {
+    let mut indexes = E::INDEXES.to_vec();
+    for (position, key) in E::FOREIGN_KEYS.iter().enumerate() {
+        let is_covered = |columns: &[usize]| columns.starts_with(key.columns);
+        // Of two foreign keys of the same columns, the first one has the index.
+        let mut others = E::FOREIGN_KEYS.iter().enumerate().filter(|(other, others)| *other < position || others.columns.len() > key.columns.len());
+        if !is_covered(E::KEY) && !E::INDEXES.iter().any(|index| is_covered(index.columns)) && !others.any(|(_, other)| is_covered(other.columns)) {
+            indexes.push(Index::on(key.columns));
+        }
+    }
+    indexes
+}
+
+fn create_index<E: EntityValues>(index: &Index) -> String {
+    let columns: Vec<String> = index
+        .columns
+        .iter()
+        .map(|position| quote(E::COLUMNS[*position]) + if index.descending.contains(position) { " DESC" } else { "" })
+        .collect();
+    let name = match index.name {
+        Some(name) => name.to_owned(),
+        None => format!("IX_{}_{}", E::TABLE, joined(E::COLUMNS, index.columns)),
+    };
+    let unique = if index.unique { "UNIQUE " } else { "" };
+    let filter = index.filter.map_or_else(String::new, |condition| format!(" WHERE {condition}"));
+    format!("CREATE {unique}INDEX {} ON {} ({}){filter}", quote(&name), quote(E::TABLE), columns.join(", "))
+}
+
+/// The tables of a context whose `Table` fields have the tables `own`: these, and those that their
+/// foreign keys reach, as Entity Framework adds an entity type that a relationship reaches to the
+/// model. Each comes after the ones it refers to, unless they refer to each other.
+pub fn context_tables(own: Vec<TableSchema>) -> Vec<TableSchema> {
+    let find = |tables: &[TableSchema], name: &str| tables.iter().position(|table| table.name.eq_ignore_ascii_case(name));
+    let mut tables: Vec<TableSchema> = Vec::new();
+    for table in own {
+        // Two entity types may share a table: the first one creates it.
+        if find(&tables, table.name).is_none() {
+            tables.push(table);
+        }
+    }
+    let mut next = 0;
+    while let Some(table) = tables.get(next) {
+        for key in table.foreign_keys {
+            if find(&tables, key.principal.table).is_none() {
+                tables.push((key.principal.schema)());
+            }
+        }
+        next += 1;
+    }
+
+    fn place(position: usize, principals: &[Vec<usize>], placed: &mut Vec<usize>, seen: &mut [bool]) {
+        if !std::mem::replace(&mut seen[position], true) {
+            for &principal in &principals[position] {
+                place(principal, principals, placed, seen);
+            }
+            placed.push(position);
+        }
+    }
+
+    let principals: Vec<Vec<usize>> = tables.iter().map(|table| table.foreign_keys.iter().filter_map(|key| find(&tables, key.principal.table)).collect()).collect();
+    let mut placed = Vec::new();
+    let mut seen = vec![false; tables.len()];
+    for position in 0..tables.len() {
+        place(position, &principals, &mut placed, &mut seen);
+    }
+    let mut tables: Vec<Option<TableSchema>> = tables.into_iter().map(Some).collect();
+    placed.into_iter().filter_map(|position| tables[position].take()).collect()
 }
 
 /// One step of a database's schema, applied once by `migrate`, like a migration of Entity
@@ -265,6 +410,8 @@ pub(crate) fn find_table(name: &str) -> SqlQuery {
 
 /// A change of the schema that takes effect as a whole or not at all.
 pub(crate) enum SchemaChange<'a> {
+    /// Creates those of the tables that do not exist, with their indexes.
+    Create(&'a [TableSchema]),
     /// Applies a migration that the history does not have.
     Migrate(&'a Migration),
     /// Drops every table and view.
@@ -276,6 +423,7 @@ impl SchemaChange<'_> {
     /// so `nested` in one, a migration that needs it fails, and [`drop_script`] does without.
     pub(crate) fn turns_foreign_keys_off(&self, nested: bool) -> bool {
         match self {
+            SchemaChange::Create(_) => false,
             SchemaChange::Migrate(migration) => migration.turns_foreign_keys_off(),
             SchemaChange::DropAll => !nested,
         }
@@ -290,7 +438,7 @@ pub(crate) const TABLES: &str = "SELECT type, name FROM sqlite_master WHERE type
 /// Drops `tables`, the rows of [`TABLES`]. Foreign keys that are on are checked once every table
 /// is gone, since the rows of two tables may refer to each other.
 pub(crate) fn drop_script(tables: &[(String, String)]) -> String {
-    let drops: String = tables.iter().map(|(kind, name)| format!("DROP {kind} main.{};\n", Sqlite.quote_identifier(name))).collect();
+    let drops: String = tables.iter().map(|(kind, name)| format!("DROP {kind} main.{};\n", quote(name))).collect();
     format!("PRAGMA defer_foreign_keys = ON;\n{drops}PRAGMA defer_foreign_keys = OFF;")
 }
 

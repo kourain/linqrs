@@ -1,6 +1,10 @@
 use std::future::Future;
 
+#[cfg(feature = "dbctx")]
+use super::TableSchema;
 use super::row::read_rows;
+#[cfg(feature = "dbctx")]
+use super::schema::{find_table, plain};
 use super::{Assignments, Dialect, EntityValues, FromRow, QueryError, QueryOperand, QuerySource, Queryable, RowReader, Scalar, SqlQuery, Value, semantics, sql};
 
 /// A database connection that runs a query and returns its rows, blocking until it is
@@ -45,18 +49,29 @@ pub trait Executor {
         self.fetch(query)?.into_iter().try_for_each(each)
     }
 
-    /// Prepares the database for its first table, before `ensure_created` creates one. The
-    /// connections of this crate turn on write-ahead logging in a database without tables, as
-    /// Entity Framework does in one that it creates. The default does nothing: an executor that
-    /// wraps such a connection calls its method.
+    /// Creates those of `tables` that do not exist, with their indexes, for `ensure_created`, and
+    /// returns whether there was one. The connections of this crate create all of them or none, in
+    /// one transaction, and turn on write-ahead logging in a database without tables, as Entity
+    /// Framework does. The default runs one statement after the other: an executor that wraps such
+    /// a connection calls its method.
     ///
     /// ```ignore
-    /// fn prepare_database(&self) -> Result<(), QueryError> {
-    ///     self.connection.prepare_database()
+    /// fn create_tables(&self, tables: &[TableSchema]) -> Result<bool, QueryError> {
+    ///     self.connection.create_tables(tables)
     /// }
     /// ```
-    fn prepare_database(&self) -> Result<(), QueryError> {
-        Ok(())
+    #[cfg(feature = "dbctx")]
+    fn create_tables(&self, tables: &[TableSchema]) -> Result<bool, QueryError> {
+        let mut created = false;
+        for table in tables {
+            if self.fetch(&find_table(table.name()))?.is_empty() {
+                for sql in table.statements() {
+                    self.execute_non_query(&plain(sql))?;
+                }
+                created = true;
+            }
+        }
+        Ok(created)
     }
 }
 
@@ -111,18 +126,34 @@ pub trait AsyncExecutor: Sized {
     /// ```
     fn execute_non_query(self, query: SqlQuery) -> impl Future<Output = Result<u64, QueryError>> + Send;
 
-    /// Prepares the database for its first table, before `ensure_created_async` creates one. A
-    /// `SqlitePool` and a `SharedConnection` turn on write-ahead logging in a database without
-    /// tables, as Entity Framework does in one that it creates. The default does nothing: an
-    /// executor that wraps one of them calls its method.
+    /// Creates those of `tables` that do not exist, with their indexes, for
+    /// `ensure_created_async`, and returns whether there was one. A `SqlitePool` and a
+    /// `SharedConnection` create all of them or none, in one transaction, and turn on write-ahead
+    /// logging in a database without tables, as Entity Framework does. The default runs one
+    /// statement after the other: an executor that wraps one of them calls its method.
     ///
     /// ```ignore
-    /// async fn prepare_database(self) -> Result<(), QueryError> {
-    ///     (&self.pool).prepare_database().await
+    /// async fn create_tables(self, tables: Vec<TableSchema>) -> Result<bool, QueryError> {
+    ///     (&self.pool).create_tables(tables).await
     /// }
     /// ```
-    fn prepare_database(self) -> impl Future<Output = Result<(), QueryError>> + Send {
-        std::future::ready(Ok(()))
+    #[cfg(feature = "dbctx")]
+    fn create_tables(self, tables: Vec<TableSchema>) -> impl Future<Output = Result<bool, QueryError>>
+    where
+        Self: Copy,
+    {
+        async move {
+            let mut created = false;
+            for table in &tables {
+                if self.fetch(find_table(table.name())).await?.is_empty() {
+                    for sql in table.statements() {
+                        self.execute_non_query(plain(sql)).await?;
+                    }
+                    created = true;
+                }
+            }
+            Ok(created)
+        }
     }
 }
 

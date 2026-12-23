@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use super::entity::assert_key;
 use super::row::read_rows;
-use super::schema::{find_table, plain};
 use super::{Migration, TableSchema};
 use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QueryModel, QuerySource, Queryable, RawSql, Scalar, Snapshot, SqlQuery, SqlRow, SqlRows, SqlValue, Unordered, Updated};
 
@@ -785,8 +784,9 @@ pub trait DbContext {
     /// ```
     fn source(&self) -> &Self::Source;
 
-    /// The tables of the context, one per `Table` field, for `ensure_created`.
-    /// `#[derive(DbContext)]` lists them.
+    /// The tables that `ensure_created` creates, each after those that its foreign keys refer to.
+    /// `#[derive(DbContext)]` lists the one of each `Table` field and those that their foreign keys
+    /// reach, which belong to the model of Entity Framework too.
     ///
     /// ```ignore
     /// let names: Vec<&str> = AppDb::tables().iter().map(TableSchema::name).collect();
@@ -798,9 +798,10 @@ pub trait DbContext {
         Vec::new()
     }
 
-    /// Creates the tables of the context that do not exist, like `Database.EnsureCreated()`,
-    /// and returns whether it created one. Use it for tests and prototypes; a database that
-    /// changes over time needs `migrate`.
+    /// Creates the [`tables`](Self::tables) of the context that do not exist with their indexes and
+    /// foreign keys, all or none, like `Database.EnsureCreated()`, and returns whether it created
+    /// one. A table that exists stays as it is, also without the indexes that its entity declares.
+    /// Use it for tests and prototypes; a database that changes over time needs `migrate`.
     ///
     /// Before the first table of a database, it turns on write-ahead logging, as Entity Framework
     /// does in a database that it creates, so that a writer and the readers do not wait for each
@@ -816,18 +817,7 @@ pub trait DbContext {
         Self: Sized,
         <Self::Source as DataSource>::Target: Executor,
     {
-        let target = self.source().target();
-        let mut created = false;
-        for table in Self::tables() {
-            if target.fetch(&find_table(table.name()))?.is_empty() {
-                if !created {
-                    target.prepare_database()?;
-                }
-                target.execute_non_query(&plain(table.create_sql()))?;
-                created = true;
-            }
-        }
-        Ok(created)
+        self.source().target().create_tables(&Self::tables())
     }
 
     /// Empties the database, as `Database.EnsureDeleted()` deletes it: drops every table and
@@ -836,7 +826,7 @@ pub trait DbContext {
     /// first one. The file stays, since the connection keeps it open.
     ///
     /// To drop only the tables of the context, run [`TableSchema::drop_sql`] for each of
-    /// [`tables`](Self::tables).
+    /// [`tables`](Self::tables), from the last one to the first.
     ///
     /// ```ignore
     /// db.ensure_deleted()?;
@@ -850,8 +840,8 @@ pub trait DbContext {
     }
 
     /// Creates the tables of the context that do not exist, asynchronously, like
-    /// `Database.EnsureCreatedAsync()`. It turns on write-ahead logging in a new database as
-    /// [`ensure_created`](Self::ensure_created) does.
+    /// `Database.EnsureCreatedAsync()`, and does all that [`ensure_created`](Self::ensure_created)
+    /// does. Cancelled, it creates nothing, or everything when it was committing.
     ///
     /// ```ignore
     /// db.ensure_created_async().await?;
@@ -861,19 +851,7 @@ pub trait DbContext {
         Self: Sized,
         for<'a> &'a <Self::Source as DataSource>::Target: AsyncExecutor,
     {
-        async move {
-            let mut created = false;
-            for table in Self::tables() {
-                if self.source().target().fetch(find_table(table.name())).await?.is_empty() {
-                    if !created {
-                        self.source().target().prepare_database().await?;
-                    }
-                    self.source().target().execute_non_query(plain(table.create_sql())).await?;
-                    created = true;
-                }
-            }
-            Ok(created)
-        }
+        self.source().target().create_tables(Self::tables())
     }
 
     /// Empties the database asynchronously, like `Database.EnsureDeletedAsync()`. It drops what

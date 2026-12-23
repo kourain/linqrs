@@ -33,6 +33,7 @@ mod dialect;
 mod dbctx;
 #[cfg(feature = "dbctx")]
 mod change;
+mod constraint;
 mod entity;
 #[cfg(feature = "sql")]
 mod execute;
@@ -88,6 +89,7 @@ pub use dbctx::{AsyncContext, AsyncDatabase, BlockingContext, BlockingDatabase, 
 pub use schema::{Migration, TableSchema};
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
+pub use constraint::{DeleteBehavior, ForeignKey, Index};
 pub use entity::{Entity, EntityValues, KeyValue, QuerySource, Snapshot};
 #[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};

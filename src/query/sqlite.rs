@@ -4,6 +4,8 @@ use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::{ToSqlOutput, Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, Statement, ToSql, Transaction};
 
+#[cfg(feature = "dbctx")]
+use super::TableSchema;
 use super::sqlite_functions::{define_functions, is_one_write, needs_functions};
 use super::{Executor, QueryError, Sqlite, SqlQuery, Value};
 
@@ -27,8 +29,8 @@ impl Executor for Connection {
     }
 
     #[cfg(feature = "dbctx")]
-    fn prepare_database(&self) -> Result<(), QueryError> {
-        shared::use_wal(self)
+    fn create_tables(&self, tables: &[TableSchema]) -> Result<bool, QueryError> {
+        shared::create_tables(self, tables)
     }
 }
 
@@ -49,6 +51,11 @@ impl Executor for Transaction<'_> {
 
     fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
         each_row(self, query, each)
+    }
+
+    #[cfg(feature = "dbctx")]
+    fn create_tables(&self, tables: &[TableSchema]) -> Result<bool, QueryError> {
+        shared::create_tables(self, tables)
     }
 }
 
@@ -151,12 +158,12 @@ mod shared {
     use rusqlite::{Connection, ErrorCode, Transaction};
 
     use super::{each_row, execute, fetch};
-    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, find_table, plain};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::shared::{Scope, Sealed, row_of};
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
+    use crate::query::{Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, TableSchema, Value};
 
     impl Sealed for Connection {}
 
@@ -351,7 +358,7 @@ mod shared {
     /// Turns on write-ahead logging in a new database, as Entity Framework does in one that it
     /// creates, so that a writer and the readers do not wait for each other. SQLite cannot do it
     /// in a transaction.
-    pub(super) fn use_wal(connection: &Connection) -> Result<(), QueryError> {
+    fn use_wal(connection: &Connection) -> Result<(), QueryError> {
         let mut tries = 0;
         while connection.is_autocommit() && !fetch(connection, &plain(NEW_DATABASE))?.is_empty() {
             tries += 1;
@@ -365,9 +372,10 @@ mod shared {
     }
 
     /// Changes the schema in a transaction, or in a savepoint of the one that is open, and
-    /// returns whether there was anything to change. The first migration creates the database.
+    /// returns whether there was anything to change. The first table and the first migration create
+    /// the database.
     fn change_schema(connection: &Connection, change: &SchemaChange<'_>) -> Result<bool, QueryError> {
-        if matches!(change, SchemaChange::Migrate(_)) {
+        if !matches!(change, SchemaChange::DropAll) {
             use_wal(connection)?;
         }
         let nested = !connection.is_autocommit();
@@ -379,6 +387,7 @@ mod shared {
             run(connection, FOREIGN_KEYS_OFF)?;
         }
         let changed = scoped(connection, if nested { &Scope::SCHEMA } else { &Scope::TRANSACTION }, || match change {
+            SchemaChange::Create(tables) => create_missing(connection, tables),
             SchemaChange::Migrate(migration) => run_migration(connection, migration, unchecked),
             SchemaChange::DropAll => drop_all(connection),
         });
@@ -386,6 +395,30 @@ mod shared {
             run(connection, FOREIGN_KEYS_ON)?;
         }
         changed
+    }
+
+    /// Creates those of `tables` that do not exist, all or none, and returns whether there was one.
+    pub(super) fn create_tables(connection: &Connection, tables: &[TableSchema]) -> Result<bool, QueryError> {
+        for table in tables {
+            // With every table there, it writes nothing, so that it does not wait for a writer.
+            if fetch(connection, &find_table(table.name()))?.is_empty() {
+                return change_schema(connection, &SchemaChange::Create(tables));
+            }
+        }
+        Ok(false)
+    }
+
+    /// Creates those of `tables` that do not exist in the transaction that is open, and returns
+    /// whether there was one: another process may have created them meanwhile.
+    fn create_missing(connection: &Connection, tables: &[TableSchema]) -> Result<bool, QueryError> {
+        let mut created = false;
+        for table in tables {
+            if fetch(connection, &find_table(table.name()))?.is_empty() {
+                table.statements().into_iter().try_for_each(|sql| run(connection, sql))?;
+                created = true;
+            }
+        }
+        Ok(created)
     }
 
     /// Runs `migration` in the transaction that is open, and returns whether it did: another
@@ -512,8 +545,8 @@ mod shared {
             each_row(&self.lock(), query, each)
         }
 
-        fn prepare_database(&self) -> Result<(), QueryError> {
-            use_wal(&self.lock())
+        fn create_tables(&self, tables: &[TableSchema]) -> Result<bool, QueryError> {
+            create_tables(&self.lock(), tables)
         }
     }
 
