@@ -283,6 +283,16 @@ impl Nulls {
                 let (operand, nullable) = self.value(*operand);
                 (Node::Cast { operand: Box::new(operand), from, to }, nullable)
             }
+            // `null` is an empty text for `+` in C#, and so it is in Entity Framework.
+            Node::Function(Function::Concat, texts) => {
+                let empty = || Node::Value(Value::Text(String::new()));
+                let texts = texts.into_iter().map(|text| match self.value(text) {
+                    (text, false) => text,
+                    (text, true) if is_none(&text) => empty(),
+                    (text, true) => Node::Coalesce(Box::new(text), Box::new(empty())),
+                });
+                (Node::Function(Function::Concat, texts.collect()), false)
+            }
             Node::Function(function, args) => {
                 let (args, nulls): (Vec<_>, Vec<_>) = args.into_iter().map(|arg| self.value(arg)).unzip();
                 (Node::Function(function, args), nulls.contains(&true))

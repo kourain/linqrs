@@ -130,6 +130,8 @@ fn precedence(node: &Node) -> u8 {
         Node::Like { .. } | Node::IsNull { .. } | Node::In { .. } => COMPARISON,
         Node::InQuery { target, .. } => if is_null(target) { ATOM } else { COMPARISON },
         Node::Neg(_) => UNARY,
+        // `||` binds tighter than a comparison.
+        Node::Function(Function::Concat, _) => ADDITIVE,
         Node::Outer(node) => precedence(node),
         Node::Column { .. } | Node::Value(_) | Node::Function(..) | Node::Aggregate(..) | Node::Cast { .. } | Node::Coalesce(..) | Node::Case { .. } => ATOM,
         Node::Subquery(_) | Node::Exists { negated: false, .. } => ATOM,
@@ -656,6 +658,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Function::TrimStart => "LTRIM",
             Function::TrimEnd => "RTRIM",
             Function::Replace => "REPLACE",
+            Function::Concat => "CONCAT",
             Function::Substring => "SUBSTR",
             Function::Abs => "ABS",
             Function::Round => "ROUND",
@@ -779,6 +782,16 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push_str(" IN (");
                 self.rows(query, true);
                 self.sql.push(')');
+            }
+            Node::Function(Function::Concat, texts) => {
+                let dialect = self.dialect;
+                let texts = texts.iter().map(|text| {
+                    let before = std::mem::take(&mut self.sql);
+                    self.child(text, ATOM, false);
+                    std::mem::replace(&mut self.sql, before)
+                });
+                let joined = texts.reduce(|left, right| dialect.concat(&left, &right));
+                self.sql.push_str(&joined.expect("`+` joins two texts"));
             }
             Node::Function(function, args) => {
                 let decimal = if self.kind(node) == ValueKind::Decimal { decimal_function(*function) } else { None };

@@ -205,6 +205,22 @@ fn like_follows_sqlite_case_rules() {
 }
 
 #[test]
+fn plus_joins_texts() {
+    let db = TestDb::create();
+    let greeting = "Hi ";
+    let greetings = query!(User::query().where_(|u| u.id < 3).order_by(|u| u.id).select(|u| greeting + u.name + "!"));
+    let addresses = query!(User::query().where_(|u| u.id < 3).order_by(|u| u.id).select(|u| Some(u.name + ": ") + u.email));
+    let found = query!(User::query().where_(|u| u.name + "@example.com" == "Anna@example.com").select(|u| u.id));
+    let within = query!(User::query().where_(|u| ("_" + u.name + "_").contains("_" + u.name) && (u.name + "x").len() == 4).order_by(|u| u.id).select(|u| u.id));
+    for &backend in BACKENDS {
+        assert_eq!(db.column::<String>(&greetings, backend), ["Hi Anna!", "Hi Bob!"], "{backend:?}");
+        assert_eq!(db.column::<String>(&addresses, backend), ["Anna: anna@example.com", "Bob: "], "{backend:?}");
+        assert_eq!(db.column::<i64>(&found, backend), [1], "{backend:?}");
+        assert_eq!(db.column::<i64>(&within, backend), [2, 7], "{backend:?}");
+    }
+}
+
+#[test]
 fn in_list_and_null_checks() {
     let db = TestDb::create();
     let ids = [1i64, 2, 4];

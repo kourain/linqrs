@@ -109,7 +109,8 @@ let sql = users.to_sql(&Postgres);
 | a captured variable, literal or any expression that does not use `u` | a bound parameter, evaluated once in Rust |
 | `==`, `!=`, `<`, `<=`, `>`, `>=` | `=`, `<>`, `<`, `<=`, `>`, `>=` |
 | `&&`, `\|\|`, `!` | `AND`, `OR`, `NOT` |
-| `+`, `-`, `*`, `/`, `%`, unary `-`, and `&`, `\|` on integers and sets of flags | the same operators |
+| `+`, `-`, `*`, `/`, `%`, unary `-` on numbers, and `&`, `\|` on integers and sets of flags | the same operators |
+| `u.name + "!"`, `"Dr. " + u.name` | `"name" \|\| ?`, or `CONCAT` on MySQL |
 | `starts_with(x)`, `ends_with(x)`, `contains(x)` | `LIKE` with `%` and `_` in `x` escaped |
 | `to_lowercase()`, `to_uppercase()`, `len()` | `LOWER`, `UPPER`, the character length function |
 | `is_none()`, `is_some()`, `== None`, `!= None` | `IS NULL`, `IS NOT NULL` |
@@ -128,7 +129,7 @@ let sql = users.to_sql(&Postgres);
 
 Anything else that uses `u`, such as an unknown method, is a compile error that points at the expression. What a closure cannot express, write as [SQL by hand](#sql-by-hand).
 
-A comparison with a missing value is true or false, as in Rust and C#, and not unknown as in SQL. `u.email != Some("a")` and `!(u.email == Some("a"))` keep the users without an email, `![Some("a"), None].contains(&u.email)` leaves them out, and two missing values are equal. Like Entity Framework, the query adds the checks for `NULL` that this takes, `"email" <> ? OR "email" IS NULL`, and only for what can be `NULL`: an `Option`, a column on the side of an outer join that has no match, or a subquery that finds no row. `<` and the other order comparisons with a missing value are false, as in C#; in Rust, `None` comes before every value.
+A comparison with a missing value is true or false, as in Rust and C#, and not unknown as in SQL. `u.email != Some("a")` and `!(u.email == Some("a"))` keep the users without an email, `![Some("a"), None].contains(&u.email)` leaves them out, and two missing values are equal. Like Entity Framework, the query adds the checks for `NULL` that this takes, `"email" <> ? OR "email" IS NULL`, and only for what can be `NULL`: an `Option`, a column on the side of an outer join that has no match, or a subquery that finds no row. `<` and the other order comparisons with a missing value are false, as in C#; in Rust, `None` comes before every value. For `+`, a missing text is empty, as in C#: `u.email + Some("!")` is `COALESCE("email", '') || '!'`. A missing number makes the sum missing.
 
 `Queryable` follows `System.Linq.Queryable` of .NET 10 as far as SQL can express it:
 
@@ -194,7 +195,7 @@ use sea_query::PostgresQueryBuilder;
 let (sql, values) = users.translate(&SeaQuery).build(PostgresQueryBuilder);
 ```
 
-With sea-query, a pattern taken from a column, such as `u.name.starts_with(u.code)`, uses `CONCAT`, which SQLite supports from version 3.44. A `skip` without `take` adds `LIMIT 9223372036854775807`, because sea-query writes a bare `OFFSET` that MySQL and SQLite reject.
+With sea-query, texts joined with `+` and a pattern taken from a column, such as `u.name.starts_with(u.code)`, use `CONCAT`, which SQLite supports from version 3.44. A `skip` without `take` adds `LIMIT 9223372036854775807`, because sea-query writes a bare `OFFSET` that MySQL and SQLite reject.
 
 ### Subqueries
 
@@ -785,7 +786,7 @@ Dates and times without an offset sort as text in time order. Decimals and times
 - Decimals compare, sort, group and calculate as numbers, without rounding to floating point: `query!(db.line.sum(|l| l.price * Decimal::from(l.quantity)))` is exact. `average` returns an `f64`. A result that does not fit a `Decimal`, or text that is not a number, is an error, and a division by zero is `NULL`, as for other numbers in SQLite.
 - Times with an offset compare, sort and group as moments, so `10:00+02:00` equals `08:00+00:00`. Entity Framework refuses these comparisons on SQLite.
 
-A type of your own that wraps one of them, such as `struct Price(Decimal)`, sets `const KIND: ValueKind = ValueKind::Decimal` in its `FromValue`, and `const SQL_TYPE: &'static str = Decimal::SQL_TYPE` for the tables that `ensure_created` creates.
+A type of your own that wraps one of them, such as `struct Price(Decimal)`, sets `const KIND: ValueKind = ValueKind::Decimal` in its `FromValue`, and `const SQL_TYPE: &'static str = Decimal::SQL_TYPE` for the tables that `ensure_created` creates. To calculate with it in a query, implement `Number` for it, with `const TYPE: NumberType = NumberType::Decimal`.
 
 ### Enums
 

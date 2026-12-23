@@ -451,10 +451,15 @@ async fn decimals_compare_and_calculate_asynchronously() {
 /// A type of one's own that wraps a decimal compares as one when it says so.
 #[test]
 fn a_type_that_wraps_a_decimal_compares_as_one() {
-    use linqrs::query::{FromValue, ValueKind};
+    use linqrs::query::{FromValue, Number, NumberType, ValueKind};
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Price(Decimal);
+
+    // To calculate with it.
+    impl Number for Price {
+        const TYPE: NumberType = NumberType::Decimal;
+    }
 
     impl SqlValue<Price> for Price {
         fn to_value(&self) -> Value {
@@ -489,6 +494,8 @@ fn a_type_that_wraps_a_decimal_compares_as_one() {
     let items = query!(Item::query().where_(|i| i.price >= limit).order_by(|i| i.price)).to_list_on(&connection).unwrap();
     assert_eq!(items.iter().map(|item| item.product_id).collect::<Vec<_>>(), [2, 3]);
     assert_eq!(items[1].price, Price(Decimal::from(100)));
+    let doubled = query!(Item::query().where_(|i| i.product_id == 3).select(|i| i.price + i.price - limit)).to_list_on(&connection).unwrap();
+    assert_eq!(doubled, [Price(Decimal::from(190))]);
 }
 
 // Times with an offset

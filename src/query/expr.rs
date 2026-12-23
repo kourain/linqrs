@@ -24,7 +24,7 @@ pub enum Node {
     /// A value captured from Rust, bound as a query parameter. A literal `None` becomes
     /// [`Value::Null`], and `==` or `!=` against it renders as `IS NULL` or `IS NOT NULL`.
     Value(Value),
-    /// `left op right`, from a Rust binary operator such as `==`, `&&` or `+`.
+    /// `left op right`, from a Rust binary operator such as `==`, `&&` or `+` between numbers.
     Binary(BinaryOp, Box<Node>, Box<Node>),
     /// `NOT operand`, from `!`.
     Not(Box<Node>),
@@ -200,7 +200,7 @@ pub enum BinaryOp {
     And,
     /// `OR`, from `||`.
     Or,
-    /// `+`, from `+`.
+    /// `+`, from `+` between numbers. `+` between texts is [`Function::Concat`].
     Add,
     /// `-`, from binary `-`.
     Sub,
@@ -249,8 +249,19 @@ impl NumberType {
     }
 }
 
-/// Rust types of numbers that a query closure can convert into each other, with `u.age as f64`
-/// or `f64::from(u.age)`.
+/// Rust types of numbers, which a query closure can calculate with, and convert into each other with
+/// `u.age as f64` or `f64::from(u.age)`. Implement it for a type of your own that wraps a number, such
+/// as `struct Price(Decimal)`, to calculate with that type.
+///
+/// ```no_run
+/// use linqrs::query::{Number, NumberType};
+///
+/// struct Meters(f64);
+///
+/// impl Number for Meters {
+///     const TYPE: NumberType = NumberType::Double;
+/// }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a number that a query can convert",
     note = "convert an `Option` after `unwrap_or`, as in `u.age.unwrap_or(0) as f64`"
@@ -309,6 +320,9 @@ pub enum Function {
     TrimEnd,
     /// `REPLACE(text, from, to)`, from `replace(from, to)`.
     Replace,
+    /// `a || b`, from `+` between two or more texts, or `CONCAT(a, b)` on MySQL. A text that can be
+    /// `NULL` is written as `COALESCE(a, '')`, since `null` is an empty text for `+` in C#.
+    Concat,
     /// `SUBSTR(text, start, length)` with `start` counted from 1, from
     /// [`functions::substring`](super::functions::substring).
     Substring,

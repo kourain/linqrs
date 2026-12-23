@@ -22,7 +22,7 @@ pub trait Dialect {
     /// ```
     fn placeholder(&self, index: usize) -> String;
 
-    /// Concatenates two SQL string expressions: `||` by default, `CONCAT` on MySQL.
+    /// Joins two SQL string expressions, as `+` between texts does: `||` by default, `CONCAT` on MySQL.
     ///
     /// ```no_run
     /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};

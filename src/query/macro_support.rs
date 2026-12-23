@@ -269,27 +269,71 @@ pub fn not(operand: Expr<bool>) -> Expr<bool> {
     Expr::new(Node::Not(boxed(operand)))
 }
 
-pub fn add<T>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
-    binary(BinaryOp::Add, left, right)
+/// What `+` takes in a query: numbers, which it adds, and texts, which it joins. SQL has an operator
+/// for each, and the one for numbers takes a text such as `Eve` for `0`.
+#[diagnostic::on_unimplemented(
+    message = "`+` adds numbers and joins texts in a query, but `{Self}` is neither",
+    note = "a type of your own that wraps a number implements `linqrs::query::Number`"
+)]
+pub trait Plus {
+    fn plus(left: Node, right: Node) -> Node;
 }
 
-pub fn sub<T>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
+impl<T: Number> Plus for T {
+    fn plus(left: Node, right: Node) -> Node {
+        Node::Binary(BinaryOp::Add, Box::new(left), Box::new(right))
+    }
+}
+
+impl Plus for String {
+    fn plus(left: Node, right: Node) -> Node {
+        let texts = [left, right].into_iter().flat_map(|node| match node {
+            Node::Function(Function::Concat, texts) => texts,
+            node => vec![node],
+        });
+        Node::Function(Function::Concat, texts.collect())
+    }
+}
+
+impl<T: Plus> Plus for Option<T> {
+    fn plus(left: Node, right: Node) -> Node {
+        T::plus(left, right)
+    }
+}
+
+pub fn add<T: Plus>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
+    Expr::new(T::plus(left.into_node(), right.into_node()))
+}
+
+/// What the other operators of numbers and their functions take. SQL would take a text for a number
+/// there too.
+#[diagnostic::on_unimplemented(
+    message = "a query calculates with numbers, and `{Self}` is none",
+    note = "a type of your own that wraps a number implements `linqrs::query::Number`"
+)]
+pub trait Arithmetic {}
+
+impl<T: Number> Arithmetic for T {}
+
+impl<T: Number> Arithmetic for Option<T> {}
+
+pub fn sub<T: Arithmetic>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
     binary(BinaryOp::Sub, left, right)
 }
 
-pub fn mul<T>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
+pub fn mul<T: Arithmetic>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
     binary(BinaryOp::Mul, left, right)
 }
 
-pub fn div<T>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
+pub fn div<T: Arithmetic>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
     binary(BinaryOp::Div, left, right)
 }
 
-pub fn rem<T>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
+pub fn rem<T: Arithmetic>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
     binary(BinaryOp::Rem, left, right)
 }
 
-pub fn neg<T>(operand: Expr<T>) -> Expr<T> {
+pub fn neg<T: Arithmetic>(operand: Expr<T>) -> Expr<T> {
     Expr::new(Node::Neg(boxed(operand)))
 }
 
@@ -426,31 +470,31 @@ pub fn replace(operand: Expr<String>, from: Expr<String>, to: Expr<String>) -> E
     call(Function::Replace, vec![operand.into_node(), from.into_node(), to.into_node()])
 }
 
-pub fn abs<T>(operand: Expr<T>) -> Expr<T> {
+pub fn abs<T: Arithmetic>(operand: Expr<T>) -> Expr<T> {
     call(Function::Abs, vec![operand.into_node()])
 }
 
-pub fn round<T>(operand: Expr<T>) -> Expr<T> {
+pub fn round<T: Arithmetic>(operand: Expr<T>) -> Expr<T> {
     call(Function::Round, vec![operand.into_node()])
 }
 
-pub fn floor<T>(operand: Expr<T>) -> Expr<T> {
+pub fn floor<T: Arithmetic>(operand: Expr<T>) -> Expr<T> {
     call(Function::Floor, vec![operand.into_node()])
 }
 
-pub fn ceil<T>(operand: Expr<T>) -> Expr<T> {
+pub fn ceil<T: Arithmetic>(operand: Expr<T>) -> Expr<T> {
     call(Function::Ceiling, vec![operand.into_node()])
 }
 
-pub fn sqrt<T>(operand: Expr<T>) -> Expr<T> {
+pub fn sqrt<T: Arithmetic>(operand: Expr<T>) -> Expr<T> {
     call(Function::Sqrt, vec![operand.into_node()])
 }
 
-pub fn powi<T>(base: Expr<T>, exponent: Expr<i32>) -> Expr<T> {
+pub fn powi<T: Arithmetic>(base: Expr<T>, exponent: Expr<i32>) -> Expr<T> {
     call(Function::Power, vec![base.into_node(), exponent.into_node()])
 }
 
-pub fn powf<T>(base: Expr<T>, exponent: Expr<T>) -> Expr<T> {
+pub fn powf<T: Arithmetic>(base: Expr<T>, exponent: Expr<T>) -> Expr<T> {
     call(Function::Power, vec![base.into_node(), exponent.into_node()])
 }
 

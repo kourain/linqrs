@@ -264,6 +264,8 @@ impl Builder {
             Function::TrimStart => "LTRIM",
             Function::TrimEnd => "RTRIM",
             Function::Replace => "REPLACE",
+            // `||` is `OR` on MySQL.
+            Function::Concat => "CONCAT",
             Function::Substring => "SUBSTR",
             Function::Round => "ROUND",
             Function::Floor => "FLOOR",

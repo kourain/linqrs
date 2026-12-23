@@ -79,6 +79,18 @@ fn execute_delete_and_update_on_a_connection() {
     assert_eq!(query!(User::query().select(|u| u.id).order_by(|u| u.id)).to_list_on(&connection).unwrap(), [4, 5]);
 }
 
+/// SQL's `+` would take both texts for numbers, and store `0`.
+#[test]
+fn an_update_joins_texts() {
+    let connection = connection();
+    let users: Table<User, &rusqlite::Connection> = Table::from_source(&connection);
+    assert_eq!(query!(users.where_(|u| u.id == 1).execute_update(|u| u.name.set(u.name + "!"))).unwrap(), 1);
+    let suffix = Some(".old");
+    assert_eq!(query!(users.where_(|u| u.id < 3).execute_update(|u, s| s.set(u.email, u.email + suffix).set(u.name, "<" + u.name + ">"))).unwrap(), 2);
+    let rows = query!(users.where_(|u| u.id < 3).order_by(|u| u.id).select(|u| (u.name, u.email))).to_list().unwrap();
+    assert_eq!(rows, [("<Anna!>".to_owned(), Some("anna@example.com.old".to_owned())), ("<Bob>".to_owned(), Some(".old".to_owned()))]);
+}
+
 #[test]
 fn execute_delete_and_update_on_bound_tables() {
     let connection = connection();

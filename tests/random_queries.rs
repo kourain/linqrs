@@ -289,8 +289,55 @@ enum Number {
     If(Box<Condition>, Box<Number>, Box<Number>),
 }
 
+/// A text, in letters of one case and without wildcards: `LIKE`, which sea-query uses for `contains`,
+/// treats others in its own way on SQLite.
+#[derive(Debug, Clone)]
+enum Text {
+    Name,
+    Literal(Option<&'static str>),
+    Join(Box<Text>, Box<Text>),
+    If(Box<Condition>, Box<Text>, Box<Text>),
+}
+
+impl Text {
+    fn random(random: &mut Random, limits: Limits) -> Self {
+        let inner = |random: &mut Random| Box::new(Text::random(random, limits.operand()));
+        match random.below(if limits.depth == 0 { 4 } else { 7 }) {
+            0 | 1 => Text::Name,
+            2 => Text::Literal([None, Some("")][random.below(2) as usize]),
+            3 => Text::Literal(["x", "y", "xy"].map(Some)[random.below(3) as usize]),
+            4 | 5 => Text::Join(inner(random), inner(random)),
+            _ => Text::If(Box::new(Condition::random(random, limits.operand())), inner(random), inner(random)),
+        }
+    }
+
+    fn sql(&self, i: &Names<'_>) -> Expr<Option<String>> {
+        match self {
+            Text::Name => i.own.name.into_expr(),
+            Text::Literal(None) => sql::null(),
+            Text::Literal(text) => sql::value(text),
+            Text::Join(left, right) => sql::add(left.sql(i), right.sql(i)),
+            Text::If(condition, then, otherwise) => sql::case(condition.sql(i), then.sql(i), otherwise.sql(i)),
+        }
+    }
+
+    fn of(&self, item: &Place<'_>) -> Option<String> {
+        match self {
+            Text::Name => item.own.name.clone(),
+            Text::Literal(text) => text.map(str::to_owned),
+            // As in C#, where `null` is an empty text for `+`.
+            Text::Join(left, right) => Some(left.of(item).unwrap_or_default() + &right.of(item).unwrap_or_default()),
+            Text::If(condition, then, otherwise) => if condition.holds(item) { then.of(item) } else { otherwise.of(item) },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Condition {
+    /// Whether two texts are equal, or are not.
+    Same(bool, Text, Text),
+    /// Whether the second text, or `x`, is in the first one.
+    Within(Text, Text),
     Any(Box<Inner>),
     All(Box<Inner>, Box<Condition>),
     /// Whether a number is one of those of a subquery.
@@ -411,6 +458,10 @@ impl Condition {
         }
         let number = |random: &mut Random| Number::random(random, limits.operand());
         let inner = |random: &mut Random| Box::new(Condition::random(random, limits.operand()));
+        if random.below(5) == 0 {
+            let [left, right] = [Text::random(random, limits.operand()), Text::random(random, limits.operand())];
+            return if random.flip() { Condition::Within(left, right) } else { Condition::Same(random.flip(), left, right) };
+        }
         match random.below(if limits.depth == 0 { 7 } else { 13 }) {
             0..=2 => Condition::Compare(random.below(6), number(random), number(random)),
             3 => Condition::Named([None, Some("x"), Some("z")][random.below(3) as usize]),
@@ -429,6 +480,9 @@ impl Condition {
 
     fn sql(&self, i: &Names<'_>) -> Expr<bool> {
         match self {
+            Condition::Same(true, left, right) => sql::eq(left.sql(i), right.sql(i)),
+            Condition::Same(false, left, right) => sql::ne(left.sql(i), right.sql(i)),
+            Condition::Within(text, part) => sql::contains(sql::unwrap_or(text.sql(i), sql::value("y")), sql::unwrap_or(part.sql(i), sql::value("x"))),
             Condition::Any(rows) => sql::value(&rows.query(i).any()),
             Condition::All(rows, condition) => sql::value(&rows.query(i).all(|j| condition.sql(&i.inside(j)))),
             Condition::Among(target, rows, number) => sql::is_in(target.sql(i), rows.query(i).select(|j| number.sql(&i.inside(j))).iter()),
@@ -456,6 +510,8 @@ impl Condition {
 
     fn holds(&self, item: &Place<'_>) -> bool {
         match self {
+            Condition::Same(is_same, left, right) => (left.of(item) == right.of(item)) == *is_same,
+            Condition::Within(text, part) => text.of(item).as_deref().unwrap_or("y").contains(part.of(item).as_deref().unwrap_or("x")),
             Condition::Any(rows) => !rows.rows(item).is_empty(),
             Condition::All(rows, condition) => rows.rows(item).iter().all(|inner| condition.holds(&item.inside(inner))),
             Condition::Among(target, rows, number) => {

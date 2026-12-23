@@ -123,6 +123,38 @@ fn column_patterns_use_concatenation() {
 }
 
 #[test]
+fn plus_joins_texts() {
+    let title = String::from("Dr. ");
+    let query = query!(User::query().select(|u| (&title + u.name + "!", u.age + 1)));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT ? || "name" || ?, "age" + ? FROM "users""#);
+    assert_eq!(query.to_sql(&Postgres).sql, r#"SELECT $1 || "name" || $2, "age" + $3 FROM "users""#);
+    assert_eq!(query.to_sql(&Postgres).params, [Value::Text("Dr. ".into()), Value::Text("!".into()), Value::Int(1)]);
+    assert_eq!(query.to_sql(&MySql).sql, "SELECT CONCAT(CONCAT(?, `name`), ?), `age` + ? FROM `users`");
+
+    // One operator, whatever the parentheses say, and beside others.
+    let query = query!(User::query().where_(|u| u.name + (" " + u.name) == "a a" && !(u.name + "b").starts_with("b") && (u.name + "c").len() > 1).select(|u| u.id));
+    let condition = r#"SELECT "id" FROM "users" WHERE "name" || ? || "name" = ? AND NOT "name" || ? LIKE ? ESCAPE '\' AND LENGTH("name" || ?) > ?"#;
+    assert_eq!(query.to_sql(&Sqlite).sql, condition);
+    // An operand of its own kind is in parentheses.
+    let query = query!(User::query().select(|u| if u.age > 1 { u.name } else { "a" } + "b"));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT CASE WHEN "age" > ? THEN "name" ELSE ? END || ? FROM "users""#);
+}
+
+#[test]
+fn a_missing_text_is_empty_for_plus() {
+    let query = query!(User::query().select(|u| (u.email + Some("!"), Some(u.name) + u.email, Some(u.name) + None, u.name + u.email.unwrap_or("-"))));
+    assert_eq!(
+        query.to_sql(&Sqlite).sql,
+        r#"SELECT COALESCE("email", ?) || ?, "name" || COALESCE("email", ?), "name" || ?, "name" || COALESCE("email", ?) FROM "users""#
+    );
+    let text = |text: &str| Value::Text(text.into());
+    assert_eq!(query.to_sql(&Sqlite).params, [text(""), text("!"), text(""), text(""), text("-")]);
+    // So the result is there, and a comparison with it needs no check.
+    let query = query!(User::query().where_(|u| u.email + Some("!") != Some("a!")).select(|u| u.id));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT "id" FROM "users" WHERE COALESCE("email", ?) || ? <> ?"#);
+}
+
+#[test]
 fn expr_macro_translates_a_single_closure() {
     let sql = User::query().where_(linqrs::expr!(|u| u.age == 30)).to_sql(&Postgres);
     assert!(sql.sql.ends_with(r#"WHERE "age" = $1"#), "{}", sql.sql);

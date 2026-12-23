@@ -121,12 +121,13 @@ A query also runs without a context: `User::query()` starts it, and `to_list_on(
 | `ids.Contains(u.Id)` | `ids.contains(&u.id)` | The same. |
 | `u.Name.StartsWith("E")`, `EndsWith` | `u.name.starts_with("E")`, `ends_with` | On SQLite, they ignore the case of the letters A to Z, as in Entity Framework. |
 | `u.Name.Contains("eve")` | `u.name.contains("eve")` | It ignores the case of the letters A to Z, and Entity Framework does not. Here it is `LIKE`, there `instr`. |
+| `u.Name + "!"` | `u.name + "!"` | The same. |
+| `u.Email + "!"` | `u.email + Some("!")` | Both sides have the same type. A missing text is empty, as in C#. |
 | `u.Name.ToLower()`, `Trim()`, `Replace("a", "b")`, `Length` | `u.name.to_lowercase()`, `trim()`, `replace("a", "b")`, `len()` | The Rust names. `len()` counts characters here, and bytes elsewhere in Rust. |
 | `EF.Functions.Like(u.Name, "E%")`, `u.Name.Substring(0, 3)` | `functions::like(u.name, "E%")`, `functions::substring(u.name, 0, 3)` | Functions of `linqrs::query::functions`, as Rust has no such methods. |
 | `u.Age >= 18 ? "adult" : "child"` | `if u.age >= 18 { "adult" } else { "child" }` | The same, as `CASE`. |
 | `(double)u.Age`, `Math.Abs(u.Age)` | `u.age as f64`, `u.age.abs()` | Also `round`, `floor`, `ceil`, `sqrt`, `powi` and `powf`. |
 
-**Do not join texts with `+`** in a closure: use `||` in [SQL by hand](#sql-by-hand). `u.name + "!"` compiles, but SQLite adds the two as numbers, so `execute_update(|u| u.name.set(u.name + "!"))` replaces a name by `0`.
 
 ### Subqueries
 
@@ -328,7 +329,7 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Many-to-many relations without an entity for the table between | An entity for that table, then `include` and `then_include`. |
 | Lazy loading, `Entry(blog).Collection(b => b.Posts).Load()` | `include`, or a query on the other table. |
 | Migrations generated from the model, `dotnet ef` | SQL by hand. `TableSchema::of::<Post>()` shows the SQL of a table and its indexes. |
-| Texts joined with `+`, parts of a date such as `p.CreatedAt.Year` | [SQL by hand](#sql-by-hand), or do it in Rust after the query. |
+| Parts of a date, such as `p.CreatedAt.Year` | [SQL by hand](#sql-by-hand), or do it in Rust after the query. |
 | Owned and complex types, table inheritance, shadow properties | Fields of the entity itself. |
 | `HasDefaultValue`, `HasComputedColumnSql` | Set the value in Rust before `add`. |
 | `CreateSavepoint()` in a transaction | `save_changes` has a savepoint of its own. For others, use `execute_sql`. |
