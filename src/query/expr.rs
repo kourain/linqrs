@@ -110,6 +110,30 @@ impl Node {
             }
         }
     }
+
+    /// Qualifies the columns of this node and of every node below it that are not qualified with the
+    /// table at `position`.
+    #[cfg(any(feature = "sql", feature = "sea-query"))]
+    pub(crate) fn qualify(&mut self, position: u8) {
+        match self {
+            Node::Column { table, .. } => *table = table.or(Some(position)),
+            Node::Value(_) | Node::Aggregate(_, None) => {}
+            Node::Binary(_, left, right) | Node::Coalesce(left, right) | Node::Like { target: left, pattern: right, .. } => {
+                left.qualify(position);
+                right.qualify(position);
+            }
+            Node::Not(operand) | Node::Neg(operand) | Node::Cast { operand, .. } | Node::Aggregate(_, Some(operand)) => operand.qualify(position),
+            Node::IsNull { target, .. } | Node::In { target, .. } => target.qualify(position),
+            Node::Function(_, args) => args.iter_mut().for_each(|arg| arg.qualify(position)),
+            Node::Case { branches, otherwise } => {
+                for (condition, value) in branches {
+                    condition.qualify(position);
+                    value.qualify(position);
+                }
+                otherwise.qualify(position);
+            }
+        }
+    }
 }
 
 /// The operator of a [`Node::Binary`], and the Rust operator it comes from.

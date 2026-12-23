@@ -115,6 +115,10 @@ name = "enums"
 required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 
 [[test]]
+name = "raw_sql"
+required-features = ["sea-query", "dbctx", "db-sqlite", "db-sqlite-async"]
+
+[[test]]
 name = "flags"
 required-features = ["enumflags2", "sea-query", "dbctx", "db-sqlite", "db-sqlite-async"]
 

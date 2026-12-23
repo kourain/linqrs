@@ -50,7 +50,7 @@ Operators that throw in .NET return a value instead. `first`, `element_at` and `
 | --- | --- |
 | `sql` | The built-in translator: `to_sql` with `Postgres`, `Sqlite` or `MySql` returns SQL text and its parameters. |
 | `sea-query` | `translate(&SeaQuery)` returns a `sea_query::SelectStatement` for SeaORM, `sea-query-binder` or any sea-query backend. |
-| `query` | `Queryable`, `#[derive(Entity)]`, `#[derive(DbEnum)]`, `query!` and `expr!`, without a translator. Every other feature includes it. |
+| `query` | `Queryable`, `#[derive(Entity)]`, `#[derive(DbEnum)]`, `query!`, `expr!` and `sql!`, without a translator. Every other feature includes it. |
 | `db-sqlite` | Runs queries on SQLite with `rusqlite`: `to_list_on(&connection)` and `execute_on(&connection)`. Includes `sql`. |
 | `db-sqlite-async` | Runs queries on SQLite with `sqlx` and Tokio: `to_list_on_async(&pool)` and `execute_on_async(&pool)`. Includes `sql`. |
 | `dbctx` | Binds a query to a connection or pool, like `DbSet<T>`: `Table<E, S>`, `to_list()`, `first_async()`. Combine it with `db-sqlite` or `db-sqlite-async`. |
@@ -124,7 +124,7 @@ let sql = users.to_sql(&Postgres);
 | `contains(x)`, `intersects(x)`, `is_empty()` on a set of [flags](#flags) | `("flags" & x) = x`, `("flags" & x) > 0`, `"flags" = 0` |
 | any other function call with a column argument | the function called with the arguments as expressions |
 
-Anything else that uses `u`, such as an unknown method, is a compile error that points at the expression.
+Anything else that uses `u`, such as an unknown method, is a compile error that points at the expression. What a closure cannot express, write as [SQL by hand](#sql-by-hand).
 
 A comparison with a missing value is true or false, as in Rust and C#, and not unknown as in SQL. `u.email != Some("a")` and `!(u.email == Some("a"))` keep the users without an email, `![Some("a"), None].contains(&u.email)` leaves them out, and two missing values are equal. Like Entity Framework, the query adds the checks for `NULL` that this takes, `"email" <> ? OR "email" IS NULL`, and only for a column that can be `NULL`: an `Option`, or one on the side of an outer join that has no match. `<` and the other order comparisons with a missing value are false, as in C#; in Rust, `None` comes before every value.
 
@@ -435,7 +435,49 @@ let changed = query!(db.user.where_(|u| u.id == 1).execute_update_async(|u, s| {
 | `ExecuteUpdate(s => { if (c) s.SetProperty(...); })` (EF 10) | `execute_update(\|u, s\| { if c { s.set(u.age, ...); } })` |
 | `ToQueryString()` | `to_delete_sql(&dialect)`, `to_update_sql(&dialect, setters)` |
 
-A query that only filters uses its `WHERE` clause. A query with `skip`, `take` or `distinct` finds its rows by key, `WHERE "id" IN (SELECT "id" ...)`, and panics for an entity without a key.
+A query that only filters uses its `WHERE` clause. A query with `skip`, `take`, `distinct` or `from_sql` finds its rows by key, `WHERE "id" IN (SELECT "id" ...)`, and panics for an entity without a key.
+
+### SQL by hand
+
+For what a query closure cannot express, such as a window function, a recursive query or a function of the database, write the SQL with `sql!`, like `FromSql`, `SqlQuery<T>` and `ExecuteSql` of Entity Framework. A value in braces becomes a parameter, never text of the SQL: `{name}` and `{user.id}` are Rust expressions, and `{}` takes the next value after the text.
+
+```rust
+use linqrs::{query, sql};
+
+// The entities of a table, tracked, with every operator of the table.
+let term = "%eve%";
+let users = db.user.from_sql(sql!("SELECT * FROM users WHERE name LIKE {term} OR age > {}", 65));
+let reachable = query!(users.where_(|u| u.email != None).order_by(|u| u.name)).to_list_async().await?;
+// SELECT "j0"."id", "j0"."name", "j0"."age", "j0"."email"
+// FROM (SELECT * FROM users WHERE name LIKE ? OR age > ?) AS "j0"
+// WHERE "j0"."email" IS NOT NULL ORDER BY "j0"."name"
+
+// Other rows: a value, a tuple of values, or a struct with #[derive(Entity)].
+let newest: i64 = db.sql_query(sql!("SELECT max(id) FROM users")).single_async().await?;
+let ranks = db.sql_query::<(String, i64)>(sql!("SELECT name, rank() OVER (ORDER BY age DESC) FROM users"));
+let oldest = query!(ranks.where_(|(_, rank)| rank <= 3).order_by(|(_, rank)| rank)).to_list_async().await?;
+
+// Statements whose rows nobody reads. It returns the number of rows they changed.
+let raised = db.execute_sql_async(sql!("UPDATE orders SET total = total * {factor} WHERE total < {limit}")).await?;
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `db.Users.FromSql($"... {name}")` | `db.user.from_sql(sql!("... {name}"))` |
+| `db.Database.SqlQuery<int>($"... {id}")` | `db.sql_query::<i32>(sql!("... {id}"))`, also on a `SharedConnection` |
+| `db.Database.ExecuteSql($"... {id}")`, `ExecuteSqlAsync` | `db.execute_sql(sql!("... {id}"))`, `execute_sql_async`, also on a `SharedConnection` |
+| `FromSqlRaw("... {0}", name)` | `from_sql(sql!("... {}", name))` |
+| `FromSqlRaw(text)`, `SqlQueryRaw<T>(text)`, `ExecuteSqlRaw(text)` | `RawSql::trusted(text)` in the place of `sql!(...)` |
+
+- `from_sql` comes right after the table. Its SQL returns every column of the entity by its name, in any order, as `FromSql` needs. `include_many`, `execute_update` and `execute_delete` apply to its rows too.
+- `sql_query` reads values and tuples by the position of their columns, which need no names. Entity Framework needs the name `Value` when an operator or `First()` follows `SqlQuery<int>`. A struct is read by the names of its columns, and needs no table. A query closure receives the value itself, as in `|age| age >= 18`, a tuple, or the columns of the struct. The rows are not tracked.
+- When operators follow, the SQL becomes a subquery, as it always does for entities and structs, so it must be a `SELECT`. Values and tuples without operators, also with `first` or `single`, are read from the SQL as it is: `db.sql_query::<(i64, i32)>(sql!("UPDATE users SET age = age + 1 RETURNING id, age")).to_list()`.
+- An `ORDER BY` in the SQL chooses the rows of its own `LIMIT`. For the order of the result, use `order_by`: SQLite keeps the order of a subquery, but no database has to.
+- `execute_sql` runs at once, not at `save_changes`, and in the transaction that is open. It takes several statements, separated by `;`, each of which is done on its own: begin a transaction for all or none. The entities that the context loaded before keep their values: `reload` those that the SQL changed.
+- A value in quotes, as in `'%{term}%'`, a `{}` without a value and a placeholder such as `?` or `$1` do not compile. A brace in the SQL is written twice, `{{`.
+- A list is no parameter: use `ids.contains(&u.id)` in a `where_` after `from_sql`.
+- For what cannot be a parameter, such as the name of a column or `DESC`, put SQL into the SQL: `RawSql::trusted(text)`, or another `sql!` with its own parameters, in braces becomes a part of the text. The database runs trusted text as it is, so what a user typed must not be in it.
+- Without a context: `sql!(...).execute_on(&connection)`, `sql!(...).query::<i32>().to_list_on(&connection)`, `User::query().from_sql(sql!(...)).to_list_on(&connection)`, and their `_async` forms.
 
 ### Batches of queries
 

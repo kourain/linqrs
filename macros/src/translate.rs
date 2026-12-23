@@ -275,6 +275,16 @@ fn mentions(tokens: TokenStream, ident: &Ident) -> bool {
     false
 }
 
+/// The number of arguments of a method that is translated to SQL.
+fn arguments(method: &str) -> Option<usize> {
+    match method {
+        "to_lowercase" | "to_uppercase" | "len" | "is_empty" | "is_none" | "is_some" | "trim" | "trim_start" | "trim_end" | "abs" | "round" | "floor" | "ceil" | "sqrt" => Some(0),
+        "contains" | "intersects" | "starts_with" | "ends_with" | "unwrap_or" | "powi" | "powf" => Some(1),
+        "replace" => Some(2),
+        _ => None,
+    }
+}
+
 /// Whether `function` is `Some`, or a path to it such as `Option::Some`.
 fn is_some(function: &Expr) -> bool {
     let Expr::Path(path) = function else {
@@ -327,10 +337,11 @@ impl Translator {
 
     /// A method called on the parameter itself, such as `g.count()` or `g.key()` on a
     /// group, or a field of its result, such as `g.key().0`. These are Rust methods that
-    /// already build expressions, so they stay as written.
+    /// already build expressions, so they stay as written. A parameter that is a column has the
+    /// methods of one, such as `name.len()`.
     fn is_builder(&self, expr: &Expr) -> bool {
         match expr {
-            Expr::MethodCall(call) => self.is_param(&call.receiver),
+            Expr::MethodCall(call) => self.is_param(&call.receiver) && arguments(&call.method.to_string()).is_none(),
             Expr::Field(field) => self.is_builder(&field.base),
             Expr::Paren(paren) => self.is_builder(&paren.expr),
             _ => false,
@@ -391,7 +402,9 @@ impl Translator {
             },
             _ if self.is_builder(expr) => self.builder(expr),
             Expr::Field(_) if self.is_column(expr) => Ok(quote_spanned!(span=> ::linqrs::query::IntoExpr::into_expr(#expr))),
-            Expr::Path(_) => Err(syn::Error::new(span, "a query closure cannot use the whole entity; name a column such as `u.name`")),
+            // The parameter: a column itself, or else a type error. The span is that of generated code,
+            // or Clippy would take `|age| age` for a closure that only calls a function.
+            Expr::Path(_) => Ok(support("parameter", Span::mixed_site().located_at(span), &[expr.to_token_stream()])),
             Expr::If(branch) => {
                 let condition = self.expr(&branch.cond)?;
                 let then = self.branch(&branch.then_branch)?;
@@ -484,18 +497,15 @@ impl Translator {
             return Ok(quote_spanned!(span=> (#column).set(#value)));
         }
         if self.mentions(&call.receiver) {
-            let receiver = self.expr(&call.receiver)?;
-            return match (name.as_str(), call.args.len()) {
-                ("contains" | "intersects", 1) => Ok(support(&name, span, &[receiver, self.part(&call.args[0])?])),
-                ("starts_with" | "ends_with" | "unwrap_or" | "powi" | "powf", 1) => Ok(support(&name, span, &[receiver, self.expr(&call.args[0])?])),
-                ("replace", 2) => Ok(support(&name, span, &[receiver, self.expr(&call.args[0])?, self.expr(&call.args[1])?])),
-                (
-                    "to_lowercase" | "to_uppercase" | "len" | "is_empty" | "is_none" | "is_some" | "trim" | "trim_start" | "trim_end" | "abs" | "round" | "floor" | "ceil"
-                    | "sqrt",
-                    0,
-                ) => Ok(support(&name, span, &[receiver])),
-                _ => Err(syn::Error::new(call.method.span(), format!("method `{name}` cannot be translated to SQL"))),
-            };
+            let mut args = vec![self.expr(&call.receiver)?];
+            if arguments(&name) != Some(call.args.len()) {
+                return Err(syn::Error::new(call.method.span(), format!("method `{name}` cannot be translated to SQL")));
+            }
+            let operand = if matches!(name.as_str(), "contains" | "intersects") { Self::part } else { Self::expr };
+            for arg in &call.args {
+                args.push(operand(self, arg)?);
+            }
+            return Ok(support(&name, span, &args));
         }
         if name == "contains" && call.args.len() == 1 {
             let target = self.expr(&call.args[0])?;

@@ -2,7 +2,7 @@
 
 use super::entity::HISTORY_TABLE;
 use super::expr::{BinaryOp, Function, LikeKind, Node};
-use super::{Expr, Number, NumberType, SqlValue, Value};
+use super::{Column, Expr, IntoExpr, Number, NumberType, RawSql, SqlValue, Value};
 
 /// Panics for the name of the history, which no entity can take. In a constant, as
 /// `#[derive(Entity)]` calls it, that is a compile error. Names have no case in SQLite.
@@ -44,6 +44,68 @@ pub fn variant_of_text(value: &Value, numbers: &[i128], names: &[&str]) -> Optio
         let number = if trimmed.is_empty() { 0 } else { trimmed.parse().ok()? };
         numbers.iter().position(|found| *found == number)
     })
+}
+
+/// What `{}` in `sql!` takes: a value, which becomes a parameter, or other SQL, which becomes a part
+/// of the text with its own parameters. `M` keeps the two apart.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is neither a value nor SQL that `sql!` can take",
+    note = "SQL has no parameter for a list: filter with `list.contains(&u.id)` in `where_`, also after `from_sql`"
+)]
+pub trait SqlArgument<M> {
+    fn sql(&self) -> RawSql;
+}
+
+impl<T, V: SqlValue<T> + ?Sized> SqlArgument<T> for V {
+    fn sql(&self) -> RawSql {
+        RawSql::param(self.to_value())
+    }
+}
+
+pub struct Spliced;
+
+impl SqlArgument<Spliced> for RawSql {
+    fn sql(&self) -> RawSql {
+        self.clone()
+    }
+}
+
+impl SqlArgument<Spliced> for &RawSql {
+    fn sql(&self) -> RawSql {
+        (*self).clone()
+    }
+}
+
+pub fn sql<const N: usize>(pieces: [RawSql; N]) -> RawSql {
+    RawSql::concat(pieces)
+}
+
+pub fn sql_text(text: &'static str) -> RawSql {
+    RawSql::trusted(text)
+}
+
+pub fn sql_argument<M, V: SqlArgument<M> + ?Sized>(argument: &V) -> RawSql {
+    argument.sql()
+}
+
+/// A parameter of a query closure that is a column itself, as for the values of `sql_query`.
+#[diagnostic::on_unimplemented(message = "a query closure cannot use the whole entity; name a column such as `u.name`", label = "this is every column of a row, not a value")]
+pub trait Parameter {
+    type Type;
+
+    fn column(&self) -> Expr<Self::Type>;
+}
+
+impl<T> Parameter for Column<T> {
+    type Type = T;
+
+    fn column(&self) -> Expr<T> {
+        self.into_expr()
+    }
+}
+
+pub fn parameter<P: Parameter>(parameter: &P) -> Expr<P::Type> {
+    parameter.column()
 }
 
 fn boxed<T>(expr: Expr<T>) -> Box<Node> {

@@ -168,6 +168,16 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
         }
 
+        impl ::linqrs::query::SqlRow for #ident {
+            type Columns = #columns_ident;
+
+            const COLUMN_NAMES: &'static [&'static str] = <Self as ::linqrs::query::Entity>::COLUMNS;
+
+            fn row_columns(table: ::core::option::Option<u8>) -> Self::Columns {
+                <Self as ::linqrs::query::Entity>::columns_in(table)
+            }
+        }
+
         impl ::linqrs::query::EntityValues for #ident {
             type Key = #key_type;
             const KEY: &'static [usize] = &[#(#keys),*];

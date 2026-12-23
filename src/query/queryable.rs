@@ -251,25 +251,15 @@ fn and(left: Option<Node>, right: Option<Node>) -> Option<Node> {
     }
 }
 
-fn is_bare(state: &QueryModel) -> bool {
-    matches!(state.source, Source::Table { alias: None, .. })
-        && state.filter.is_none()
-        && state.group_by.is_empty()
-        && state.projection.is_none()
-        && state.ordering.is_empty()
-        && !state.distinct
-        && !state.is_paged()
-}
-
-/// One side of a join: the table itself when the query adds nothing to it, otherwise the
-/// query as a subquery. Either way it takes the alias of `position`.
-fn join_operand(state: QueryModel, position: u8) -> Source {
-    match state.source {
-        Source::Table { name, columns, .. } if is_bare(&state) => Source::Table {
-            name,
-            columns,
-            alias: Some(position),
-        },
+/// One side of a join: the table or the SQL written by hand when the query adds nothing to it,
+/// otherwise the query as a subquery. Either way it takes the alias of `position`.
+fn join_operand(mut state: QueryModel, position: u8) -> Source {
+    let is_bare = state.is_bare();
+    match &mut state.source {
+        Source::Table { alias, .. } | Source::Sql { alias, .. } if is_bare => {
+            *alias = Some(position);
+            state.source
+        }
         _ => Source::Subquery {
             query: Box::new(state),
             alias: Some(position),
@@ -852,6 +842,15 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
 
     // Element operators
 
+    /// At most `count` rows, of which an operator takes the first. SQL written by hand that is not a
+    /// query, such as `UPDATE ... RETURNING`, has no limit: it runs to its end.
+    fn at_most(&self, count: u64) -> Queryable<E, R, Unordered, S> {
+        match self.state.as_written() {
+            Some(sql) if !sql.is_query() => self.with_state(self.state.clone()),
+            _ => self.take(count),
+        }
+    }
+
     /// The first row, with `LIMIT 1`. The database returns no row when there is none.
     ///
     /// ```no_run
@@ -867,7 +866,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" LIMIT 1"#);
     /// ```
     pub fn first(&self) -> Scalar<R, S> {
-        self.take(1).scalar(ScalarKind::Rows(Fetch::First))
+        self.at_most(1).scalar(ScalarKind::Rows(Fetch::First))
     }
 
     /// The first row or nothing, with `LIMIT 1`. Same SQL as [`first`](Self::first).
@@ -885,7 +884,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "name" = $1 LIMIT 1"#);
     /// ```
     pub fn first_or_default(&self) -> Scalar<Option<R>, S> {
-        self.take(1).scalar(ScalarKind::Rows(Fetch::FirstOrDefault))
+        self.at_most(1).scalar(ScalarKind::Rows(Fetch::FirstOrDefault))
     }
 
     /// The only row, with `LIMIT 2` so that a second row can be detected.
@@ -903,7 +902,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "id" = $1 LIMIT 2"#);
     /// ```
     pub fn single(&self) -> Scalar<R, S> {
-        self.take(2).scalar(ScalarKind::Rows(Fetch::Single))
+        self.at_most(2).scalar(ScalarKind::Rows(Fetch::Single))
     }
 
     /// The only row or nothing, with `LIMIT 2`. Same SQL as [`single`](Self::single).
@@ -921,7 +920,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// assert_eq!(sql.sql, r#"SELECT "name" FROM "users" WHERE "id" = $1 LIMIT 2"#);
     /// ```
     pub fn single_or_default(&self) -> Scalar<Option<R>, S> {
-        self.take(2).scalar(ScalarKind::Rows(Fetch::SingleOrDefault))
+        self.at_most(2).scalar(ScalarKind::Rows(Fetch::SingleOrDefault))
     }
 
     /// The row at `index`, with `LIMIT 1 OFFSET index`.

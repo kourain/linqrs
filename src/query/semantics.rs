@@ -79,7 +79,7 @@ impl Source {
     fn has(&self, table: Option<u8>, name: &str) -> bool {
         match self {
             // An entity written by hand may use columns that it does not read.
-            Source::Table { alias, .. } => *alias == table,
+            Source::Table { alias, .. } | Source::Sql { alias, .. } => *alias == table,
             Source::Subquery { query, alias } => *alias == table && query.returns(name),
             Source::Join { left, right, .. } => left.has(table, name) || right.has(table, name),
             Source::Compound { left, .. } => table.is_none() && left.returns(name),
@@ -92,7 +92,7 @@ impl QueryModel {
     fn returns(&self, name: &str) -> bool {
         match (&self.projection, &self.source) {
             (Some(nodes), _) => nodes.iter().any(|node| matches!(node, Node::Column { name: found, .. } if *found == name)),
-            (None, Source::Table { columns, .. }) => columns.contains(&name),
+            (None, Source::Table { columns, .. } | Source::Sql { columns, .. }) => columns.contains(&name),
             (None, source) => source.has(None, name),
         }
     }
@@ -114,7 +114,9 @@ impl Nulls {
                     collect(left, is_optional || *kind == JoinKind::Right, tables);
                     collect(right, is_optional || *kind == JoinKind::Left, tables);
                 }
-                Source::Table { alias: Some(table), .. } | Source::Subquery { alias: Some(table), .. } if is_optional => tables.push(*table),
+                Source::Table { alias: Some(table), .. } | Source::Subquery { alias: Some(table), .. } | Source::Sql { alias: Some(table), .. } if is_optional => {
+                    tables.push(*table);
+                }
                 _ => {}
             }
         }

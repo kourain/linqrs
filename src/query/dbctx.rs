@@ -9,7 +9,7 @@ use super::entity::assert_key;
 use super::row::read_rows;
 use super::schema::{find_table, plain};
 use super::{Migration, TableSchema};
-use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QueryModel, QuerySource, Queryable, Scalar, Snapshot, SqlQuery, SqlValue, Unordered, Updated};
+use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QueryModel, QuerySource, Queryable, RawSql, Scalar, Snapshot, SqlQuery, SqlRow, SqlRows, SqlValue, Unordered, Updated};
 
 /// A query over the whole table of `E` that runs on `S`, like `DbSet<E>`. It is a
 /// [`Queryable`], so every operator applies to it, and operators take `&self`, so a table
@@ -685,7 +685,7 @@ where
 }
 
 /// Runs `query` on an owned source, so that the future borrows nothing.
-async fn run_non_query<S>(source: S, query: SqlQuery) -> Result<usize, QueryError>
+pub(crate) async fn run_non_query<S>(source: S, query: SqlQuery) -> Result<usize, QueryError>
 where
     S: DataSource,
     for<'a> &'a S::Target: AsyncExecutor,
@@ -901,6 +901,52 @@ pub trait DbContext {
         Self::Source: AsyncContext,
     {
         self.source().applied_async()
+    }
+
+    /// A query of the rows that SQL written by hand returns, like `Database.SqlQuery<T>`, for what a
+    /// query closure cannot express. `T` is a value such as `i64` or `Option<String>`, a tuple of
+    /// values, or a struct with `#[derive(Entity)]`: see [`RawSql::query`]. The rows are not tracked;
+    /// for those of a table that are, call [`from_sql`](Queryable::from_sql) on it.
+    ///
+    /// ```ignore
+    /// let ages: Vec<i32> = db.sql_query(sql!("SELECT age FROM users WHERE id > {}", 7)).to_list()?;
+    /// let running = "SELECT id, sum(total) OVER (ORDER BY id) FROM orders";
+    /// let totals = db.sql_query::<(i64, f64)>(RawSql::trusted(running));
+    /// let over_budget = query!(totals.where_(|(_, total)| total > 100.0).order_by(|(id, _)| id)).first_or_default_async().await?;
+    /// ```
+    fn sql_query<T: SqlRow>(&self, sql: RawSql) -> Queryable<SqlRows<T>, T, Unordered, Self::Source> {
+        sql.query().with_source(self.source().clone())
+    }
+
+    /// Runs SQL written by hand and returns the number of rows it changed, like
+    /// `Database.ExecuteSql`. It runs at once, in the transaction that is open: it does not wait for
+    /// `save_changes`, and the entities that were loaded before keep their values.
+    ///
+    /// It may be several statements. Rows that they return are ignored, and those that a trigger or a
+    /// foreign key changes are not counted.
+    ///
+    /// ```ignore
+    /// let archived = db.execute_sql(sql!("INSERT INTO archive SELECT * FROM orders WHERE total < {}", 5))?;
+    /// ```
+    fn execute_sql(&self, sql: RawSql) -> Result<usize, QueryError>
+    where
+        <Self::Source as DataSource>::Target: Executor,
+    {
+        sql.execute_on(self.source().target())
+    }
+
+    /// Runs SQL written by hand asynchronously, like `Database.ExecuteSqlAsync`, and returns the
+    /// number of rows it changed, as [`execute_sql`](Self::execute_sql) does.
+    ///
+    /// ```ignore
+    /// let archived = db.execute_sql_async(sql!("INSERT INTO archive SELECT * FROM orders WHERE total < {}", 5)).await?;
+    /// ```
+    fn execute_sql_async(&self, sql: RawSql) -> impl Future<Output = Result<usize, QueryError>>
+    where
+        for<'a> &'a <Self::Source as DataSource>::Target: AsyncExecutor,
+    {
+        let query = sql.to_sql(AsyncExecutor::dialect(&self.source().target()));
+        run_non_query(self.source().clone(), query)
     }
 
     /// Writes the pending changes of every table, like `SaveChanges`. See

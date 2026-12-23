@@ -13,8 +13,8 @@ use rusqlite::types::{Value, ValueRef};
 
 /// Functions that are defined together.
 struct Group {
-    /// What the translator writes into a query that needs the group. Values are always
-    /// parameters and names are always quoted, so it does not appear otherwise.
+    /// What a query that needs the group has in it, in lower case. In one from the translator,
+    /// values are parameters and names are quoted, so it does not appear otherwise.
     marks: &'static [&'static str],
     /// A query that compiles only on a connection that has the group.
     probe: &'static str,
@@ -23,7 +23,7 @@ struct Group {
 
 const GROUPS: &[Group] = &[
     Group {
-        marks: &["FLOOR(", "CEILING(", "SQRT(", "POWER("],
+        marks: &["floor(", "ceiling(", "sqrt(", "power("],
         probe: "SELECT power(floor(1), ceiling(sqrt(1)))",
         define: define_math,
     },
@@ -41,22 +41,22 @@ const GROUPS: &[Group] = &[
     },
 ];
 
-impl Group {
-    fn is_used_by(&self, sql: &str) -> bool {
-        self.marks.iter().any(|mark| sql.contains(mark))
-    }
+/// The groups that `sql` needs. SQL written by hand has the names in any letter case.
+fn groups(sql: &str) -> impl Iterator<Item = &'static Group> {
+    let sql = sql.to_ascii_lowercase();
+    GROUPS.iter().filter(move |group| group.marks.iter().any(|mark| sql.contains(mark)))
 }
 
-/// Whether `sql`, rendered by the translator, calls a function defined here.
+/// Whether `sql` calls a function defined here.
 pub(crate) fn needs_functions(sql: &str) -> bool {
-    GROUPS.iter().any(|group| group.is_used_by(sql))
+    groups(sql).next().is_some()
 }
 
 /// Defines the functions that `sql` calls and `connection` does not have. Those it has stay:
 /// SQLite refuses to replace a function while another query of the connection runs, and
 /// prepares every cached statement again after it did.
 pub(crate) fn define_functions(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
-    for group in GROUPS.iter().filter(|group| group.is_used_by(sql)) {
+    for group in groups(sql) {
         if connection.prepare(group.probe).is_err() {
             (group.define)(connection)?;
         }
@@ -203,6 +203,20 @@ mod decimals {
             Ok(sum.flatten().map(decimal_text))
         }
     }
+}
+
+/// Whether `sql` is certainly one statement that changes rows, as all are that `execute_update`,
+/// `execute_delete` and `save_changes` run. After it, SQLite has the number of its rows; after others,
+/// such as `CREATE TABLE`, it still has the one of an earlier statement.
+pub(crate) fn is_one_write(sql: &str) -> bool {
+    let first = sql.split(|ch: char| !ch.is_ascii_alphabetic()).next().unwrap_or_default();
+    ["INSERT", "UPDATE", "DELETE", "REPLACE"].iter().any(|verb| first.eq_ignore_ascii_case(verb)) && !sql.contains(';')
+}
+
+/// The number of rows that a `sqlx` connection changed since it was opened.
+#[cfg(feature = "db-sqlite-async")]
+pub(crate) async fn total_changes(connection: &mut sqlx::SqliteConnection) -> Result<u64, super::QueryError> {
+    on_handle(connection, |connection| Ok(connection.total_changes())).await
 }
 
 /// Runs `run` on the SQLite handle of a `sqlx` connection, for what `sqlx` has no function for.

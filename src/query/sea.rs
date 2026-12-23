@@ -1,11 +1,12 @@
 //! Translation into [`sea_query`], the query builder behind SeaORM.
 
 use sea_query::{
-    Alias, Asterisk, BinOper, CaseStatement, Expr as SeaExpr, ExprTrait, Func, JoinType, Keyword, LikeExpr, Order, Query, SelectStatement, UnionType,
+    Alias, Asterisk, BinOper, CaseStatement, Expr as SeaExpr, ExprTrait, Func, IntoIden, JoinType, Keyword, LikeExpr, Order, Query, SelectStatement, TableRef,
+    UnionType,
 };
 
 use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, Node};
-use super::{Direction, JoinKind, NumberType, QueryModel, SetOperator, Source, Statement, Translator, Value, semantics};
+use super::{Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, semantics};
 
 /// Translates queries into [`sea_query::SelectStatement`]. Build the statement with any
 /// sea-query backend, such as `PostgresQueryBuilder`, or hand it to SeaORM or
@@ -132,7 +133,38 @@ fn from(query: &mut SelectStatement, source: &Source, aliases: &mut usize) {
             combined.union(union_type, right);
             query.from_subquery(combined, alias(aliases));
         }
+        Source::Sql { sql, columns, named, alias } => {
+            query.from(written(sql, columns, *named, *alias));
+        }
     }
+}
+
+/// SQL written by hand as a table: a function without a name is only its argument in parentheses.
+fn written(sql: &RawSql, columns: &[&str], named: bool, alias: Option<u8>) -> TableRef {
+    let position = alias.unwrap_or(0);
+    let sql = raw(&sql.subquery(position, (!named).then_some(columns)));
+    TableRef::FunctionCall(Func::cust(Alias::new("")).arg(sql), join_alias(position).into_iden())
+}
+
+/// The text and values of `sql`. sea-query puts values into text where it finds the placeholder of
+/// the backend, `?` or `$1`, but the backend is not known here. So both are there, and one of them is
+/// in a comment: PostgreSQL ends the first one at the second `*/`, for its comments nest, while MySQL
+/// and SQLite end it at the first and have another one after the text, from `--` to the line's end.
+fn raw(sql: &RawSql) -> SeaExpr {
+    let mut parts: Vec<SeaExpr> = Vec::new();
+    for part in sql.parts() {
+        parts.push(match part {
+            SqlPart::Text(text) => SeaExpr::cust(text.clone()),
+            SqlPart::Param(param) => value(param),
+        });
+    }
+    let count = parts.len();
+    if count == 1 {
+        return parts.remove(0);
+    }
+    let numbers: String = (1..=count).map(|number| format!(" ${number}")).collect();
+    parts.extend([SeaExpr::cust("--"), SeaExpr::cust("*/")]);
+    SeaExpr::cust_with_exprs(format!("/* /* */ {}? ${}{numbers}\n", "? ".repeat(count), count + 2), parts)
 }
 
 fn join(query: &mut SelectStatement, kind: JoinKind, right: &Source, on: Option<&Node>, aliases: &mut usize) {
@@ -155,7 +187,10 @@ fn join(query: &mut SelectStatement, kind: JoinKind, right: &Source, on: Option<
             let join_type = if kind == JoinKind::Cross { JoinType::InnerJoin } else { join_type };
             query.join_subquery(join_type, inner, join_alias(*position), condition);
         }
-        _ => unreachable!("the right side of a join is a table or a subquery with an alias"),
+        Source::Sql { sql, columns, named, alias } => {
+            query.join(join_type, written(sql, columns, *named, *alias), condition);
+        }
+        _ => unreachable!("the right side of a join has an alias"),
     }
 }
 
@@ -173,10 +208,10 @@ fn operand(model: &QueryModel, aliases: &mut usize) -> SelectStatement {
 
 fn all_columns(query: &mut SelectStatement, source: &Source) {
     match source {
-        Source::Table { columns, alias: None, .. } => {
+        Source::Table { columns, alias: None, .. } | Source::Sql { columns, alias: None, .. } => {
             query.columns(columns.iter().map(|column| Alias::new(*column)));
         }
-        Source::Table { columns, alias: Some(position), .. } => {
+        Source::Table { columns, alias: Some(position), .. } | Source::Sql { columns, alias: Some(position), .. } => {
             query.columns(columns.iter().map(|column| (join_alias(*position), Alias::new(*column))));
         }
         Source::Subquery { alias: Some(position), .. } => {
@@ -193,6 +228,7 @@ fn all_columns(query: &mut SelectStatement, source: &Source) {
 }
 
 fn select(model: &QueryModel, aliases: &mut usize) -> SelectStatement {
+    let model = &*model.qualified();
     let mut query = Query::select();
     if model.distinct {
         query.distinct();

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::tracker::{Tracker, TransactionEnd};
-use super::{Change, DataSource, EntityValues, Scalar, Snapshot, Updated};
+use super::{Change, DataSource, EntityValues, Queryable, RawSql, Scalar, Snapshot, SqlRow, SqlRows, Unordered, Updated};
 
 mod sealed {
     pub trait Sealed {}
@@ -186,6 +186,16 @@ impl<C: SharedDriver> SharedConnection<C> {
 
     pub(crate) fn tracker(&self) -> MutexGuard<'_, Tracker> {
         lock(&self.inner.tracker)
+    }
+
+    /// A query of the rows that SQL written by hand returns, like `Database.SqlQuery<T>`. See
+    /// `DbContext::sql_query`.
+    ///
+    /// ```ignore
+    /// let largest: Option<f64> = conn.sql_query(sql!("SELECT max(total) FROM orders")).single().execute()?;
+    /// ```
+    pub fn sql_query<T: SqlRow>(&self, sql: RawSql) -> Queryable<SqlRows<T>, T, Unordered, Self> {
+        sql.query().with_source(self.clone())
     }
 
     /// Queues `change` for the next `save_changes`. Tables call it from `add`, `update` and

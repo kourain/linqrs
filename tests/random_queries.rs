@@ -3,6 +3,7 @@
 
 use linqrs::query::macro_support as sql;
 use linqrs::query::{Entity, Expr, IntoExpr, Queryable, SeaQuery, Sqlite, Unordered};
+use linqrs::sql;
 use rusqlite::Connection;
 
 #[derive(Entity, Debug, Clone, PartialEq)]
@@ -36,6 +37,14 @@ fn items() -> (Connection, Vec<Item>) {
         }
     }
     (connection, items)
+}
+
+/// The items, from their table or from SQL written by hand, and which of them it is.
+fn source(random: &mut Random) -> (Queryable<Item, Item>, &'static str) {
+    match random.flip() {
+        true => (Item::query(), "items"),
+        false => (Item::query().from_sql(sql!("SELECT name, id, count, size FROM items WHERE id > {}", 0)), "items.from_sql(...)"),
+    }
 }
 
 /// A xorshift generator.
@@ -194,18 +203,19 @@ fn conditions_hold_for_the_same_rows() {
     for _ in 0..1500 {
         let depth = 1 + random.below(3) as u32;
         let condition = Condition::random(&mut random, depth);
+        let (query, _) = source(&mut random);
         let holds: Vec<bool> = items.iter().map(|item| condition.holds(item)).collect();
         let ids: Vec<i64> = items.iter().filter(|item| condition.holds(item)).map(|item| item.id).collect();
 
-        let found = Item::query().where_(|i| condition.sql(i)).order_by(|i| i.id.into_expr()).select(|i| i.id.into_expr());
+        let found = query.where_(|i| condition.sql(i)).order_by(|i| i.id.into_expr()).select(|i| i.id.into_expr());
         assert_eq!(found.to_list_on(&connection).unwrap(), ids, "{condition:?}\n{}", found.to_sql(&Sqlite).sql);
         let text = found.translate(&SeaQuery).to_string(sea_query::SqliteQueryBuilder);
         let by_sea_query: Vec<i64> = connection.prepare(&text).unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(by_sea_query, ids, "{condition:?}\n{text}");
 
-        let read = Item::query().order_by(|i| i.id.into_expr()).select(|i| condition.sql(i));
+        let read = query.order_by(|i| i.id.into_expr()).select(|i| condition.sql(i));
         assert_eq!(read.to_list_on(&connection).unwrap(), holds, "{condition:?}\n{}", read.to_sql(&Sqlite).sql);
-        let all = Item::query().all(|i| condition.sql(i));
+        let all = query.all(|i| condition.sql(i));
         assert_eq!(all.execute_on(&connection).unwrap(), !holds.contains(&false), "{condition:?}\n{}", all.to_sql(&Sqlite).sql);
     }
 }
@@ -292,11 +302,12 @@ fn distinct(mut items: Vec<Item>) -> Vec<Item> {
 
 impl Chain<Item> {
     fn random(random: &mut Random, items: &[Item], may_nest: bool) -> Self {
+        let (query, log) = source(random);
         let mut chain = Chain {
-            query: Queryable::new(),
+            query,
             rows: items.to_vec(),
             is_ordered: false,
-            log: "items".to_owned(),
+            log: log.to_owned(),
         };
         for _ in 0..random.below(6) {
             chain = match random.below(8) {

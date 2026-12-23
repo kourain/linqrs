@@ -1,11 +1,18 @@
 use super::expr::{AggregateFunction, Assignment, BinaryOp, Function, LikeKind, Node};
-use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, SetOperator, Source, Statement, Translator, Value, ValueKind, semantics};
+use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, ValueKind, semantics};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SqlQuery {
     pub sql: String,
     pub params: Vec<Value>,
+}
+
+/// SQL written by hand, with the placeholders of `dialect`.
+pub(crate) fn raw<D: Dialect + ?Sized>(dialect: &D, sql: &RawSql) -> SqlQuery {
+    let mut writer = Writer::new(dialect);
+    writer.raw(sql);
+    writer.finish()
 }
 
 /// `DELETE` of the rows of `table` that `model` selects, for `execute_delete`.
@@ -40,8 +47,9 @@ pub(crate) fn rows_of_keys<D: Dialect + ?Sized>(dialect: &D, model: &QueryModel,
     let mut model = model.clone();
     let is_paged = model.is_paged();
     let (skip, take) = (model.skip.take(), model.take.take());
-    if is_paged && model.distinct {
-        // `DISTINCT` applies after the rows are numbered, so it goes into a subquery.
+    if is_paged && (model.distinct || matches!(model.source, Source::Sql { .. })) {
+        // `DISTINCT` applies after the rows are numbered, so it goes into a subquery, and so does
+        // SQL written by hand, whose columns only a `select` qualifies.
         let ordering = std::mem::take(&mut model.ordering);
         model = QueryModel::new(Source::Subquery {
             query: Box::new(model),
@@ -265,7 +273,10 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
 
     fn statement(&mut self, statement: Statement<'_>) {
         match statement {
-            Statement::Select(model) => self.select(model),
+            Statement::Select(model) => match model.as_written() {
+                Some(sql) => self.raw(sql),
+                None => self.select(model),
+            },
             Statement::Count(model) => {
                 self.sql.push_str("SELECT COUNT(*)");
                 self.over(model);
@@ -327,7 +338,17 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         }
     }
 
+    fn raw(&mut self, sql: &RawSql) {
+        for part in sql.parts() {
+            match part {
+                SqlPart::Text(text) => self.sql.push_str(text),
+                SqlPart::Param(value) => self.param(value.clone()),
+            }
+        }
+    }
+
     fn select(&mut self, state: &QueryModel) {
+        let state = &*state.qualified();
         self.sql.push_str("SELECT ");
         if state.distinct {
             self.sql.push_str("DISTINCT ");
@@ -409,7 +430,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
 
     fn all_columns(&mut self, source: &Source) {
         match source {
-            Source::Table { columns, alias, .. } => self.list(columns, |writer, column| {
+            Source::Table { columns, alias, .. } | Source::Sql { columns, alias, .. } => self.list(columns, |writer, column| {
                 if let Some(alias) = alias {
                     writer.join_alias(*alias);
                     writer.sql.push('.');
@@ -464,6 +485,13 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push_str(") AS ");
                 self.alias();
             }
+            Source::Sql { sql, columns, named, alias } => {
+                let position = alias.unwrap_or(0);
+                self.sql.push('(');
+                self.raw(&sql.subquery(position, (!named).then_some(columns)));
+                self.sql.push_str(") AS ");
+                self.join_alias(position);
+            }
         }
     }
 
@@ -482,13 +510,13 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
 
     /// The `WHERE` clause of an `UPDATE` or `DELETE` that changes the rows `model` selects:
     /// its own filter, or else `key IN (SELECT key ...)`, as Entity Framework does for a query
-    /// with `Skip` or `Take`.
+    /// with `Skip`, `Take` or `FromSql`.
     fn rows_of(&mut self, key: &[&'static str], model: &QueryModel) {
         if filters_only(model) {
             self.filter(model);
             return;
         }
-        assert!(!key.is_empty(), "execute_update and execute_delete need a key on a query with skip, take or distinct");
+        assert!(!key.is_empty(), "execute_update and execute_delete need a key on a query with skip, take, distinct or from_sql");
         let columns: Vec<Node> = key.iter().map(|name| Node::column(name)).collect();
         self.sql.push_str(" WHERE ");
         if key.len() > 1 {

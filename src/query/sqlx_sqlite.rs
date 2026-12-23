@@ -3,7 +3,7 @@
 use sqlx::sqlite::{SqliteArguments, SqliteRow};
 use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool, TypeInfo, ValueRef};
 
-use super::sqlite_functions::define_functions_async;
+use super::sqlite_functions::{define_functions_async, is_one_write, total_changes};
 use super::execute::next_item;
 use super::{AsyncExecutor, AsyncStreamExecutor, QueryError, Sqlite, SqlQuery, Value};
 
@@ -83,14 +83,24 @@ async fn fetch_on(connection: &mut SqliteConnection, query: SqlQuery) -> Result<
     read(statement(query).fetch_all(connection).await)
 }
 
-/// Runs a statement without rows on `connection` and returns the number of rows it changed.
+/// Runs SQL, which may be several statements, on `connection` and returns the number of rows it
+/// changed.
 async fn execute_on(connection: &mut SqliteConnection, query: SqlQuery) -> Result<u64, QueryError> {
     define_functions_async(&mut *connection, &query.sql).await?;
-    statement(query).execute(connection).await.map(|done| done.rows_affected()).map_err(QueryError::database)
+    let before = if is_one_write(&query.sql) { None } else { Some(total_changes(connection).await?) };
+    let changed = statement(query).execute(&mut *connection).await.map_err(QueryError::database)?.rows_affected();
+    let Some(before) = before else {
+        return Ok(changed);
+    };
+    // For a statement such as `CREATE TABLE`, the driver counts the rows of an earlier one again. The
+    // difference counts those that a trigger or a foreign key changed. So the smaller number is
+    // right, unless the SQL does both.
+    Ok(changed.min(total_changes(connection).await?.wrapping_sub(before)))
 }
 
 /// The query with its parameters bound. The SQL text comes from the translator, which puts
-/// every value in a parameter, so it is safe to run.
+/// every value in a parameter, or from the caller, who vouches for it with `sql!` or
+/// `RawSql::trusted`, so it is safe to run.
 fn statement(query: SqlQuery) -> sqlx::query::Query<'static, sqlx::Sqlite, SqliteArguments> {
     query.params.into_iter().fold(sqlx::query(AssertSqlSafe(query.sql)), |statement, param| match param {
         Value::Null => statement.bind(None::<i64>),
@@ -137,13 +147,14 @@ mod shared {
     use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
     use super::{execute_on, fetch_on, stream_on};
+    use crate::query::dbctx::run_non_query;
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, plain};
     use crate::query::shared::{Scope, Sealed, row_of};
     use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{AsyncContext, AsyncDatabase, AsyncExecutor, AsyncStreamExecutor, Batch, EntityValues, FromRow, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
+    use crate::query::{AsyncContext, AsyncDatabase, AsyncExecutor, AsyncStreamExecutor, Batch, EntityValues, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
 
     /// A connection of its own, or one borrowed from a pool and given back when the last
     /// clone of the [`SharedConnection`] is dropped.
@@ -426,6 +437,16 @@ mod shared {
             self.tracker().start_commit(save);
             self.commit_save(&mut connection, false).await?;
             Ok(written)
+        }
+
+        /// Runs SQL written by hand and returns the number of rows it changed, like
+        /// `ExecuteSqlAsync`. See `DbContext::execute_sql`.
+        ///
+        /// ```ignore
+        /// let closed = conn.execute_sql_async(sql!("UPDATE orders SET closed = 1 WHERE total < {}", 5)).await?;
+        /// ```
+        pub fn execute_sql_async(&self, sql: RawSql) -> impl Future<Output = Result<usize, QueryError>> + use<> {
+            run_non_query(self.clone(), sql.to_sql(&Sqlite))
         }
 
         /// Runs several queries together and returns their results, in order. They run

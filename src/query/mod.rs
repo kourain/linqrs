@@ -22,6 +22,9 @@
 //! let sql = adults.to_sql(&Postgres);
 //! assert_eq!(sql.sql, r#"SELECT "id", "name", "age" FROM "users" WHERE "age" >= $1 AND "name" LIKE $2 ESCAPE '\' ORDER BY "name""#);
 //! ```
+//!
+//! What a closure cannot express is SQL written by hand with [`sql!`](macro@crate::sql): see
+//! [`RawSql`].
 
 #[cfg(feature = "sql")]
 mod dialect;
@@ -46,6 +49,7 @@ mod projection;
 #[cfg(feature = "sql")]
 mod batch;
 mod queryable;
+mod raw;
 mod row;
 mod semantics;
 #[cfg(feature = "dbctx")]
@@ -97,6 +101,7 @@ pub use linqrs_macros::DbContext;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};
 pub use projection::Projection;
 pub use queryable::{Ordered, QueryOperand, Queryable, Scalar, Unordered};
+pub use raw::{RawSql, SqlPart, SqlRow, SqlRows};
 pub use row::{FromRow, FromValue, QueryError, RowReader};
 #[cfg(feature = "sea-query")]
 pub use sea::SeaQuery;

@@ -1,9 +1,10 @@
 //! [`Executor`] for `rusqlite`, with the `db-sqlite` feature.
 
+use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::{ToSqlOutput, Value as SqliteValue, ValueRef};
-use rusqlite::{Connection, ToSql, Transaction};
+use rusqlite::{Connection, Statement, ToSql, Transaction};
 
-use super::sqlite_functions::{define_functions, needs_functions};
+use super::sqlite_functions::{define_functions, is_one_write, needs_functions};
 use super::{Executor, QueryError, Sqlite, SqlQuery, Value};
 
 impl Executor for Connection {
@@ -59,12 +60,36 @@ fn prepare_functions(connection: &Connection, query: &SqlQuery) -> Result<(), Qu
     Ok(())
 }
 
-/// Runs a statement without rows and returns the number of rows it changed.
+/// Runs SQL, which may be several statements, and returns the number of rows it changed.
 fn execute(connection: &Connection, query: &SqlQuery) -> Result<u64, QueryError> {
     prepare_functions(connection, query)?;
-    let mut statement = connection.prepare_cached(&query.sql).map_err(QueryError::database)?;
-    let changed = statement.execute(rusqlite::params_from_iter(query.params.iter().map(Param))).map_err(QueryError::database)?;
-    Ok(changed as u64)
+    if is_one_write(&query.sql) {
+        let mut statement = connection.prepare_cached(&query.sql).map_err(QueryError::database)?;
+        run_to_end(&mut statement, &query.params)?;
+        return Ok(connection.changes());
+    }
+    let mut statements = rusqlite::Batch::new(connection, &query.sql);
+    let mut params = query.params.as_slice();
+    let mut changed = 0;
+    // SQLite compiles a statement when the ones before it have run, so it may use their tables.
+    while let Some(mut statement) = statements.next().map_err(QueryError::database)? {
+        let (own, rest) = params.split_at(statement.parameter_count().min(params.len()));
+        params = rest;
+        let before = connection.total_changes();
+        run_to_end(&mut statement, own)?;
+        if connection.total_changes() != before {
+            changed += connection.changes();
+        }
+    }
+    Ok(changed)
+}
+
+/// Runs `statement` until it is done, which one with rows, such as those of `RETURNING`, is after the
+/// last of them.
+fn run_to_end(statement: &mut Statement<'_>, params: &[Value]) -> Result<(), QueryError> {
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter().map(Param))).map_err(QueryError::database)?;
+    while rows.next().map_err(QueryError::database)?.is_some() {}
+    Ok(())
 }
 
 fn fetch(connection: &Connection, query: &SqlQuery) -> Result<Vec<Vec<Value>>, QueryError> {
@@ -131,7 +156,7 @@ mod shared {
     use crate::query::row::read_rows;
     use crate::query::shared::{Scope, Sealed, row_of};
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
+    use crate::query::{Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, Value};
 
     impl Sealed for Connection {}
 
@@ -273,6 +298,16 @@ mod shared {
                     Err(error)
                 }
             }
+        }
+
+        /// Runs SQL written by hand and returns the number of rows it changed, like `ExecuteSql`. See
+        /// `DbContext::execute_sql`.
+        ///
+        /// ```ignore
+        /// let closed = conn.execute_sql(sql!("UPDATE orders SET closed = 1 WHERE total < {}", 5))?;
+        /// ```
+        pub fn execute_sql(&self, sql: RawSql) -> Result<usize, QueryError> {
+            sql.execute_on(self)
         }
 
         /// Runs several queries together and returns their results, in order. They run

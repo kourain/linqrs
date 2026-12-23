@@ -1,4 +1,7 @@
-use super::{Node, Value};
+#[cfg(any(feature = "sql", feature = "sea-query"))]
+use std::borrow::Cow;
+
+use super::{Node, RawSql, Value};
 
 /// The translator-independent form of a query: the intermediate representation that
 /// [`Translator`]s turn into SQL or into another library's query builder.
@@ -80,6 +83,47 @@ impl QueryModel {
     pub fn is_paged(&self) -> bool {
         self.skip.is_some() || self.take.is_some()
     }
+
+    /// Whether the query returns the rows of its source as they are.
+    pub(crate) fn is_bare(&self) -> bool {
+        let selects_all = match (&self.projection, &self.source) {
+            (None, _) => true,
+            (Some(nodes), Source::Sql { columns, named: false, .. }) => {
+                nodes.len() == columns.len() && nodes.iter().zip(*columns).all(|(node, column)| matches!(node, Node::Column { name, .. } if name == column))
+            }
+            _ => false,
+        };
+        selects_all && self.filter.is_none() && self.group_by.is_empty() && self.ordering.is_empty() && !self.distinct && !self.is_paged()
+    }
+
+    /// The SQL written by hand that returns the rows of the query as it is, since nothing was added
+    /// to it and its columns are read by their position.
+    pub(crate) fn as_written(&self) -> Option<&RawSql> {
+        match &self.source {
+            Source::Sql { sql, named: false, .. } if self.is_bare() => Some(sql),
+            _ => None,
+        }
+    }
+
+    /// The query with the columns qualified that it reads from SQL written by hand, which gets the
+    /// alias `j0`. The SQL may lack one of them, and SQLite takes a quoted name that is no column
+    /// for a string, unless it is qualified.
+    #[cfg(any(feature = "sql", feature = "sea-query"))]
+    pub(crate) fn qualified(&self) -> Cow<'_, Self> {
+        if !matches!(self.source, Source::Sql { alias: None, .. }) {
+            return Cow::Borrowed(self);
+        }
+        let mut model = self.clone();
+        if let Source::Sql { alias, .. } = &mut model.source {
+            *alias = Some(0);
+        }
+        let conditions = model.filter.iter_mut().chain(&mut model.having);
+        let values = model.group_by.iter_mut().chain(model.projection.iter_mut().flatten());
+        for node in conditions.chain(values).chain(model.ordering.iter_mut().map(|(key, _)| key)) {
+            node.qualify(0);
+        }
+        Cow::Owned(model)
+    }
 }
 
 /// Where a query reads its rows from.
@@ -101,7 +145,7 @@ pub enum Source {
         /// names the subquery `t0`, `t1` and so on.
         alias: Option<u8>,
     },
-    /// Two sources joined on a condition. `right` is always a table or a subquery.
+    /// Two sources joined on a condition. `right` is never a join or a compound.
     Join {
         kind: JoinKind,
         left: Box<Source>,
@@ -114,6 +158,18 @@ pub enum Source {
         operator: SetOperator,
         left: Box<QueryModel>,
         right: Box<QueryModel>,
+    },
+    /// SQL written by hand, from `from_sql` and `sql_query`, read as a subquery.
+    Sql {
+        sql: RawSql,
+        /// The names of its columns in the query.
+        columns: &'static [&'static str],
+        /// Whether the SQL returns its columns by these names, in any order. If not, it returns
+        /// them in this order, and the translator gives them the names.
+        named: bool,
+        /// The position in a join. `None` outside joins, where the columns are not qualified,
+        /// although the SQL may lack one of them: the translators of this crate qualify them.
+        alias: Option<u8>,
     },
 }
 

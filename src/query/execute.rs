@@ -25,8 +25,9 @@ pub trait Executor {
     /// ```
     fn fetch(&self, query: &SqlQuery) -> Result<Vec<Vec<Value>>, QueryError>;
 
-    /// Runs `query`, an `UPDATE`, `DELETE` or other statement without rows, and returns the
-    /// number of rows it changed, like `ExecuteNonQuery`.
+    /// Runs `query`, an `UPDATE`, `DELETE` or other statement whose rows are not read, and returns
+    /// the number of rows it changed, like `ExecuteNonQuery`. SQL from `execute_sql` may be several
+    /// statements.
     ///
     /// ```ignore
     /// let changed = connection.execute_non_query(&query!(User::query().where_(|u| u.age < 18)).to_delete_sql(&Sqlite))?;
@@ -101,8 +102,9 @@ pub trait AsyncExecutor: Sized {
     /// ```
     fn fetch(self, query: SqlQuery) -> impl Future<Output = Result<Vec<Vec<Value>>, QueryError>> + Send;
 
-    /// Runs `query`, an `UPDATE`, `DELETE` or other statement without rows, and returns the
-    /// number of rows it changed, like `ExecuteNonQueryAsync`.
+    /// Runs `query`, an `UPDATE`, `DELETE` or other statement whose rows are not read, and returns
+    /// the number of rows it changed, like `ExecuteNonQueryAsync`. SQL from `execute_sql_async` may
+    /// be several statements.
     ///
     /// ```ignore
     /// let changed = (&pool).execute_non_query(query!(User::query().where_(|u| u.age < 18)).to_delete_sql(&Sqlite)).await?;
