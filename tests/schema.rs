@@ -70,6 +70,36 @@ fn tables_are_created_as_entity_framework_creates_them() {
     assert_eq!(Db::tables().iter().map(TableSchema::name).collect::<Vec<_>>(), ["users", "orders"]);
 }
 
+/// A macro may write an entity and its context with types that it was given.
+#[test]
+fn a_type_from_a_macro_is_like_one_that_was_written() {
+    macro_rules! context {
+        ($number:ty, $table:ty) => {
+            #[derive(Entity, Debug)]
+            #[entity(table = "items")]
+            struct Item {
+                id: $number,
+                #[entity(row_version)]
+                version: $number,
+            }
+
+            #[derive(DbContext)]
+            struct Items {
+                item: $table,
+            }
+        };
+    }
+    context!(i64, Table<Item, SharedConnection<rusqlite::Connection>>);
+
+    let db = Items::new(SharedConnection::new(rusqlite::Connection::open_in_memory().unwrap()));
+    db.ensure_created().unwrap();
+    let mut item = Item { id: 0, version: 1 };
+    let added = db.item.add(&item);
+    db.save_changes().unwrap();
+    assert!(added.assign_key(&mut item));
+    assert_eq!((item.id, item.version), (1, 1));
+}
+
 /// The type of a column comes from the type of its field, whatever name the field gives it.
 #[test]
 fn columns_take_their_type_from_the_rust_type() {

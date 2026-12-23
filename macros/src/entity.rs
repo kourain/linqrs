@@ -157,6 +157,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     Ok(quote! {
         #[doc = #doc]
         #[derive(Debug, Clone, Copy)]
+        #[allow(dead_code)]
         #vis struct #columns_ident {
             #(#handle_fields,)*
         }
@@ -313,10 +314,18 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<StructAttributes> {
     Ok(found)
 }
 
+/// The type that was written: one that a `macro_rules!` macro was given has a group around it.
+pub fn ungrouped(ty: &Type) -> &Type {
+    match ty {
+        Type::Group(group) => ungrouped(&group.elem),
+        ty => ty,
+    }
+}
+
 /// Whether `ty` is written as a primitive integer type, such as `i64`.
 fn is_integer(ty: &Type) -> bool {
     const INTEGERS: &[&str] = &["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"];
-    match ty {
+    match ungrouped(ty) {
         Type::Path(path) => path.qself.is_none() && path.path.get_ident().is_some_and(|ident| INTEGERS.contains(&ident.to_string().as_str())),
         _ => false,
     }

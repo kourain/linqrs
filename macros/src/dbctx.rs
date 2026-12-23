@@ -3,6 +3,8 @@ use quote::{ToTokens, quote};
 use syn::spanned::Spanned;
 use syn::{Attribute, Data, DeriveInput, Field, Fields, GenericArgument, PathArguments, Type};
 
+use crate::entity::ungrouped;
+
 /// The source type of a `Table<E, S>` or `Queryable<E, R, O, S>` field, or `None` for a field
 /// of another type.
 fn table_source(ty: &Type) -> Option<&Type> {
@@ -11,7 +13,7 @@ fn table_source(ty: &Type) -> Option<&Type> {
 
 /// The entity and source types of a `Table<E, S>` or `Queryable<E, R, O, S>` field.
 fn table_types(ty: &Type) -> Option<(&Type, &Type)> {
-    let Type::Path(path) = ty else {
+    let Type::Path(path) = ungrouped(ty) else {
         return None;
     };
     let segment = path.path.segments.last()?;
