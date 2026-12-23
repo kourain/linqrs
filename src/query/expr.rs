@@ -142,6 +142,10 @@ pub enum BinaryOp {
     Div,
     /// `%`, from `%`.
     Rem,
+    /// `&`, from `&` between integers or sets of flags.
+    BitAnd,
+    /// `|`, from `|` between integers or sets of flags.
+    BitOr,
 }
 
 /// The types of numbers that SQL tells apart, for the conversion of a [`Node::Cast`].

@@ -143,9 +143,90 @@ pub fn ends_with(target: Expr<String>, pattern: Expr<String>) -> Expr<bool> {
     like(target, pattern, LikeKind::EndsWith)
 }
 
-pub fn contains(target: Expr<String>, pattern: Expr<String>) -> Expr<bool> {
-    like(target, pattern, LikeKind::Contains)
+/// What `contains` and `is_empty` ask of a text or of a set of flags.
+#[diagnostic::on_unimplemented(
+    message = "`contains` and `is_empty` ask about a text or a set of flags, not about `{Self}`",
+    note = "a set of flags is `BitFlags` of the crate `enumflags2`, with the feature `enumflags2`"
+)]
+pub trait Contains: Sized {
+    fn contains(target: Node, part: Node) -> Node;
+
+    /// The value without anything in it.
+    fn empty() -> Value;
 }
+
+impl Contains for String {
+    fn contains(target: Node, part: Node) -> Node {
+        Node::Like {
+            target: Box::new(target),
+            pattern: Box::new(part),
+            kind: LikeKind::Contains,
+        }
+    }
+
+    fn empty() -> Value {
+        Value::Text(String::new())
+    }
+}
+
+pub fn contains<T: Contains>(target: Expr<T>, part: Expr<T>) -> Expr<bool> {
+    Expr::new(T::contains(target.into_node(), part.into_node()))
+}
+
+pub fn is_empty<T: Contains>(operand: Expr<T>) -> Expr<bool> {
+    binary(BinaryOp::Eq, operand, Expr::new(Node::Value(T::empty())))
+}
+
+/// What a closure writes beside a `T` in `contains`, `intersects`, `&` and `|`: a value of `T`,
+/// or one flag for a set of flags, as the methods and operators of `BitFlags` take both.
+#[diagnostic::on_unimplemented(message = "`{Self}` is not a value that a query can use beside a `{T}`")]
+pub trait PartOf<T> {
+    fn part(&self) -> Expr<T>;
+}
+
+impl<V: SqlValue<String> + ?Sized> PartOf<String> for V {
+    fn part(&self) -> Expr<String> {
+        value(self)
+    }
+}
+
+pub fn part<T, V: PartOf<T> + ?Sized>(value: &V) -> Expr<T> {
+    value.part()
+}
+
+/// Types whose bits `&` and `|` combine: the integers, and the sets of flags of `enumflags2`.
+#[diagnostic::on_unimplemented(
+    message = "`&` and `|` combine integers and sets of flags in a query, not `{Self}`",
+    note = "conditions are combined with `&&` and `||`"
+)]
+pub trait Bits {}
+
+macro_rules! impl_bits {
+    ($($ty:ty),*) => {
+        $(
+            impl Bits for $ty {}
+
+            impl<V: SqlValue<$ty> + ?Sized> PartOf<$ty> for V {
+                fn part(&self) -> Expr<$ty> {
+                    value(self)
+                }
+            }
+        )*
+    };
+}
+
+impl_bits!(i8, i16, i32, i64, u8, u16, u32, u64, usize);
+
+pub fn bit_and<T: Bits>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
+    binary(BinaryOp::BitAnd, left, right)
+}
+
+pub fn bit_or<T: Bits>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
+    binary(BinaryOp::BitOr, left, right)
+}
+
+#[cfg(feature = "enumflags2")]
+pub use super::flags::intersects;
 
 pub(crate) fn call<T>(function: Function, args: Vec<Node>) -> Expr<T> {
     Expr::new(Node::Function(function, args))
@@ -161,10 +242,6 @@ pub fn to_uppercase(operand: Expr<String>) -> Expr<String> {
 
 pub fn len(operand: Expr<String>) -> Expr<usize> {
     call(Function::Length, vec![operand.into_node()])
-}
-
-pub fn is_empty(operand: Expr<String>) -> Expr<bool> {
-    binary(BinaryOp::Eq, operand, Expr::new(Node::Value(Value::Text(String::new()))))
 }
 
 pub fn trim(operand: Expr<String>) -> Expr<String> {

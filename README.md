@@ -57,6 +57,7 @@ Operators that throw in .NET return a value instead. `first`, `element_at` and `
 | `chrono` | Date and time columns: `NaiveDateTime`, `DateTime<Utc>`, `DateTime<FixedOffset>`, `NaiveDate`, `NaiveTime`. |
 | `uuid` | GUID columns: `Uuid`. |
 | `rust_decimal` | Decimal columns: `Decimal`. |
+| `enumflags2` | Columns that hold a set of flags, like an enum with `[Flags]`: `BitFlags<T>` of the crate `enumflags2`. |
 
 Every translator implements `linqrs::query::Translator`, and `Queryable::model()` exposes the query as a `QueryModel`, so another backend can be added outside this crate.
 
@@ -108,7 +109,7 @@ let sql = users.to_sql(&Postgres);
 | a captured variable, literal or any expression that does not use `u` | a bound parameter, evaluated once in Rust |
 | `==`, `!=`, `<`, `<=`, `>`, `>=` | `=`, `<>`, `<`, `<=`, `>`, `>=` |
 | `&&`, `\|\|`, `!` | `AND`, `OR`, `NOT` |
-| `+`, `-`, `*`, `/`, `%`, unary `-` | the same operators |
+| `+`, `-`, `*`, `/`, `%`, unary `-`, and `&`, `\|` on integers and sets of flags | the same operators |
 | `starts_with(x)`, `ends_with(x)`, `contains(x)` | `LIKE` with `%` and `_` in `x` escaped |
 | `to_lowercase()`, `to_uppercase()`, `len()` | `LOWER`, `UPPER`, the character length function |
 | `is_none()`, `is_some()`, `== None`, `!= None` | `IS NULL`, `IS NOT NULL` |
@@ -120,6 +121,7 @@ let sql = users.to_sql(&Postgres);
 | `u.age as f64`, `f64::from(u.age)`, `Decimal::from(u.age)` | `CAST(... AS ...)`, which cuts a fraction off as `as` does in Rust |
 | `functions::like(u.name, "A_%")` | `LIKE` with the pattern as written, like `EF.Functions.Like` |
 | `functions::substring(u.name, start, length)` | `SUBSTR`, with `start` counted from 0 as in .NET |
+| `contains(x)`, `intersects(x)`, `is_empty()` on a set of [flags](#flags) | `("flags" & x) = x`, `("flags" & x) > 0`, `"flags" = 0` |
 | any other function call with a column argument | the function called with the arguments as expressions |
 
 Anything else that uses `u`, such as an unknown method, is a compile error that points at the expression.
@@ -472,7 +474,7 @@ let ran = db.migrate_async(MIGRATIONS).await?;  // the ids it applied now
 | `__EFMigrationsHistory` | `__linqrs_migrations` |
 | Write-ahead logging in a database it creates | the same in a database without tables, by `ensure_created` and `migrate` |
 
-- `ensure_created` creates each table of the context that does not exist, as Entity Framework creates it on SQLite: a single generated integer key is `INTEGER NOT NULL CONSTRAINT "PK_users" PRIMARY KEY AUTOINCREMENT`, another key a `PRIMARY KEY` constraint, and a field that is not an `Option` is `NOT NULL`. Integers and `bool` are `INTEGER`, floats `REAL`, text, dates, times, GUIDs and decimals `TEXT`, `Vec<u8>` `BLOB`, and an [enum](#enums) `INTEGER` or `TEXT`; `#[entity(sql_type = "...")]` sets another type for a field, and `SQL_TYPE` in `FromValue` the type of your own types. It returns whether it created one, and runs on any source.
+- `ensure_created` creates each table of the context that does not exist, as Entity Framework creates it on SQLite: a single generated integer key is `INTEGER NOT NULL CONSTRAINT "PK_users" PRIMARY KEY AUTOINCREMENT`, another key a `PRIMARY KEY` constraint, and a field that is not an `Option` is `NOT NULL`. Integers, `bool` and sets of [flags](#flags) are `INTEGER`, floats `REAL`, text, dates, times, GUIDs and decimals `TEXT`, `Vec<u8>` `BLOB`, and an [enum](#enums) `INTEGER` or `TEXT`; `#[entity(sql_type = "...")]` sets another type for a field, and `SQL_TYPE` in `FromValue` the type of your own types. It returns whether it created one, and runs on any source.
 - `ensure_deleted` empties the database. Entity Framework deletes the file, but here the connection keeps it open, so `ensure_deleted` drops every table and view in one transaction, also those the context does not have, whatever foreign keys connect them. The history of the migrations goes too, so `migrate` starts again from the first one. It returns whether there was anything to drop, and runs on any source too. To drop only the tables of the context, run `drop_sql()` of each of `AppDb::tables()`.
 - `ensure_created` and `migrate` turn on write-ahead logging in a database that has no tables yet, as Entity Framework does in one that it creates: a writer and the readers then do not wait for each other. The database keeps it, and has a `-wal` and a `-shm` file beside it while it is open. The newest changes can be in the `-wal` file only, so copy a database in use with `VACUUM INTO`, not the file alone. A database with tables keeps the journal it has, and so does one that is created in a transaction that is open; `PRAGMA journal_mode = WAL` or `DELETE` changes it.
 - Write-ahead logging does not work on a network drive. To create a database without it, choose a journal for the connection first: `PRAGMA journal_mode = TRUNCATE`, or `journal_mode(SqliteJournalMode::Truncate)` in the options of `sqlx`. `Delete` is SQLite's default and looks like no choice. In the options of `sqlx` it changes the journal back on each new connection, which then fails with "database is locked" while another one is open.
@@ -574,6 +576,49 @@ query!(db.shipment.where_(|s| s.id == 7).execute_update(|s| s.status.set(Status:
 - The numbers count from the first variant, so a new variant at the front or in the middle changes the ones after it, as in C#: add it at the end, or write the numbers.
 - An enum can be the key of an entity or a concurrency token. The database does not generate an enum key, also when it is a number.
 
+### Flags
+
+With the `enumflags2` feature, a field of the type `BitFlags<T>` holds a set of flags, as one of an enum with `[Flags]` does in C#. The crate [`enumflags2`](https://docs.rs/enumflags2) provides the type, and `#[bitflags]` for the enum:
+
+```rust
+use enumflags2::{BitFlags, bitflags};
+
+#[bitflags]
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Permission {
+    Read,                             // 1
+    Write,                            // 2
+    Delete,                           // 4
+}
+
+#[derive(Entity)]
+#[entity(table = "members")]
+struct Member {
+    id: i64,
+    granted: BitFlags<Permission>,    // INTEGER NOT NULL
+}
+
+let writers = query!(db.member.where_(|m| m.granted.contains(Permission::Write))).to_list()?;
+// SELECT "id", "granted" FROM "members" WHERE ("granted" & ?) = ?
+query!(db.member.where_(|m| m.id == 7).execute_update(|m| m.granted.set(m.granted | Permission::Delete)))?;
+query!(db.member.where_(|m| m.id == 7).execute_update(|m| m.granted.set(m.granted & !Permission::Write)))?;
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `[Flags] enum Permission { Read = 1, Write = 2 }` | `#[bitflags] #[repr(u32)] enum Permission { Read, Write }`, and `BitFlags<Permission>` for the field |
+| `m.Granted.HasFlag(Permission.Write)` | `m.granted.contains(Permission::Write)` |
+| `m.Granted.HasFlag(Permission.Read \| Permission.Write)`, both of them | `m.granted.contains(Permission::Read \| Permission::Write)` |
+| `(m.Granted & (Permission.Read \| Permission.Write)) != 0`, one of them | `m.granted.intersects(Permission::Read \| Permission::Write)` |
+| `m.Granted == 0` | `m.granted.is_empty()` |
+| `m.Granted == Permission.Read`, this one only | `m.granted == BitFlags::from(Permission::Read)` |
+| `m.Granted \| Permission.Write`, `m.Granted & ~Permission.Write` | `m.granted \| Permission::Write`, `m.granted & !Permission::Write` |
+
+- The column holds the number of the set, the sum of its flags, as Entity Framework stores it. The enum needs no `#[derive(DbEnum)]`, which is for a column that holds one variant; it may have both.
+- A number with a bit that is no flag of the enum is an error, `QueryError::Conversion`, where an enum in C# takes any number.
+- Without the feature, an integer column holds flags as well: `|m| m.mask & 4 != 0`.
+
 ### Rows and errors
 
 Rows are read in the order of the select list:
@@ -581,7 +626,7 @@ Rows are read in the order of the select list:
 - `#[derive(Entity)]` implements `FromRow`, so an entity reads its columns in field order.
 - A `select` reads one column type or a tuple of them.
 - A join reads a tuple of entities. The inner side of a `left_join` is `None` when all its columns are `NULL`.
-- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>`, enums, and `Option` of any of them. With the `chrono`, `uuid` and `rust_decimal` features, also dates, times, GUIDs and decimals, above. Implement `FromValue` to read your own, and `SqlValue` to write it. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
+- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>`, enums, and `Option` of any of them. With the `chrono`, `uuid`, `rust_decimal` and `enumflags2` features, also dates, times, GUIDs, decimals and sets of flags, above. Implement `FromValue` to read your own, and `SqlValue` to write it. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
 
 Failures follow .NET and are returned as `QueryError`:
 

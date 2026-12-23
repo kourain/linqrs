@@ -437,14 +437,15 @@ impl Translator {
                     BinOp::Mul(_) => "mul",
                     BinOp::Div(_) => "div",
                     BinOp::Rem(_) => "rem",
+                    BinOp::BitAnd(_) => "bit_and",
+                    BinOp::BitOr(_) => "bit_or",
                     _ => {
                         let op = binary.op.to_token_stream();
                         return Err(syn::Error::new(binary.op.span(), format!("operator `{op}` cannot be translated to SQL")));
                     }
                 };
-                let left = self.expr(&binary.left)?;
-                let right = self.expr(&binary.right)?;
-                Ok(support(name, span, &[left, right]))
+                let operand = if name.starts_with("bit_") { Self::part } else { Self::expr };
+                Ok(support(name, span, &[operand(self, &binary.left)?, operand(self, &binary.right)?]))
             }
             Expr::MethodCall(call) => self.method(call),
             Expr::Tuple(tuple) => {
@@ -468,6 +469,11 @@ impl Translator {
         }
     }
 
+    /// An operand that may also be one flag beside a set of flags.
+    fn part(&self, expr: &Expr) -> syn::Result<TokenStream> {
+        if self.mentions(expr) { self.expr(expr) } else { Ok(support("part", expr.span(), &[quote!(&(#expr))])) }
+    }
+
     fn method(&self, call: &ExprMethodCall) -> syn::Result<TokenStream> {
         let span = call.span();
         let name = call.method.to_string();
@@ -480,7 +486,8 @@ impl Translator {
         if self.mentions(&call.receiver) {
             let receiver = self.expr(&call.receiver)?;
             return match (name.as_str(), call.args.len()) {
-                ("starts_with" | "ends_with" | "contains" | "unwrap_or" | "powi" | "powf", 1) => Ok(support(&name, span, &[receiver, self.expr(&call.args[0])?])),
+                ("contains" | "intersects", 1) => Ok(support(&name, span, &[receiver, self.part(&call.args[0])?])),
+                ("starts_with" | "ends_with" | "unwrap_or" | "powi" | "powf", 1) => Ok(support(&name, span, &[receiver, self.expr(&call.args[0])?])),
                 ("replace", 2) => Ok(support(&name, span, &[receiver, self.expr(&call.args[0])?, self.expr(&call.args[1])?])),
                 (
                     "to_lowercase" | "to_uppercase" | "len" | "is_empty" | "is_none" | "is_some" | "trim" | "trim_start" | "trim_end" | "abs" | "round" | "floor" | "ceil"

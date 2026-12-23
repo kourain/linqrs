@@ -35,6 +35,8 @@ mod execute;
 #[cfg(feature = "sql")]
 mod include;
 mod expr;
+#[cfg(feature = "enumflags2")]
+mod flags;
 pub mod functions;
 mod group;
 #[doc(hidden)]

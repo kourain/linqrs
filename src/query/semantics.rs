@@ -208,7 +208,7 @@ impl Nulls {
                 let nullable = value == Value::Null;
                 (Node::Value(value), nullable)
             }
-            Node::Binary(op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem), left, right) => {
+            Node::Binary(op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::BitAnd | BinaryOp::BitOr), left, right) => {
                 let ((left, left_null), (right, right_null)) = (self.value(*left), self.value(*right));
                 (binary(op, left, right), left_null || right_null)
             }

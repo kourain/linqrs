@@ -35,6 +35,11 @@ pub enum ValueKind {
 ///
 /// Values captured by a query closure are converted with this trait, so they reach the
 /// database as parameters and never as SQL text. `#[derive(DbEnum)]` implements it for an enum.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a value for a column of type `{T}`",
+    note = "an enum is one with `#[derive(DbEnum)]`, and a type of your own when it implements `SqlValue`",
+    note = "a set of flags is compared with a set: `BitFlags::from(flag)`"
+)]
 pub trait SqlValue<T> {
     /// Converts `self` into the value bound to the parameter.
     ///

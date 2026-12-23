@@ -261,6 +261,8 @@ fn binary_operator(op: BinaryOp) -> BinOper {
         BinaryOp::Mul => BinOper::Mul,
         BinaryOp::Div => BinOper::Div,
         BinaryOp::Rem => BinOper::Mod,
+        BinaryOp::BitAnd => BinOper::BitAnd,
+        BinaryOp::BitOr => BinOper::BitOr,
     }
 }
 

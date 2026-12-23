@@ -104,6 +104,9 @@ fn binary_precedence(op: BinaryOp) -> u8 {
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => COMPARISON,
         BinaryOp::Add | BinaryOp::Sub => ADDITIVE,
         BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => MULTIPLICATIVE,
+        // Databases differ in which of the two binds tighter. At the level of a comparison, they
+        // are in parentheses beside each other, and beside a comparison, as C needs them.
+        BinaryOp::BitAnd | BinaryOp::BitOr => COMPARISON,
     }
 }
 
@@ -174,6 +177,8 @@ fn operator(op: BinaryOp) -> &'static str {
         BinaryOp::Mul => "*",
         BinaryOp::Div => "/",
         BinaryOp::Rem => "%",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitOr => "|",
     }
 }
 
