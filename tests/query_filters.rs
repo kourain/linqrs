@@ -49,6 +49,7 @@ struct Db<S: DataSource> {
     blog: Table<Blog, S>,
     post: Table<Post, S>,
     tag: Table<Tag, S>,
+    #[db_context(parameter)]
     tenant: i64,
 }
 
@@ -63,12 +64,6 @@ impl<S: DataSource> OnModelCreating for Db<S> {
 }
 
 impl<S: DataSource> Db<S> {
-    fn of_tenant(source: S, tenant: i64) -> Self {
-        let mut db = Self::new(source);
-        db.set_tenant(tenant);
-        db
-    }
-
     fn set_tenant(&mut self, tenant: i64) {
         self.tenant = tenant;
         self.on_model_creating();
@@ -78,11 +73,11 @@ impl<S: DataSource> Db<S> {
 fn open() -> Db<SharedConnection<rusqlite::Connection>> {
     let connection = rusqlite::Connection::open_in_memory().unwrap();
     connection.execute_batch(SCHEMA).unwrap();
-    Db::of_tenant(SharedConnection::new(connection), 1)
+    Db::new(SharedConnection::new(connection), 1)
 }
 
 async fn open_async() -> Db<SharedConnection<SqliteConnection>> {
-    let db = Db::of_tenant(SharedConnection::connect("sqlite::memory:").await.unwrap(), 1);
+    let db = Db::new(SharedConnection::connect("sqlite::memory:").await.unwrap(), 1);
     db.execute_sql_async(linqrs::query::RawSql::trusted(SCHEMA)).await.unwrap();
     db
 }
@@ -106,8 +101,8 @@ fn panic_of<T>(run: impl FnOnce() -> T) -> String {
 #[test]
 fn new_declares_the_filters_of_a_context() {
     let connection = rusqlite::Connection::open_in_memory().unwrap();
-    let db = Db::new(&connection);
-    assert_eq!(db.blog.to_sql(&Sqlite).params, [Value::Int(0)]);
+    let db = Db::new(&connection, 7);
+    assert_eq!(db.blog.to_sql(&Sqlite).params, [Value::Int(7)]);
     assert_eq!(db.post.to_delete_sql(&Sqlite).sql, r#"DELETE FROM "posts" WHERE NOT "is_deleted""#);
 }
 

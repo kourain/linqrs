@@ -105,7 +105,21 @@ pub fn derive_db_enum(input: TokenStream) -> TokenStream {
 /// db.user.add(&user);
 /// db.save_changes_async().await?;
 /// ```
-#[proc_macro_derive(DbContext)]
+///
+/// A field with `#[db_context(parameter)]` is a parameter of `new` after the source, like those of a
+/// constructor of a `DbContext`. There is no context without it, so a query filter can count on it:
+///
+/// ```ignore
+/// #[derive(DbContext)]
+/// struct TenantDb {
+///     order: Table<Order, SqlitePool>,
+///     #[db_context(parameter)]
+///     tenant: i64,
+/// }
+///
+/// let db = TenantDb::new(pool, 7);
+/// ```
+#[proc_macro_derive(DbContext, attributes(db_context))]
 pub fn derive_db_context(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     dbctx::expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()

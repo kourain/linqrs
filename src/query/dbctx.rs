@@ -733,17 +733,19 @@ where
 /// struct AppDb {
 ///     post: Table<Post, SqlitePool>,
 ///     comment: Table<Comment, SqlitePool>,
+///     #[db_context(parameter)]
+///     tenant: i64,
 /// }
 ///
 /// impl OnModelCreating for AppDb {
 ///     fn on_model_creating(&mut self) {
-///         query!(self.post.has_query_filter("SoftDeletion", |p| !p.is_deleted));
+///         query!(self.post.has_query_filter("Tenant", |p| p.tenant_id == self.tenant));
 ///         query!(self.comment.has_query_filter("SoftDeletion", |c| !c.is_deleted));
 ///     }
 /// }
 ///
-/// let db = AppDb::new(pool);
-/// let posts = db.post.to_list_async().await?;                             // WHERE NOT "is_deleted"
+/// let db = AppDb::new(pool, 7);
+/// let posts = db.post.to_list_async().await?;                             // WHERE "tenant_id" = ?
 /// let all = db.post.ignore_query_filters().to_list_async().await?;
 /// ```
 pub trait OnModelCreating {

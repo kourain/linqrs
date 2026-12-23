@@ -41,6 +41,20 @@ struct BlockingDb {
     pair: Table<Pair, SharedConnection<rusqlite::Connection>>,
 }
 
+/// A context whose `new` takes more than its source. One parameter has the name `source`, and
+/// another the type of the source, though the tables do not run on it.
+#[derive(DbContext)]
+struct RequestDb<'c, T: Default> {
+    #[db_context(parameter)]
+    source: &'static str,
+    user: Table<User, &'c rusqlite::Connection>,
+    #[db_context(parameter)]
+    log: &'c rusqlite::Connection,
+    trace: T,
+    #[db_context(parameter)]
+    user_id: i64,
+}
+
 /// An entity with a key of two fields.
 #[derive(Entity, Debug, Clone, PartialEq)]
 #[entity(table = "pairs")]
@@ -74,6 +88,16 @@ fn blocking() -> BlockingDb {
     conn.lock().execute_batch(SCHEMA).unwrap();
     conn.lock().execute_batch(PAIRS).unwrap();
     BlockingDb::new(conn)
+}
+
+#[test]
+fn new_takes_the_fields_that_are_parameters() {
+    let (connection, log) = (rusqlite::Connection::open_in_memory().unwrap(), rusqlite::Connection::open_in_memory().unwrap());
+    connection.execute_batch(SCHEMA).unwrap();
+    let db: RequestDb<u8> = RequestDb::new(&connection, "web", &log, 3);
+    assert_eq!((db.source, db.trace, db.user_id), ("web", 0, 3));
+    assert!(std::ptr::eq(*db.source(), &connection) && std::ptr::eq(db.log, &log));
+    assert_eq!(query!(db.user.where_(|u| u.id == db.user_id).select(|u| u.name)).to_list().unwrap(), ["Alice"]);
 }
 
 #[test]

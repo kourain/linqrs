@@ -1,7 +1,7 @@
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, Span, TokenStream};
 use quote::{ToTokens, quote};
 use syn::spanned::Spanned;
-use syn::{Data, DeriveInput, Fields, GenericArgument, PathArguments, Type};
+use syn::{Attribute, Data, DeriveInput, Field, Fields, GenericArgument, PathArguments, Type};
 
 /// The source type of a `Table<E, S>` or `Queryable<E, R, O, S>` field, or `None` for a field
 /// of another type.
@@ -32,9 +32,32 @@ fn table_types(ty: &Type) -> Option<(&Type, &Type)> {
     }
 }
 
+fn is_db_context(attribute: &&Attribute) -> bool {
+    attribute.path().is_ident("db_context")
+}
+
+/// Whether `new` takes the value of `field`, which has `#[db_context(parameter)]`.
+fn is_parameter(field: &Field) -> syn::Result<bool> {
+    let mut is_parameter = false;
+    for attribute in field.attrs.iter().filter(is_db_context) {
+        if table_source(&field.ty).is_some() {
+            return Err(syn::Error::new(attribute.span(), "a table runs on the source of the context, so it is no parameter"));
+        }
+        attribute.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("parameter") {
+                return Err(meta.error("expected `parameter`"));
+            }
+            is_parameter = true;
+            Ok(())
+        })?;
+    }
+    Ok(is_parameter)
+}
+
 /// Implements `DbContext` for a struct of tables on one source, and adds `new(source)`, which
 /// binds every table to the source, like constructing a `DbContext` with its options, and then sets
-/// up a context that implements `OnModelCreating`.
+/// up a context that implements `OnModelCreating`. The fields with `#[db_context(parameter)]` are
+/// further parameters of `new`.
 pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let ident = &input.ident;
     let fields = match &input.data {
@@ -44,6 +67,10 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         },
         _ => return Err(syn::Error::new(ident.span(), "`#[derive(DbContext)]` supports structs only")),
     };
+
+    if let Some(attribute) = input.attrs.iter().find(is_db_context) {
+        return Err(syn::Error::new(attribute.span(), "`#[db_context(parameter)]` belongs on a field"));
+    }
 
     // Every table must run on the same source, the type of the context's `new` parameter.
     let mut source: Option<&Type> = None;
@@ -70,22 +97,28 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     };
     let source_text = source.to_token_stream().to_string();
 
-    // A table is bound to the source, a field of the source's type receives it, and any other
-    // field starts from its default.
+    // A table is bound to the source, a parameter keeps its name, a field of the source's type
+    // receives it, and any other field starts from its default.
     let mut source_field = None;
-    let inits = fields.iter().map(|field| {
+    let mut parameters = Vec::new();
+    let mut inits = Vec::new();
+    // A parameter may have the name `source` too.
+    let source_name = Ident::new("source", Span::mixed_site());
+    for field in fields {
         let name = field.ident.as_ref().expect("named field");
         let ty = &field.ty;
-        if table_source(ty).is_some() {
-            quote!(#name: <#ty>::from_source(::core::clone::Clone::clone(&source)))
+        inits.push(if is_parameter(field)? {
+            parameters.push(quote!(#name: #ty));
+            quote!(#name)
+        } else if table_source(ty).is_some() {
+            quote!(#name: <#ty>::from_source(::core::clone::Clone::clone(&#source_name)))
         } else if ty.to_token_stream().to_string() == source_text {
             source_field.get_or_insert(name);
-            quote!(#name: ::core::clone::Clone::clone(&source))
+            quote!(#name: ::core::clone::Clone::clone(&#source_name))
         } else {
             quote!(#name: ::core::default::Default::default())
-        }
-    });
-    let inits: Vec<TokenStream> = inits.collect();
+        });
+    }
     let entities: Vec<&Type> = fields.iter().filter_map(|field| table_types(&field.ty).map(|(entity, _)| entity)).collect();
 
     let source_expr = match source_field {
@@ -99,7 +132,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     Ok(quote! {
         impl #impl_generics #ident #ty_generics #where_clause {
             #[doc = #doc]
-            #vis fn new(source: #source) -> Self {
+            #vis fn new(#source_name: #source #(, #parameters)*) -> Self {
                 #[allow(unused_imports)]
                 use ::linqrs::query::macro_support::NoModel as _;
                 let mut context = Self {
@@ -122,4 +155,43 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::parse_quote;
+
+    use super::*;
+
+    fn error(input: DeriveInput) -> String {
+        expand(&input).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn parameters_follow_the_source_in_the_order_of_the_fields() {
+        let input = parse_quote!(
+            struct Db {
+                #[db_context(parameter)]
+                user_name: String,
+                user: Table<User, Source>,
+                label: String,
+                #[db_context(parameter)]
+                tenant: i64,
+            }
+        );
+        let expanded = expand(&input).unwrap().to_string();
+        assert!(expanded.contains("fn new (source : Source , user_name : String , tenant : i64) -> Self"), "{expanded}");
+    }
+
+    #[test]
+    fn a_table_is_no_parameter() {
+        assert_eq!(error(parse_quote!(struct Db { #[db_context(parameter)] user: Table<User, Source> })), "a table runs on the source of the context, so it is no parameter");
+        assert_eq!(error(parse_quote!(#[db_context(parameter)] struct Db { user: Table<User, Source> })), "`#[db_context(parameter)]` belongs on a field");
+    }
+
+    #[test]
+    fn options_that_do_nothing_are_errors() {
+        assert_eq!(error(parse_quote!(struct Db { user: Table<User, Source>, #[db_context(param)] tenant: i64 })), "expected `parameter`");
+        assert_eq!(error(parse_quote!(struct Db { user: Table<User, Source>, #[db_context] tenant: i64 })), "expected attribute arguments in parentheses: #[db_context(...)]");
+    }
 }
