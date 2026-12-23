@@ -120,7 +120,7 @@ A query also runs without a context: `User::query()` starts it, and `to_list_on(
 | `u.Email ?? "none"` | `u.email.unwrap_or("none")` | The Rust name. |
 | `ids.Contains(u.Id)` | `ids.contains(&u.id)` | The same. |
 | `u.Name.StartsWith("E")`, `EndsWith` | `u.name.starts_with("E")`, `ends_with` | On SQLite, they ignore the case of the letters A to Z, as in Entity Framework. |
-| `u.Name.Contains("eve")` | `u.name.contains("eve")` | It ignores the case of the letters A to Z, and Entity Framework does not. Here it is `LIKE`, there `instr`. |
+| `u.Name.Contains("eve")` | `u.name.contains("eve")` | The same. It tells upper and lower case apart. |
 | `u.Name + "!"` | `u.name + "!"` | The same. |
 | `u.Email + "!"` | `u.email + Some("!")` | Both sides have the same type. A missing text is empty, as in C#. |
 | `u.Name.ToLower()`, `Trim()`, `Replace("a", "b")`, `Length` | `u.name.to_lowercase()`, `trim()`, `replace("a", "b")`, `len()` | The Rust names. `len()` counts characters here, and bytes elsewhere in Rust. |

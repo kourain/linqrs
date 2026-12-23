@@ -155,6 +155,22 @@ fn a_missing_text_is_empty_for_plus() {
 }
 
 #[test]
+fn contains_looks_for_the_text_as_it_is() {
+    // `LIKE` ignores the case of letters on SQLite, and Entity Framework does not use it for `Contains`.
+    let query = query!(User::query().where_(|u| u.name.contains("50%") && !u.name.contains("a")).select(|u| u.id));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT "id" FROM "users" WHERE INSTR("name", ?) > 0 AND NOT INSTR("name", ?) > 0"#);
+    assert_eq!(query.to_sql(&Sqlite).params, [Value::Text("50%".into()), Value::Text("a".into())]);
+    assert_eq!(query.to_sql(&Postgres).sql, r#"SELECT "id" FROM "users" WHERE "name" LIKE $1 ESCAPE '\' AND NOT "name" LIKE $2 ESCAPE '\'"#);
+    assert_eq!(query.to_sql(&Postgres).params[0], Value::Text(r"%50\%%".into()));
+
+    // The `%` of a column would be a wildcard in a pattern.
+    let query = query!(User::query().where_(|u| u.name.contains(u.email.unwrap_or("x"))).select(|u| u.id));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT "id" FROM "users" WHERE INSTR("name", COALESCE("email", ?)) > 0"#);
+    assert_eq!(query.to_sql(&Postgres).sql, r#"SELECT "id" FROM "users" WHERE STRPOS("name", COALESCE("email", $1)) > 0"#);
+    assert_eq!(query.to_sql(&MySql).sql, "SELECT `id` FROM `users` WHERE INSTR(`name`, COALESCE(`email`, ?)) > 0");
+}
+
+#[test]
 fn expr_macro_translates_a_single_closure() {
     let sql = User::query().where_(linqrs::expr!(|u| u.age == 30)).to_sql(&Postgres);
     assert!(sql.sql.ends_with(r#"WHERE "age" = $1"#), "{}", sql.sql);

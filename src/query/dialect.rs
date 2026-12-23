@@ -46,6 +46,34 @@ pub trait Dialect {
         " ESCAPE '\\'"
     }
 
+    /// Whether `LIKE` ignores the case of letters where `=` does not, as on SQLite. `contains` then
+    /// looks for the text with [`position_function`](Self::position_function), as Entity Framework
+    /// does there. `starts_with` and `ends_with` stay a `LIKE`, as they are one in Entity Framework.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite};
+    ///
+    /// assert!(Sqlite.like_ignores_case());
+    /// assert!(!Postgres.like_ignores_case());
+    /// ```
+    fn like_ignores_case(&self) -> bool {
+        false
+    }
+
+    /// The function that returns where its second argument is in the first, a string, counted from 1,
+    /// or 0 when it is not there. `contains` uses it to look for a column or another expression, in
+    /// which `LIKE` would take `%` and `_` for wildcards.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!((Sqlite.position_function(), MySql.position_function()), ("INSTR", "INSTR"));
+    /// assert_eq!(Postgres.position_function(), "STRPOS");
+    /// ```
+    fn position_function(&self) -> &'static str {
+        "INSTR"
+    }
+
     /// The SQL expression `operand`, a number of type `from`, as a number of type `to`, or
     /// `None` when the database has one type for both. A fraction is cut off, as `as` does in
     /// Rust, where the database would round it.
@@ -176,6 +204,10 @@ impl Dialect for Postgres {
     fn placeholder(&self, index: usize) -> String {
         format!("${index}")
     }
+
+    fn position_function(&self) -> &'static str {
+        "STRPOS"
+    }
 }
 
 /// SQLite: `"identifier"` and `?` placeholders.
@@ -189,6 +221,10 @@ impl Dialect for Sqlite {
 
     fn placeholder(&self, _index: usize) -> String {
         "?".to_owned()
+    }
+
+    fn like_ignores_case(&self) -> bool {
+        true
     }
 
     fn has_decimals(&self) -> bool {

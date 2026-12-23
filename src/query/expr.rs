@@ -30,7 +30,8 @@ pub enum Node {
     Not(Box<Node>),
     /// `-operand`, from unary `-`.
     Neg(Box<Node>),
-    /// `target LIKE pattern`, from `starts_with`, `ends_with` or `contains` on a string.
+    /// `target LIKE pattern`, from `starts_with`, `ends_with` or `contains` on a string. The built-in
+    /// translator writes some `contains` with a function that looks for the text as it is.
     Like {
         /// The string that is matched.
         target: Box<Node>,
@@ -286,7 +287,8 @@ impl_number!(u32 => BigInt, i64 => BigInt, u64 => BigInt, usize => BigInt, f32 =
 #[cfg(feature = "rust_decimal")]
 impl_number!(rust_decimal::Decimal => Decimal);
 
-/// The `LIKE` pattern built from `starts_with`, `ends_with` or `contains`.
+/// Where a text is looked for in another, from `starts_with`, `ends_with` or `contains`, and the `LIKE`
+/// pattern that does it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LikeKind {
     /// `text%`, from `starts_with`.

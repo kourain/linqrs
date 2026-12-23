@@ -205,6 +205,19 @@ fn like_follows_sqlite_case_rules() {
 }
 
 #[test]
+fn contains_tells_letter_cases_apart() {
+    let db = TestDb::create();
+    let ids = |found: Queryable<User>, backend| db.column::<i64>(&query!(found.order_by(|u| u.id).select(|u| u.id)), backend);
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains("a"))), Backend::BuiltIn), [1, 4, 6]);
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains("A"))), Backend::BuiltIn), [1, 3]);
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains("l_") || u.name.contains("%"))), Backend::BuiltIn), [4]);
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains(""))), Backend::BuiltIn).len(), 7);
+    // `SeaQuery` does not know the database yet, so `LIKE` decides.
+    #[cfg(feature = "sea-query")]
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains("A"))), Backend::SeaQuery), [1, 3, 4, 6]);
+}
+
+#[test]
 fn plus_joins_texts() {
     let db = TestDb::create();
     let greeting = "Hi ";

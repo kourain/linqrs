@@ -716,6 +716,10 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push('-');
                 self.child(operand, UNARY, true);
             }
+            Node::Like { target, pattern, kind: LikeKind::Contains } if self.dialect.like_ignores_case() || !matches!(**pattern, Node::Value(_)) => {
+                self.call(self.dialect.position_function(), &[target, pattern]);
+                self.sql.push_str(" > 0");
+            }
             Node::Like { target, pattern, kind } => {
                 self.child(target, COMPARISON, true);
                 self.sql.push_str(" LIKE ");
@@ -729,9 +733,8 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                     (pattern, _) => {
                         let operand = format!("({})", self.text(pattern));
                         let pattern = match kind {
-                            LikeKind::StartsWith => self.dialect.concat(&operand, "'%'"),
                             LikeKind::EndsWith => self.dialect.concat("'%'", &operand),
-                            _ => self.dialect.concat(&self.dialect.concat("'%'", &operand), "'%'"),
+                            _ => self.dialect.concat(&operand, "'%'"),
                         };
                         self.sql.push('(');
                         self.sql.push_str(&pattern);
