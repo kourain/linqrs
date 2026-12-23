@@ -1,4 +1,6 @@
 use super::expr::{AggregateFunction, Assignment, BinaryOp, Function, LikeKind, Node};
+use super::filters::ContextFilters;
+use super::joins::UNJOINED;
 use super::queryable::and;
 use super::required::columns_of;
 use super::scope::Scopes;
@@ -28,23 +30,31 @@ pub(crate) fn delete<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
 }
 
 /// `UPDATE` of the rows of `table` that `model` selects, for `execute_update`.
-pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key: &[&'static str], model: &QueryModel, assignments: &[Assignment]) -> SqlQuery {
+pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key: &[&'static str], model: &QueryModel, assignments: Vec<Assignment>) -> SqlQuery {
     assert!(!assignments.is_empty(), "execute_update needs at least one `set`");
+    // Not every database can join a table to the one that it updates.
+    let filters = context_of(model);
+    let assignments: Vec<Assignment> = assignments.into_iter().map(|assignment| assignment.map(|value| value.with_subqueries(&filters))).collect();
     let mut writer = Writer::about(dialect, table);
     writer.sql.push_str("UPDATE ");
     writer.identifier(table);
     writer.sql.push_str(" SET ");
     if !dialect.reads_before_update() && assignments.iter().any(|assignment| assignment.value().reads(table)) {
-        writer.values_first(table, key, model, assignments);
+        writer.values_first(table, key, model, &assignments);
         return writer.finish();
     }
-    writer.list(assignments, |writer, assignment| {
+    writer.list(&assignments, |writer, assignment| {
         writer.identifier(assignment.column());
         writer.sql.push_str(" = ");
         writer.node(assignment.value());
     });
     writer.rows_of(key, model);
     writer.finish()
+}
+
+/// The filters that the tables have in the context of the one that `model` is about.
+fn context_of(model: &QueryModel) -> ContextFilters {
+    model.relations.first().map(|relations| relations.filters.clone()).unwrap_or_default()
 }
 
 /// The rows of `model`, a query of the table with `columns`, whose values at the positions `key` are
@@ -96,7 +106,7 @@ impl<D: Dialect + ?Sized> Translator for D {
 
     fn translate(&self, statement: Statement<'_>) -> SqlQuery {
         let mut writer = Writer::new(self);
-        writer.statement(statement);
+        statement.joined(|statement| writer.statement(statement));
         writer.finish()
     }
 }
@@ -133,7 +143,8 @@ fn precedence(node: &Node) -> u8 {
         // `||` binds tighter than a comparison.
         Node::Function(Function::Concat, _) => ADDITIVE,
         Node::Outer(node) => precedence(node),
-        Node::Column { .. } | Node::Value(_) | Node::Function(..) | Node::Aggregate(..) | Node::Cast { .. } | Node::Coalesce(..) | Node::Case { .. } => ATOM,
+        Node::Column { .. } | Node::Related { .. } | Node::Value(_) | Node::Function(..) | Node::Aggregate(..) => ATOM,
+        Node::Cast { .. } | Node::Coalesce(..) | Node::Case { .. } => ATOM,
         Node::Subquery(_) | Node::Exists { negated: false, .. } => ATOM,
     }
 }
@@ -369,7 +380,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Some(nodes) if nodes.is_empty() => self.sql.push('1'),
             Some(nodes) if state.distinct => self.list(nodes, |writer, node| writer.collated(node)),
             Some(nodes) => self.list(nodes, |writer, node| writer.node(node)),
-            None => self.all_columns(&state.source),
+            None => self.list(&state.returned(), |writer, table| writer.all_columns(table)),
         }
         self.sql.push_str(" FROM ");
         self.source(&state.source);
@@ -444,22 +455,18 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         self.identifier("row");
     }
 
-    fn all_columns(&mut self, source: &Source) {
-        match source {
+    /// Every column of a table or subquery.
+    fn all_columns(&mut self, table: &Source) {
+        match table {
             Source::Table { columns, alias, .. } | Source::Sql { columns, alias, .. } => self.list(columns, |writer, column| {
                 writer.qualifier(*alias);
                 writer.identifier(column);
             }),
-            Source::Join { left, right, .. } => {
-                self.all_columns(left);
-                self.sql.push_str(", ");
-                self.all_columns(right);
-            }
             Source::Subquery { alias, .. } => {
                 self.qualifier(*alias);
                 self.sql.push('*');
             }
-            Source::Compound { .. } => {
+            Source::Compound { .. } | Source::Join { .. } => {
                 self.qualifier(None);
                 self.sql.push('*');
             }
@@ -521,8 +528,15 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     /// its own filter, or else `key IN (SELECT key ...)`, as Entity Framework does for a query
     /// with `Skip`, `Take` or `FromSql`.
     fn rows_of(&mut self, key: &[&'static str], model: &QueryModel) {
-        if filters_only(model) {
-            self.filter(model);
+        let joined = model.with_joins();
+        if filters_only(&joined) {
+            self.filter(&joined);
+            return;
+        }
+        if filters_only(model) && key.is_empty() {
+            let mut model = model.clone();
+            model.filter = model.filter.map(|filter| filter.with_subqueries(&context_of(&joined)));
+            self.filter(&model);
             return;
         }
         assert!(!key.is_empty(), "execute_update and execute_delete need a key on a query with skip, take, distinct or from_sql");
@@ -536,7 +550,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             self.sql.push(')');
         }
         self.sql.push_str(" IN (");
-        let mut rows = model.clone();
+        let mut rows = joined.into_owned();
         rows.projection = Some(columns);
         self.select(&rows);
         self.sql.push(')');
@@ -683,6 +697,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.qualifier(*table);
                 self.identifier(name);
             }
+            Node::Related { .. } => unreachable!("{UNJOINED}"),
             Node::Outer(node) => {
                 let subquery = self.scopes.outer();
                 self.node(node);

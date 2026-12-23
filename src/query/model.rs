@@ -1,5 +1,5 @@
 use super::filters::QueryFilters;
-use super::required::Relations;
+use super::joins::Relations;
 use super::{Node, RawSql, Value};
 
 /// The translator-independent form of a query: the intermediate representation that
@@ -18,6 +18,10 @@ pub struct QueryModel {
     /// The selected expressions, or `None` for every column of the source. Empty in a
     /// [`Node::Exists`] that asks only for a row, which translators write as `SELECT 1`.
     pub projection: Option<Vec<Node>>,
+    /// The number of tables that a `projection` of `None` is about, by their position in the join. The
+    /// others are joined only for the expressions of the query, which use a navigation such as
+    /// `p.blog.name`. `None` for every table.
+    pub returned_tables: Option<u8>,
     pub ordering: Vec<(Node, Direction)>,
     pub distinct: bool,
     pub skip: Option<u64>,
@@ -39,6 +43,7 @@ impl QueryModel {
             group_by: Vec::new(),
             having: None,
             projection: None,
+            returned_tables: None,
             ordering: Vec::new(),
             distinct: false,
             skip: None,
@@ -118,10 +123,13 @@ impl QueryModel {
         let mut model = if self.is_plain() {
             self
         } else {
-            QueryModel::new(Source::Subquery {
+            let relations = self.relations.clone();
+            let mut model = QueryModel::new(Source::Subquery {
                 query: Box::new(self),
                 alias: None,
-            })
+            });
+            model.relations = relations;
+            model
         };
         model.ordering.clear();
         model.projection = Some(vec![aggregate]);
@@ -136,6 +144,48 @@ impl QueryModel {
         for node in conditions.chain(values).chain(self.ordering.iter().map(|(key, _)| key)) {
             visit(node);
         }
+    }
+
+    /// Calls `change` with the expressions of the query, without the conditions of its joins and the
+    /// queries that it reads from.
+    pub(crate) fn expressions_beside_source_mut(&mut self, change: &mut dyn FnMut(&mut Node)) {
+        let conditions = self.filter.iter_mut().chain(&mut self.having);
+        let values = self.group_by.iter_mut().chain(self.projection.iter_mut().flatten());
+        conditions.chain(values).chain(self.ordering.iter_mut().map(|(key, _)| key)).for_each(change);
+    }
+
+    /// Calls `change` with the expressions of the query, without those of the queries that it reads
+    /// from.
+    pub(crate) fn own_expressions_mut(&mut self, change: &mut dyn FnMut(&mut Node)) {
+        self.source.conditions_mut(&mut |on, _| change(on));
+        self.expressions_beside_source_mut(change);
+    }
+
+    /// Calls `change` with this query and those that it reads from, which are in the same queries.
+    pub(crate) fn each_mut(&mut self, change: &mut dyn FnMut(&mut QueryModel)) {
+        change(self);
+        self.source.queries_mut(&mut |query| query.each_mut(change));
+    }
+
+    /// The tables and subqueries whose columns a `projection` of `None` stands for.
+    #[cfg(any(feature = "sql", feature = "sea-query"))]
+    pub(crate) fn returned(&self) -> Vec<&Source> {
+        fn collect<'s>(source: &'s Source, tables: &mut Vec<&'s Source>) {
+            match source {
+                Source::Join { left, right, .. } => {
+                    collect(left, tables);
+                    collect(right, tables);
+                }
+                table => tables.push(table),
+            }
+        }
+
+        let mut tables = Vec::new();
+        collect(&self.source, &mut tables);
+        if let Some(count) = self.returned_tables {
+            tables.retain(|table| table.position() < count);
+        }
+        tables
     }
 }
 
@@ -228,11 +278,44 @@ impl Source {
     }
 
     /// The number of tables and subqueries that a join puts beside each other.
-    #[cfg(any(feature = "sql", feature = "sea-query"))]
     pub(crate) fn tables(&self) -> usize {
         match self {
             Source::Join { left, right, .. } => left.tables() + right.tables(),
             _ => 1,
+        }
+    }
+
+    /// The position of the table or subquery in a join.
+    pub(crate) fn position(&self) -> u8 {
+        match self {
+            Source::Table { alias, .. } | Source::Subquery { alias, .. } | Source::Sql { alias, .. } => alias.unwrap_or(0),
+            Source::Join { .. } | Source::Compound { .. } => 0,
+        }
+    }
+
+    /// Calls `change` with the queries that this reads from, without those that they read from.
+    pub(crate) fn queries_mut(&mut self, change: &mut dyn FnMut(&mut QueryModel)) {
+        match self {
+            Source::Table { .. } | Source::Sql { .. } => {}
+            Source::Subquery { query, .. } => change(query),
+            Source::Join { left, right, .. } => {
+                left.queries_mut(change);
+                right.queries_mut(change);
+            }
+            Source::Compound { left, right, .. } => {
+                change(left);
+                change(right);
+            }
+        }
+    }
+
+    /// Calls `change` with the condition of each join and the position of the table that it joins.
+    pub(crate) fn conditions_mut(&mut self, change: &mut dyn FnMut(&mut Node, u8)) {
+        if let Source::Join { left, right, on, .. } = self {
+            left.conditions_mut(change);
+            if let Some(on) = on {
+                change(on, right.position());
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::{FromRow, QueryModel, Value, ValueKind};
+use super::{FromRow, Hop, QueryModel, Value, ValueKind};
 
 /// The untyped expression tree that a [`Dialect`](super::Dialect) renders as SQL.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +19,20 @@ pub enum Node {
         /// How the values compare on a database that stores them as text.
         kind: ValueKind,
         /// Whether the column can be `NULL`, which it can when its Rust type is an `Option`.
+        nullable: bool,
+    },
+    /// A column of a related entity, from a navigation such as `p.blog.name`. A query that is translated
+    /// has a [`Node::Column`] in its place, of a table that it joins for the navigation.
+    Related {
+        /// The position of the table that the path starts from, as in a [`Node::Column`].
+        table: Option<u8>,
+        /// The navigations to the entity that has the column.
+        path: Vec<Hop>,
+        /// The column's name in SQL.
+        name: &'static str,
+        /// How the values compare on a database that stores them as text.
+        kind: ValueKind,
+        /// Whether the column can be `NULL` where there is a related entity.
         nullable: bool,
     },
     /// A value captured from Rust, bound as a query parameter. A literal `None` becomes
@@ -116,10 +130,28 @@ impl Node {
         }
     }
 
-    /// The nodes right below this one, without the query of a subquery.
-    fn children(&self) -> Vec<&Node> {
+    /// The column of the entity to which `hop` leads from the table at position `table`.
+    pub(crate) fn through(self, table: Option<u8>, hop: Hop) -> Self {
         match self {
-            Node::Column { .. } | Node::Value(_) | Node::Aggregate(_, None) | Node::Subquery(_) | Node::Exists { .. } => Vec::new(),
+            Node::Column { name, kind, nullable, .. } => Node::Related {
+                table,
+                path: vec![hop],
+                name,
+                kind,
+                nullable,
+            },
+            Node::Related { mut path, name, kind, nullable, .. } => {
+                path.insert(0, hop);
+                Node::Related { table, path, name, kind, nullable }
+            }
+            _ => unreachable!("a navigation is followed by a column"),
+        }
+    }
+
+    /// The nodes right below this one, without the query of a subquery.
+    pub(crate) fn children(&self) -> Vec<&Node> {
+        match self {
+            Node::Column { .. } | Node::Related { .. } | Node::Value(_) | Node::Aggregate(_, None) | Node::Subquery(_) | Node::Exists { .. } => Vec::new(),
             Node::Binary(_, left, right) | Node::Coalesce(left, right) | Node::Like { target: left, pattern: right, .. } => vec![left, right],
             Node::Not(operand) | Node::Neg(operand) | Node::Outer(operand) | Node::Cast { operand, .. } | Node::Aggregate(_, Some(operand)) => vec![operand],
             Node::IsNull { target, .. } | Node::In { target, .. } | Node::InQuery { target, .. } => vec![target],
@@ -129,9 +161,9 @@ impl Node {
     }
 
     /// The same nodes, to change them.
-    fn children_mut(&mut self) -> Vec<&mut Node> {
+    pub(crate) fn children_mut(&mut self) -> Vec<&mut Node> {
         match self {
-            Node::Column { .. } | Node::Value(_) | Node::Aggregate(_, None) | Node::Subquery(_) | Node::Exists { .. } => Vec::new(),
+            Node::Column { .. } | Node::Related { .. } | Node::Value(_) | Node::Aggregate(_, None) | Node::Subquery(_) | Node::Exists { .. } => Vec::new(),
             Node::Binary(_, left, right) | Node::Coalesce(left, right) | Node::Like { target: left, pattern: right, .. } => vec![left, right],
             Node::Not(operand) | Node::Neg(operand) | Node::Outer(operand) | Node::Cast { operand, .. } | Node::Aggregate(_, Some(operand)) => vec![operand],
             Node::IsNull { target, .. } | Node::In { target, .. } | Node::InQuery { target, .. } => vec![target],
@@ -597,6 +629,10 @@ impl<T> fmt::Debug for Column<T> {
 }
 
 /// Values that are already part of the expression tree: columns and expressions.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is no value in a query",
+    note = "a navigation of type `Vec<Post>` is a query of its rows, which has a value at its end, as in `b.posts.count()`; to read the entities, use `include(|b| b.posts)`"
+)]
 pub trait IntoExpr {
     /// The SQL type of the expression.
     type Type;

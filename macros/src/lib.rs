@@ -295,6 +295,39 @@ pub fn expr(input: TokenStream) -> TokenStream {
 /// let sql = query!(Blog::query().where_(|b| Post::query().where_(|p| p.blog_id == b.id).any())).to_sql(&Postgres);
 /// assert_eq!(sql.sql, r#"SELECT "id" FROM "blogs" WHERE EXISTS (SELECT 1 FROM "posts" AS "t0" WHERE "t0"."blog_id" = "blogs"."id")"#);
 /// ```
+///
+/// A field with related entities is a navigation, as in Entity Framework: `p.blog.name` is a column of a
+/// joined table, and `b.posts` is a query, as in `b.posts.count()`:
+///
+/// ```no_run
+/// use linqrs::query;
+/// use linqrs::query::{Entity, Postgres};
+///
+/// #[derive(Entity)]
+/// #[entity(table = "blogs")]
+/// struct Blog {
+///     id: i64,
+///     name: String,
+///     posts: Vec<Post>,
+/// }
+///
+/// #[derive(Entity)]
+/// #[entity(table = "posts")]
+/// struct Post {
+///     id: i64,
+///     #[entity(foreign_key = Blog)]
+///     blog_id: i64,
+///     blog: Option<Blog>,
+/// }
+///
+/// let sql = query!(Post::query().where_(|p| p.blog.name == "Rust").select(|p| p.id)).to_sql(&Postgres);
+/// assert_eq!(
+///     sql.sql,
+///     r#"SELECT "j0"."id" FROM "posts" AS "j0" LEFT JOIN "blogs" AS "j1" ON "j0"."blog_id" = "j1"."id" WHERE "j1"."name" = $1"#
+/// );
+/// let sql = query!(Blog::query().select(|b| (b.name, b.posts.count()))).to_sql(&Postgres);
+/// assert_eq!(sql.sql, r#"SELECT "name", (SELECT COUNT(*) FROM "posts" AS "t0" WHERE "t0"."blog_id" = "blogs"."id") FROM "blogs""#);
+/// ```
 #[proc_macro]
 pub fn query(input: TokenStream) -> TokenStream {
     let expr = parse_macro_input!(input as syn::Expr);

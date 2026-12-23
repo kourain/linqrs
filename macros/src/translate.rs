@@ -3,7 +3,7 @@ use quote::{ToTokens, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::visit_mut::{self, VisitMut};
 use syn::punctuated::Punctuated;
-use syn::{BinOp, Expr, ExprClosure, ExprMethodCall, Pat, Stmt, Token, UnOp};
+use syn::{BinOp, Expr, ExprClosure, ExprField, ExprMethodCall, Member, Pat, Stmt, Token, UnOp};
 
 const QUERY_METHODS: &[&str] = &[
     "where_",
@@ -175,6 +175,9 @@ const ITERATORS: &[&str] = &[
     "default_if_empty_with",
 ];
 
+/// The operators whose first argument is another query.
+const QUERY_ARGUMENTS: &[&str] = &["union", "concat", "intersect", "except", "join", "left_join", "right_join", "select_many"];
+
 /// The operators whose argument is a value.
 const VALUE_ARGUMENTS: &[&str] = &[
     "skip",
@@ -310,6 +313,10 @@ impl VisitMut for SetterRewriter<'_> {
             self.errors.push(syn::Error::new(call.args[0].span(), "the first argument of `set` must be a column, such as `u.age`"));
             return;
         }
+        if let Err(error) = self.translator.check_set(&call.args[0]) {
+            self.errors.push(error);
+            return;
+        }
         match self.translator.body(&call.args[1]) {
             Ok(value) => call.args[1] = Expr::Verbatim(value),
             Err(error) => self.errors.push(error),
@@ -402,11 +409,30 @@ struct Rewriter<'a> {
     errors: Vec<syn::Error>,
 }
 
+impl Rewriter<'_> {
+    /// Replaces a navigation of a parameter of the closures around, such as `b.posts`, by the query of
+    /// its entities.
+    fn open(&self, expr: &mut Expr) {
+        let translator = Translator { scopes: self.outer.to_vec() };
+        if let Some(rows) = translator.rows(expr) {
+            *expr = Expr::Verbatim(rows);
+        }
+    }
+}
+
 impl VisitMut for Rewriter<'_> {
     fn visit_expr_method_call_mut(&mut self, call: &mut ExprMethodCall) {
         let method = call.method.to_string();
         let translate = QUERY_METHODS.contains(&method.as_str()) && !(self.is_value && is_iterator(&call.receiver));
         let update = UPDATE_METHODS.contains(&method.as_str());
+        if is_operator(&call.method) || method == "contains" {
+            self.open(&mut call.receiver);
+        }
+        if QUERY_ARGUMENTS.contains(&method.as_str())
+            && let Some(query) = call.args.first_mut()
+        {
+            self.open(query);
+        }
         self.visit_expr_mut(&mut call.receiver);
         let is_value = self.is_value;
         self.is_value |= VALUE_ARGUMENTS.contains(&method.as_str());
@@ -458,9 +484,14 @@ fn nested_query(expr: &Expr) -> Option<Expr> {
     Some(syn::parse_quote!((#query)))
 }
 
-/// What a chain of query operators is called on: the table, or a variable that holds a query.
+/// Whether `method` is an operator of a query.
+fn is_operator(method: &Ident) -> bool {
+    [QUERY_OPERATORS, SCALAR_OPERATORS].iter().any(|names| names.iter().any(|name| method == name))
+}
+
+/// What a chain of query operators is called on: the table, a variable that holds a query, or a
+/// navigation such as `b.posts`.
 fn start_of(expr: &Expr) -> &Expr {
-    let is_operator = |method: &Ident| [QUERY_OPERATORS, SCALAR_OPERATORS].iter().any(|names| names.iter().any(|name| method == name));
     match expr {
         Expr::MethodCall(call) if is_operator(&call.method) => start_of(&call.receiver),
         Expr::Paren(paren) => start_of(&paren.expr),
@@ -657,6 +688,74 @@ impl Translator {
         }
     }
 
+    /// Translates `expr`, a column such as `p.name`, `p.blog.name` or `row.0.blog.name`: every name
+    /// before the last one is a navigation. `last` is what to do with the last one.
+    fn path(&self, expr: &Expr, last: impl FnOnce(TokenStream) -> TokenStream) -> TokenStream {
+        fn fields<'e>(expr: &'e Expr, found: &mut Vec<&'e ExprField>) {
+            match expr {
+                Expr::Field(field) => {
+                    fields(&field.base, found);
+                    found.push(field);
+                }
+                Expr::Paren(paren) => fields(&paren.expr, found),
+                Expr::Group(group) => fields(&group.expr, found),
+                _ => {}
+            }
+        }
+
+        let mut found = Vec::new();
+        fields(expr, &mut found);
+        // The columns of a table in a join have the number of the table before their name.
+        let is_named = |field: &&&ExprField| matches!(field.member, Member::Named(_));
+        let names: Vec<&ExprField> = found.iter().skip_while(|field| !is_named(field)).copied().collect();
+        let [first, rest @ ..] = names.as_slice() else {
+            return last(expr.to_token_stream());
+        };
+        let related = Ident::new("related", Span::mixed_site());
+        let steps: Vec<TokenStream> = std::iter::once(first.to_token_stream())
+            .chain(rest.iter().map(|field| {
+                let member = &field.member;
+                quote_spanned!(member.span()=> #related.#member)
+            }))
+            .collect();
+        let (column, navigations) = steps.split_last().expect("there is a first one");
+        navigations.iter().zip(&names).rev().fold(last(column.clone()), |inner, (navigation, field)| {
+            let (related, span) = (related.clone(), field.member.span());
+            support("navigate", span, &[quote_spanned!(span=> &#navigation), quote!(|#related| #inner)])
+        })
+    }
+
+    /// The query of the entities of `expr`, when that is a navigation such as `b.posts`.
+    fn rows(&self, expr: &Expr) -> Option<TokenStream> {
+        match expr {
+            Expr::Paren(paren) => self.rows(&paren.expr),
+            Expr::Group(group) => self.rows(&group.expr),
+            Expr::Field(_) if self.is_column(expr) => {
+                let keys = self.path(expr, |navigation| support("related", expr.span(), &[quote_spanned!(expr.span()=> &#navigation)]));
+                let depth = self.depth(expr);
+                Some(support("related_rows", expr.span(), &[keys, quote!(#depth)]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a chain of query operators that starts with `start` is a query.
+    fn starts_query(&self, start: &Expr) -> bool {
+        !self.mentions(start) || self.is_column(start)
+    }
+
+    /// An error for a column that no `set` can change.
+    fn check_set(&self, column: &Expr) -> syn::Result<()> {
+        let is_name = |expr: &Expr| matches!(expr, Expr::Field(field) if matches!(field.member, Member::Named(_)));
+        match column {
+            Expr::Paren(paren) => self.check_set(&paren.expr),
+            Expr::Field(field) if is_name(&field.base) => {
+                Err(syn::Error::new(field.member.span(), "`set` changes a column of the entity itself: to change one of a related entity, update the table of that one"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// How many closures around this one the parameter belongs to that `expr` starts with: 0 for the
     /// closure's own.
     fn depth(&self, expr: &Expr) -> usize {
@@ -678,7 +777,7 @@ impl Translator {
     /// with one of `operators`.
     fn is_chain(&self, expr: &Expr, operators: &[&str]) -> bool {
         match expr {
-            Expr::MethodCall(call) => operators.iter().any(|name| call.method == name) && !is_iterator(expr) && !self.mentions(start_of(expr)),
+            Expr::MethodCall(call) => operators.iter().any(|name| call.method == name) && !is_iterator(expr) && self.starts_query(start_of(expr)),
             Expr::Paren(paren) => self.is_chain(&paren.expr, operators),
             Expr::Group(group) => self.is_chain(&group.expr, operators),
             _ => false,
@@ -764,7 +863,10 @@ impl Translator {
                 }
                 Ok(self.in_scope(expr, self.builder(expr)?))
             }
-            Expr::Field(_) if self.is_column(expr) => Ok(self.in_scope(expr, quote_spanned!(span=> ::linqrs::query::IntoExpr::into_expr(#expr)))),
+            Expr::Field(_) if self.is_column(expr) => {
+                let column = self.path(expr, |column| quote_spanned!(span=> ::linqrs::query::IntoExpr::into_expr(#column)));
+                Ok(self.in_scope(expr, column))
+            }
             Expr::Field(field) if self.is_chain(&field.base, SCALAR_OPERATORS) => {
                 Err(syn::Error::new(field.member.span(), "a query in a closure returns one value, not a row: choose the column before its end, as in `.select(|p| p.title).first()`"))
             }
@@ -862,13 +964,14 @@ impl Translator {
         // `u.age.set(value)` in `execute_update` keeps the column and translates the value.
         if name == "set" && call.args.len() == 1 && self.is_column(&call.receiver) {
             let column = &call.receiver;
+            self.check_set(column)?;
             let value = self.expr(&call.args[0])?;
             return Ok(quote_spanned!(span=> (#column).set(#value)));
         }
         if name == "contains" && call.args.len() == 1 && self.is_chain(&call.receiver, QUERY_OPERATORS) {
             return self.is_in(call, chain((*call.receiver).clone(), &self.scopes)?);
         }
-        if QUERY_OPERATORS.contains(&name.as_str()) && !self.mentions(start_of(&call.receiver)) && !is_iterator(&call.receiver) {
+        if QUERY_OPERATORS.contains(&name.as_str()) && self.starts_query(start_of(&call.receiver)) && !is_iterator(&call.receiver) {
             return Err(syn::Error::new(
                 call.method.span(),
                 "a query in a closure must return one value: end it with `any()`, `count()`, `sum(...)`, `first_or_default()` or `contains(&column)`",
@@ -933,6 +1036,56 @@ mod tests {
         assert_eq!(
             expanded(parse_quote!(db.post.group_by(|p| p.blog_id).where_(|g| db.blog.where_(|b| b.id == g.key().0).any()))),
             "db.post.group_by(|p|column(p.blog_id)).where_(|g|value(&(db.blog.where_(|b|eq(column(b.id),outer((g.key()).0))).any())))"
+        );
+    }
+
+    #[test]
+    fn a_name_before_the_last_one_is_a_navigation() {
+        assert_eq!(expanded(parse_quote!(db.post.where_(|p| p.blog.id == 1))), "db.post.where_(|p|eq(navigate(&p.blog,|related|column(related.id)),value(&(1))))");
+        assert_eq!(
+            expanded(parse_quote!(db.post.select(|p| (p.blog.owner.name, (p.blog).id)))),
+            "db.post.select(|p|(navigate(&p.blog,|related|navigate(&related.owner,|related|column(related.name))),navigate(&p.blog,|related|column(related.id)),))"
+        );
+        // The number of a table in a join is none, and neither is the last name.
+        assert_eq!(expanded(parse_quote!(joined.select(|row| (row.0.id, row.1.blog.id)))), "joined.select(|row|(column(row.0.id),navigate(&row.1.blog,|related|column(related.id)),))");
+        assert_eq!(expanded(parse_quote!(db.post.where_(|p| p.blog == None))), "db.post.where_(|p|eq(column(p.blog),null()))");
+        assert_eq!(
+            expanded(parse_quote!(db.tag.where_(|t| db.post.where_(|p| p.blog.id == t.post.id).any()))),
+            "db.tag.where_(|t|value(&(db.post.where_(|p|eq(navigate(&p.blog,|related|column(related.id)),outer(navigate(&t.post,|related|column(related.id))))).any())))"
+        );
+    }
+
+    #[test]
+    fn a_navigation_with_an_operator_is_a_query() {
+        assert_eq!(expanded(parse_quote!(db.blog.where_(|b| b.posts.any()))), "db.blog.where_(|b|value(&(related_rows(related(&b.posts),0usize).any())))");
+        assert_eq!(
+            expanded(parse_quote!(db.blog.where_(|b| b.posts.where_(|p| p.stars > b.stars && b.tags.any()).count() > 1))),
+            "db.blog.where_(|b|gt(value(&(related_rows(related(&b.posts),0usize).where_(|p|and(gt(column(p.stars),outer(column(b.stars))),value(&(related_rows(related(&b.tags),1usize).any())))).count())),value(&(1))))"
+        );
+        assert_eq!(
+            expanded(parse_quote!(db.post.where_(|p| p.blog.posts.select(|q| q.id).contains(&p.id)))),
+            "db.post.where_(|p|{#[allow(unused_imports)]useIterRowsas_;is_in(column(p.id),(related_rows(navigate(&p.blog,|related|related(&related.posts)),0usize).select(|q|column(q.id))).iter())})"
+        );
+        assert_eq!(
+            expanded(parse_quote!(db.blog.where_(|b| (b.posts).select(|p| p.id).union(b.old_posts.select(|p| p.id)).any()))),
+            "db.blog.where_(|b|value(&(related_rows(related(&b.posts),0usize).select(|p|column(p.id)).union(related_rows(related(&b.old_posts),0usize).select(|p|column(p.id))).any())))"
+        );
+        assert_eq!(
+            expanded(parse_quote!(db.blog.where_(|b| b.posts.concat(b.old_posts).any()))),
+            "db.blog.where_(|b|value(&(related_rows(related(&b.posts),0usize).concat(related_rows(related(&b.old_posts),0usize)).any())))"
+        );
+        let rows = "a query in a closure must return one value: end it with `any()`, `count()`, `sum(...)`, `first_or_default()` or `contains(&column)`";
+        assert_eq!(error(parse_quote!(db.blog.where_(|b| b.posts.where_(|p| p.id > 1)))), rows);
+    }
+
+    #[test]
+    fn a_set_is_about_the_entity_itself() {
+        let related = "`set` changes a column of the entity itself: to change one of a related entity, update the table of that one";
+        assert_eq!(error(parse_quote!(db.post.execute_update(|p| p.blog.name.set("a")))), related);
+        assert_eq!(error(parse_quote!(db.post.execute_update(|p, s| { s.set(p.blog.name, "a"); }))), related);
+        assert_eq!(
+            expanded(parse_quote!(db.post.execute_update(|p| p.title.set(p.blog.name)))),
+            "db.post.execute_update(|p|(p.title).set(navigate(&p.blog,|related|column(related.name))))"
         );
     }
 

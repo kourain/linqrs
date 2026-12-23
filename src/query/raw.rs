@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use super::expr::{Column, IntoExpr, Node};
-use super::required::Relations;
+use super::joins::Relations;
 use super::{Entity, FromRow, FromValue, JoinOperand, QueryModel, QuerySource, Queryable, Required, Source, Unordered, Value};
 #[cfg(feature = "sql")]
 use super::{AsyncExecutor, Dialect, Executor, QueryError, SqlQuery};

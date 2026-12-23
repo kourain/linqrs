@@ -6,6 +6,7 @@ use sea_query::{
 };
 
 use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, Node};
+use super::joins::UNJOINED;
 use super::scope::Scopes;
 use super::{Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, semantics};
 
@@ -25,7 +26,7 @@ impl Translator for SeaQuery {
 
     fn translate(&self, statement: Statement<'_>) -> SelectStatement {
         let mut builder = Builder::default();
-        match statement {
+        statement.joined(|statement| match statement {
             Statement::Select(model) => builder.select(model, false),
             Statement::Count(model) => builder.select(&model.clone().aggregated(Node::Aggregate(AggregateFunction::Count, None)), false),
             Statement::Aggregate { model, expression } => builder.select(&model.clone().aggregated(expression.clone()), false),
@@ -38,7 +39,7 @@ impl Translator for SeaQuery {
                 negated: true,
             }),
             Statement::Contains { model, value } => builder.expression(&semantics::contains(model.clone(), value.clone())),
-        }
+        })
     }
 }
 
@@ -168,19 +169,16 @@ impl Builder {
         query
     }
 
-    fn all_columns(&mut self, query: &mut SelectStatement, source: &Source) {
-        match source {
+    /// Every column of a table or subquery.
+    fn all_columns(&mut self, query: &mut SelectStatement, table: &Source) {
+        match table {
             Source::Table { columns, alias, .. } | Source::Sql { columns, alias, .. } => {
                 for column in *columns {
                     query.expr(self.column(*alias, column));
                 }
             }
-            Source::Join { left, right, .. } => {
-                self.all_columns(query, left);
-                self.all_columns(query, right);
-            }
             Source::Subquery { alias, .. } => self.all_of(query, *alias),
-            Source::Compound { .. } => self.all_of(query, None),
+            Source::Compound { .. } | Source::Join { .. } => self.all_of(query, None),
         }
     }
 
@@ -213,7 +211,7 @@ impl Builder {
             Some(nodes) => {
                 query.exprs(self.exprs(nodes));
             }
-            None => self.all_columns(&mut query, &model.source),
+            None => model.returned().into_iter().for_each(|table| self.all_columns(&mut query, table)),
         }
         self.from(&mut query, &model.source);
         if let Some(filter) = &model.filter {
@@ -291,6 +289,7 @@ impl Builder {
     fn expr(&mut self, node: &Node) -> SeaExpr {
         match node {
             Node::Column { table, name, .. } => self.column(*table, name),
+            Node::Related { .. } => unreachable!("{UNJOINED}"),
             Node::Value(literal) => value(literal),
             Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if **null == Node::Value(Value::Null) => {
                 let operand = self.expr(operand);

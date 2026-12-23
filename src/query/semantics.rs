@@ -50,6 +50,7 @@ pub(crate) fn check(source: &Source, node: &Node) {
     let (mut missing, mut is_outer) = (None, false);
     node.walk(&mut |node| match node {
         Node::Column { table, name, .. } if !source.has(*table, name) => missing = Some(*name),
+        Node::Related { table, path, .. } => missing = missing.or(path[0].foreign().find(|name| !source.has(*table, name))),
         Node::Aggregate(_, Some(argument)) => is_outer |= is_from_outside(argument),
         _ => {}
     });
@@ -66,7 +67,7 @@ pub(crate) fn check(source: &Source, node: &Node) {
 fn is_from_outside(node: &Node) -> bool {
     let (mut own, mut outer) = (false, false);
     node.walk(&mut |node| {
-        own |= matches!(node, Node::Column { .. });
+        own |= matches!(node, Node::Column { .. } | Node::Related { .. });
         outer |= matches!(node, Node::Outer(_));
     });
     outer && !own
@@ -78,6 +79,7 @@ pub(crate) fn sorts(source: &Source, key: &Node) -> bool {
     let mut sorts = true;
     key.walk(&mut |node| match node {
         Node::Column { table, name, .. } => sorts &= source.has(*table, name),
+        Node::Related { table, path, .. } => sorts &= path[0].foreign().all(|name| source.has(*table, name)),
         Node::Aggregate(..) | Node::Function(Function::Random, _) => sorts = false,
         _ => {}
     });
@@ -250,6 +252,11 @@ impl Nulls {
         match node {
             Node::Column { table, nullable, .. } => {
                 let is_optional = table.is_some_and(|table| self.is_outer || self.optional.contains(&table));
+                let nullable = (nullable || is_optional) && !self.tested.contains(&node);
+                (node, nullable)
+            }
+            Node::Related { table, ref path, nullable, .. } => {
+                let is_optional = path.iter().any(|hop| hop.is_optional) || table.is_some_and(|table| self.is_outer || self.optional.contains(&table));
                 let nullable = (nullable || is_optional) && !self.tested.contains(&node);
                 (node, nullable)
             }

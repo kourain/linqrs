@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::filters::named;
+use super::filters::Ignored;
 use super::navigation::{Link, Loaded, LoadedStep, Related, RowKey, Rows};
 use super::value::ValueKey;
 use super::{
@@ -466,7 +466,7 @@ impl<E: Entity + FromRow, N, O, S: Clone> Include<E, N, O, S> {
     /// let blogs = query!(db.blog.include(|b| b.posts)).ignore_query_filters().to_list()?;
     /// ```
     pub fn ignore_query_filters(&self) -> Self {
-        self.without_filters(&|_| true)
+        self.without_filters(&Ignored::All)
     }
 
     /// The same include without the query filters of these names, like `IgnoreQueryFilters(["..."])`.
@@ -477,15 +477,15 @@ impl<E: Entity + FromRow, N, O, S: Clone> Include<E, N, O, S> {
     /// let with_deleted = blogs.ignore_query_filters_named(["SoftDeletion"]).to_list()?;
     /// ```
     pub fn ignore_query_filters_named<T: AsRef<str>>(&self, names: impl IntoIterator<Item = T>) -> Self {
-        self.without_filters(&named(names))
+        self.without_filters(&Ignored::named(names))
     }
 
-    fn without_filters(&self, is_ignored: &dyn Fn(&str) -> bool) -> Self {
+    fn without_filters(&self, ignored: &Ignored) -> Self {
         let mut include = self.clone();
-        include.query.model_mut().ignore_query_filters(is_ignored);
+        include.query.model_mut().ignore_query_filters(ignored);
         for step in &mut include.steps {
             if let Rows::Query { model, .. } = &mut step.rows {
-                model.ignore_query_filters(is_ignored);
+                model.ignore_query_filters(ignored);
             }
         }
         include

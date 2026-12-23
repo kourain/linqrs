@@ -8,9 +8,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 
+use super::expr::{BinaryOp, Node};
+use super::joins::{Hop, Origin, column};
 use super::required;
 use super::value::ValueKey;
-use super::{Entity, EntityValues, Expr, FromRow, Ordered, QueryError, QueryModel, QueryOperand, Queryable, RowReader, Unordered, Value};
+use super::{Entity, EntityValues, Expr, FromRow, IntoExpr, Ordered, QueryError, QueryModel, QueryOperand, Queryable, RowReader, Unordered, Value};
 
 /// Which columns relate an entity to the entities of one of its navigations.
 #[doc(hidden)]
@@ -139,75 +141,118 @@ const fn is_same(left: &str, right: &str) -> bool {
     true
 }
 
-/// A field with the related entities of an entity, `Vec<T>` or `Option<T>`, as the closure of
-/// `include` receives it: `b.posts` in `include(|b| b.posts)`.
+/// A field with the related entities of an entity, of type `F`, which is `Vec<T>` or `Option<T>`, as a
+/// query closure receives it.
 ///
-/// Like the filtered include of Entity Framework, it takes `where_`, `order_by`, `then_by`, `skip`
-/// and `take`, which are about the related entities of each entity:
+/// In the closure of `include`, it is what to load. Like the filtered include of Entity Framework, it
+/// takes `where_`, `order_by`, `then_by`, `skip` and `take`, which are about the related entities of
+/// each entity:
 ///
 /// ```ignore
 /// let blogs = query!(db.blog.include(|b| b.posts.where_(|p| p.stars > 3).order_by_descending(|p| p.stars).take(5))).to_list()?;
 /// ```
-pub struct Navigation<T> {
+///
+/// In any other closure, it reaches the related entities, as a navigation of Entity Framework does. The
+/// columns of an `Option<T>` are those of a joined row, which are all missing where there is none, and
+/// a `Vec<T>` is a subquery of its rows, which ends with an operator that returns one value:
+///
+/// ```no_run
+/// # use linqrs::query;
+/// # use linqrs::query::{Entity, Postgres};
+/// #[derive(Entity)]
+/// #[entity(table = "blogs")]
+/// struct Blog { id: i64, name: String, posts: Vec<Post> }
+///
+/// #[derive(Entity)]
+/// #[entity(table = "posts")]
+/// struct Post { id: i64, #[entity(foreign_key = Blog)] blog_id: i64, stars: i64, blog: Option<Blog> }
+///
+/// let of_rust = query!(Post::query().where_(|p| p.blog.name == "Rust").select(|p| p.id));
+/// assert_eq!(
+///     of_rust.to_sql(&Postgres).sql,
+///     r#"SELECT "j0"."id" FROM "posts" AS "j0" LEFT JOIN "blogs" AS "j1" ON "j0"."blog_id" = "j1"."id" WHERE "j1"."name" = $1"#
+/// );
+/// let good = query!(Blog::query().where_(|b| b.posts.where_(|p| p.stars > 3).any()).select(|b| b.name));
+/// assert_eq!(
+///     good.to_sql(&Postgres).sql,
+///     r#"SELECT "name" FROM "blogs" WHERE EXISTS (SELECT 1 FROM "posts" AS "t0" WHERE "t0"."blog_id" = "blogs"."id" AND "t0"."stars" > $1)"#
+/// );
+/// ```
+pub struct Navigation<T, F = Vec<T>> {
     position: usize,
-    link: Link,
-    _marker: PhantomData<fn() -> T>,
+    hop: Hop,
+    /// The position of the table of the entity in a join.
+    table: Option<u8>,
+    _marker: PhantomData<fn() -> (T, F)>,
 }
 
-impl<T> Navigation<T> {
-    /// The navigation at `position` among those of its entity.
+impl<T, F> Navigation<T, F> {
+    /// The navigation at `position` among those of `E`.
     #[doc(hidden)]
-    pub const fn new(position: usize, link: Link) -> Self {
+    pub const fn of<E: Entity>(position: usize, link: Link) -> Self
+    where
+        T: Entity,
+    {
         Navigation {
             position,
-            link,
+            hop: Hop::new::<E, T>(link, true),
+            table: None,
             _marker: PhantomData,
         }
     }
+
+    #[doc(hidden)]
+    pub const fn in_table(self, table: Option<u8>) -> Self {
+        Navigation { table, ..self }
+    }
 }
 
-impl<T> Clone for Navigation<T> {
+impl<T, F> Clone for Navigation<T, F> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T> Copy for Navigation<T> {}
+impl<T, F> Copy for Navigation<T, F> {}
 
-impl<T> fmt::Debug for Navigation<T> {
+impl<T, F> fmt::Debug for Navigation<T, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Navigation").field("position", &self.position).field("link", &self.link).finish()
+        f.debug_struct("Navigation").field("table", &self.table).field("position", &self.position).field("link", &self.hop.link).finish()
     }
 }
 
-impl<T: Entity> Navigation<T> {
+impl<T: Entity, F> Navigation<T, F> {
     fn with<O>(self, query: Queryable<T, T, O>) -> FilteredNavigation<T, O> {
-        FilteredNavigation { navigation: self, query }
+        FilteredNavigation {
+            position: self.position,
+            link: self.hop.link,
+            query,
+        }
     }
 
     /// Loads only the related entities that satisfy `predicate`.
     #[track_caller]
-    pub fn where_<F>(self, predicate: F) -> FilteredNavigation<T, Unordered>
+    pub fn where_<P>(self, predicate: P) -> FilteredNavigation<T, Unordered>
     where
-        F: FnOnce(&T::Columns) -> Expr<bool>,
+        P: FnOnce(&T::Columns) -> Expr<bool>,
     {
         self.with(T::query().where_(predicate))
     }
 
     /// Sorts the related entities by `key_selector`, ascending.
     #[track_caller]
-    pub fn order_by<K, F>(self, key_selector: F) -> FilteredNavigation<T, Ordered>
+    pub fn order_by<K, S>(self, key_selector: S) -> FilteredNavigation<T, Ordered>
     where
-        F: FnOnce(&T::Columns) -> Expr<K>,
+        S: FnOnce(&T::Columns) -> Expr<K>,
     {
         self.with(T::query().order_by(key_selector))
     }
 
     /// Sorts the related entities by `key_selector`, descending.
     #[track_caller]
-    pub fn order_by_descending<K, F>(self, key_selector: F) -> FilteredNavigation<T, Ordered>
+    pub fn order_by_descending<K, S>(self, key_selector: S) -> FilteredNavigation<T, Ordered>
     where
-        F: FnOnce(&T::Columns) -> Expr<K>,
+        S: FnOnce(&T::Columns) -> Expr<K>,
     {
         self.with(T::query().order_by_descending(key_selector))
     }
@@ -223,9 +268,10 @@ impl<T: Entity> Navigation<T> {
     }
 }
 
-/// A field with the one related entity that every entity has, such as `blog: Blog`, as the closure of
-/// `include` receives it. Every query of the entity loads it, so `include` is only needed to go on from
-/// there with `then_include`:
+/// A field with the one related entity that every entity has, such as `blog: Blog`, as a query closure
+/// receives it. The closure can use its columns, as in `where_(|p| p.blog.name == "Rust")`, for which
+/// the query joins its table. Every query of the entity loads it, so `include` is only needed to go on
+/// from there with `then_include`:
 ///
 /// ```ignore
 /// let posts = query!(db.post.include(|p| p.blog).then_include(|b| b.owner)).to_list()?;
@@ -234,6 +280,9 @@ pub struct RequiredNavigation<T> {
     position: usize,
     /// Where the columns of the related entity begin in those of the entity.
     offset: usize,
+    hop: Hop,
+    /// The position of the table of the entity in a join.
+    table: Option<u8>,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -245,8 +294,15 @@ impl<T> RequiredNavigation<T> {
         RequiredNavigation {
             position,
             offset: required::offset(E::COLUMNS.len(), E::REQUIRED, index),
+            hop: E::REQUIRED[index].hop,
+            table: None,
             _marker: PhantomData,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn in_table(self, table: Option<u8>) -> Self {
+        RequiredNavigation { table, ..self }
     }
 }
 
@@ -260,7 +316,150 @@ impl<T> Copy for RequiredNavigation<T> {}
 
 impl<T> fmt::Debug for RequiredNavigation<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RequiredNavigation").field("position", &self.position).field("offset", &self.offset).finish()
+        f.debug_struct("RequiredNavigation").field("table", &self.table).field("position", &self.position).field("offset", &self.offset).finish()
+    }
+}
+
+/// A navigation to one entity, whose columns a query closure can use, as in `p.blog.name`.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no columns for a query closure to use",
+    label = "this is no navigation to one entity",
+    note = "`p.blog.name` needs a field `blog` of type `Option<Blog>` or `Blog`; a `Vec<Post>` is a query of its rows, as in `b.posts.where_(|p| p.stars > 3).any()`"
+)]
+pub trait OneRelated {
+    type Entity: Entity;
+
+    /// The navigation, and the position of the table that it starts from.
+    fn hop(&self) -> (Option<u8>, Hop);
+}
+
+impl<T: Entity> OneRelated for Navigation<T, Option<T>> {
+    type Entity = T;
+
+    fn hop(&self) -> (Option<u8>, Hop) {
+        (self.table, self.hop)
+    }
+}
+
+impl<T: Entity> OneRelated for RequiredNavigation<T> {
+    type Entity = T;
+
+    fn hop(&self) -> (Option<u8>, Hop) {
+        (self.table, self.hop)
+    }
+}
+
+/// What a query closure takes from a related entity.
+#[doc(hidden)]
+pub trait Through {
+    /// The same of the entity to which `hop` leads from the table at position `table`.
+    fn through(self, table: Option<u8>, hop: Hop) -> Self;
+}
+
+impl<T> Through for Expr<T> {
+    fn through(self, table: Option<u8>, hop: Hop) -> Self {
+        Expr::new(self.into_node().through(table, hop))
+    }
+}
+
+/// The related entity of a navigation as a value: it is compared with `None`, or by its key with that of
+/// another navigation.
+#[doc(hidden)]
+pub struct RelatedEntity<T>(PhantomData<fn() -> T>);
+
+fn key_of<T: EntityValues>(navigation: impl OneRelated<Entity = T>) -> Expr<Option<RelatedEntity<T>>> {
+    const {
+        assert!(
+            T::KEY.len() == 1,
+            "a navigation is compared by the key of its entity, which must be one field: compare a column instead, as in `Some(b.seat.number) == None`"
+        )
+    };
+    let (table, hop) = navigation.hop();
+    Expr::new(column(T::COLUMNS[T::KEY[0]], None).through(table, hop))
+}
+
+impl<T: EntityValues> IntoExpr for Navigation<T, Option<T>> {
+    type Type = Option<RelatedEntity<T>>;
+
+    fn into_expr(self) -> Expr<Self::Type> {
+        key_of(self)
+    }
+}
+
+impl<T: EntityValues> IntoExpr for RequiredNavigation<T> {
+    type Type = Option<RelatedEntity<T>>;
+
+    fn into_expr(self) -> Expr<Self::Type> {
+        key_of(self)
+    }
+}
+
+/// A navigation to many entities, which is a query of them in a closure, as in `b.posts.any()`.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` holds no list of related entities, so it is no query in a closure",
+    label = "this is no navigation to many entities",
+    note = "`b.posts.any()` needs a field `posts` of type `Vec<Post>`; the columns of a navigation to one entity are used as in `p.blog.name`"
+)]
+pub trait ManyRelated {
+    type Entity: Entity;
+
+    fn rows(&self) -> RelatedKeys<Self::Entity>;
+}
+
+impl<T: Entity> ManyRelated for Navigation<T, Vec<T>> {
+    type Entity = T;
+
+    fn rows(&self) -> RelatedKeys<T> {
+        RelatedKeys {
+            table: self.table,
+            link: self.hop.link,
+            keys: self.hop.foreign().map(|name| column(name, self.table)).collect(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// How a closure finds the related entities of a navigation.
+#[doc(hidden)]
+pub struct RelatedKeys<T> {
+    /// The position of the table that the path to the entity starts from.
+    table: Option<u8>,
+    link: Link,
+    /// The key of the entity.
+    keys: Vec<Node>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> Through for RelatedKeys<T> {
+    fn through(self, table: Option<u8>, hop: Hop) -> Self {
+        RelatedKeys {
+            table,
+            keys: self.keys.into_iter().map(|key| key.through(table, hop)).collect(),
+            ..self
+        }
+    }
+}
+
+impl<T: Entity> RelatedKeys<T> {
+    /// The query of the related entities, in a closure `depth` closures inside of the one whose
+    /// parameter has the navigation.
+    pub(crate) fn into_query(self, depth: usize) -> Queryable<T> {
+        let mut query = T::query();
+        let model = query.model_mut();
+        for (&position, key) in self.link.related.iter().zip(self.keys) {
+            let key = (0..=depth).fold(key, |key, _| Node::Outer(Box::new(key)));
+            model.restrict(Node::Binary(BinaryOp::Eq, Box::new(column(T::COLUMNS[position], None)), Box::new(key)));
+        }
+        for relations in &mut model.relations {
+            relations.origin = Some(Origin {
+                depth,
+                table: self.table,
+                ignored: Vec::new(),
+            });
+        }
+        query
     }
 }
 
@@ -269,28 +468,39 @@ pub struct Paged;
 
 /// A [`Navigation`] with a condition, an order or a page, like a filtered include.
 pub struct FilteredNavigation<T, O> {
-    navigation: Navigation<T>,
+    position: usize,
+    link: Link,
     query: Queryable<T, T, O>,
 }
 
 impl<T, O> Clone for FilteredNavigation<T, O> {
     fn clone(&self) -> Self {
         FilteredNavigation {
-            navigation: self.navigation,
             query: self.query.clone(),
+            ..*self
         }
     }
 }
 
 impl<T, O> fmt::Debug for FilteredNavigation<T, O> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FilteredNavigation").field("navigation", &self.navigation).field("query", &self.query).finish()
+        f.debug_struct("FilteredNavigation").field("position", &self.position).field("link", &self.link).field("query", &self.query).finish()
+    }
+}
+
+impl<T, O> FilteredNavigation<T, O> {
+    fn with<O2>(&self, query: Queryable<T, T, O2>) -> FilteredNavigation<T, O2> {
+        FilteredNavigation {
+            position: self.position,
+            link: self.link,
+            query,
+        }
     }
 }
 
 impl<T: Entity, O> FilteredNavigation<T, O> {
     fn paged(&self, query: Queryable<T, T, Unordered>) -> FilteredNavigation<T, Paged> {
-        self.navigation.with(Queryable::from_parts(query.into_model(), ()))
+        self.with(Queryable::from_parts(query.into_model(), ()))
     }
 
     /// Skips the first `count` related entities of each entity.
@@ -324,7 +534,7 @@ impl<T: Entity, O: Unpaged> FilteredNavigation<T, O> {
     where
         F: FnOnce(&T::Columns) -> Expr<bool>,
     {
-        self.navigation.with(self.query.where_(predicate))
+        self.with(self.query.where_(predicate))
     }
 
     /// Sorts the related entities by `key_selector`, ascending, replacing any earlier ordering.
@@ -333,7 +543,7 @@ impl<T: Entity, O: Unpaged> FilteredNavigation<T, O> {
     where
         F: FnOnce(&T::Columns) -> Expr<K>,
     {
-        self.navigation.with(self.query.order_by(key_selector))
+        self.with(self.query.order_by(key_selector))
     }
 
     /// Sorts the related entities by `key_selector`, descending, replacing any earlier ordering.
@@ -342,7 +552,7 @@ impl<T: Entity, O: Unpaged> FilteredNavigation<T, O> {
     where
         F: FnOnce(&T::Columns) -> Expr<K>,
     {
-        self.navigation.with(self.query.order_by_descending(key_selector))
+        self.with(self.query.order_by_descending(key_selector))
     }
 }
 
@@ -353,7 +563,7 @@ impl<T: Entity> FilteredNavigation<T, Ordered> {
     where
         F: FnOnce(&T::Columns) -> Expr<K>,
     {
-        self.navigation.with(self.query.then_by(key_selector))
+        self.with(self.query.then_by(key_selector))
     }
 
     /// Sorts related entities with equal keys by `key_selector`, descending.
@@ -362,7 +572,7 @@ impl<T: Entity> FilteredNavigation<T, Ordered> {
     where
         F: FnOnce(&T::Columns) -> Expr<K>,
     {
-        self.navigation.with(self.query.then_by_descending(key_selector))
+        self.with(self.query.then_by_descending(key_selector))
     }
 }
 
@@ -399,7 +609,7 @@ pub(crate) enum Rows {
     Within(usize),
 }
 
-impl<T: Entity + FromRow> IncludedNavigation for Navigation<T> {
+impl<T: Entity + FromRow, F> IncludedNavigation for Navigation<T, F> {
     type Entity = T;
 
     fn into_related(self) -> Related {
@@ -412,9 +622,9 @@ impl<T: Entity + FromRow, O> IncludedNavigation for FilteredNavigation<T, O> {
 
     fn into_related(self) -> Related {
         Related {
-            navigation: self.navigation.position,
+            navigation: self.position,
             rows: Rows::Query {
-                link: self.navigation.link,
+                link: self.link,
                 model: Box::new(self.query.into_model()),
             },
         }

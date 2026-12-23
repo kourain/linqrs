@@ -8,13 +8,28 @@ use linqrs::query::{Entity, Expr, FromRow, IntoExpr, JoinOperand, QuerySource, Q
 use linqrs::sql;
 use rusqlite::Connection;
 
+/// The size of an item is also the id of its parent, which not every item has.
 #[derive(Entity, Debug, Clone, PartialEq)]
 #[entity(table = "items")]
 struct Item {
     id: i64,
+    #[entity(foreign_key = Item)]
     size: Option<i64>,
     count: i64,
     name: Option<String>,
+    parent: Option<Box<Item>>,
+    children: Vec<Item>,
+}
+
+impl Item {
+    fn ancestor<'a>(&'a self, steps: u64, table: &'a [Item]) -> Option<&'a Item> {
+        (0..steps).try_fold(self, |item, _| table.iter().find(|other| Some(other.id) == item.size))
+    }
+}
+
+/// What `take` chooses of the ancestor that is so many steps from an item.
+fn of_ancestor<R: sql::Through>(columns: &Columns, steps: u64, take: &dyn Fn(&Columns) -> R) -> R {
+    if steps == 0 { take(columns) } else { sql::navigate(&columns.parent, |parent| of_ancestor(parent, steps - 1, take)) }
 }
 
 impl From<Item> for i64 {
@@ -34,7 +49,7 @@ fn items() -> (Connection, Vec<Item>) {
                 // Neither the ids nor the rows are in the order of another column.
                 let id = (items.len() as i64 * 7) % 24 + 1;
                 connection.execute("INSERT INTO items VALUES (?, ?, ?, ?)", rusqlite::params![id, size, count, name]).unwrap();
-                items.push(Item { id, size, count, name: name.map(str::to_owned) });
+                items.push(Item { id, size, count, name: name.map(str::to_owned), parent: None, children: Vec::new() });
             }
         }
     }
@@ -46,9 +61,14 @@ fn items() -> (Connection, Vec<Item>) {
 type Queries<E, R> = [Queryable<E, R>; 3];
 
 fn assert_filters_are_ignored<E: QuerySource, R>([query, without_size, without_any]: &Queries<E, R>, text: &str) {
-    assert_eq!(query.ignore_query_filters_named(["Size"]).model(), without_size.model(), "{text}");
-    assert_eq!(query.ignore_query_filters().model(), without_any.model(), "{text}");
-    assert_eq!(without_any.ignore_query_filters().model(), without_any.model(), "{text}");
+    for (ignored, expected) in [(query.ignore_query_filters_named(["Size"]), without_size), (query.ignore_query_filters(), without_any), (without_any.ignore_query_filters(), without_any)] {
+        if text.contains("Children") {
+            // The query of a navigation has yet to receive its filters, and knows which ones to leave out.
+            assert_eq!(ignored.to_sql(&Sqlite), expected.to_sql(&Sqlite), "{text}");
+        } else {
+            assert_eq!(ignored.model(), expected.model(), "{text}");
+        }
+    }
 }
 
 /// Which of the query filters "Size" and "Count" the tables have, in the order of [`Queries`].
@@ -186,17 +206,35 @@ enum Step {
     Combine(u64, Inner),
 }
 
+/// Where a query in an expression starts.
+#[derive(Debug, Clone)]
+enum Start {
+    Items(Origin),
+    /// The children of an ancestor of the item that one of the queries around is about.
+    Children { level: usize, steps: u64 },
+}
+
+impl Start {
+    fn random(random: &mut Random, around: u32) -> Self {
+        if random.below(3) == 0 {
+            Start::Children { level: random.below(around.into()) as usize, steps: random.below(2) }
+        } else {
+            Start::Items(Origin::random(random))
+        }
+    }
+}
+
 /// A query of the items in an expression of another one.
 #[derive(Debug, Clone)]
 struct Inner {
-    origin: Origin,
+    start: Start,
     steps: Vec<Step>,
 }
 
 impl Inner {
     /// `limits` are those of its own expressions.
     fn random(random: &mut Random, limits: Limits, may_combine: bool) -> Box<Self> {
-        let origin = Origin::random(random);
+        let start = Start::random(random, limits.around);
         let mut steps = vec![Step::Where(Condition::random(random, limits))];
         for _ in 0..random.below(3) {
             steps.push(match random.below(6) {
@@ -206,11 +244,18 @@ impl Inner {
                 _ => Step::Distinct,
             });
         }
-        Box::new(Self { origin, steps })
+        Box::new(Self { start, steps })
     }
 
     fn query(&self, around: &Names<'_>) -> Queryable<Item, Item> {
-        self.steps.iter().fold(self.origin.query(around.filters), |query, step| match step {
+        let query = match &self.start {
+            Start::Items(origin) => origin.query(around.filters),
+            Start::Children { level, steps } => {
+                let owner = (0..*level).fold(around, |names, _| names.outer.unwrap());
+                sql::related_rows(of_ancestor(owner.own, *steps, &|item| sql::related(&item.children)), *level)
+            }
+        };
+        self.steps.iter().fold(query, |query, step| match step {
             Step::Where(condition) => query.where_(|i| condition.sql(&around.inside(i))),
             Step::Page(reverse, skip, take) => {
                 let sorted = query.order_by(|i| i.id.into_expr());
@@ -234,7 +279,14 @@ impl Inner {
             let mut ids = HashSet::new();
             rows.into_iter().filter(|item| ids.insert(item.id)).collect::<Vec<_>>()
         };
-        let rows = around.table.iter().filter(|item| self.origin.shows(item)).collect();
+        let rows = match &self.start {
+            Start::Items(origin) => around.table.iter().filter(|item| origin.shows(item)).collect(),
+            Start::Children { level, steps } => {
+                let owner = (0..*level).fold(around, |place, _| place.outer.unwrap());
+                let owner = owner.own.ancestor(*steps, around.table).map(|owner| owner.id);
+                around.table.iter().filter(|item| owner.is_some() && item.size == owner).collect()
+            }
+        };
         self.steps.iter().fold(rows, |mut rows: Vec<&'a Item>, step| match step {
             Step::Where(condition) => {
                 rows.retain(|item| condition.holds(&around.inside(item)));
@@ -283,6 +335,8 @@ enum Number {
     Pairs(Box<[Inner; 2]>, Box<[Condition; 2]>),
     Size,
     Count,
+    /// The size or else the count of an ancestor.
+    Ancestor(u64, bool),
     Literal(Option<i64>),
     Add(Box<Number>, Box<Number>),
     OrZero(Box<Number>),
@@ -293,6 +347,8 @@ enum Number {
 #[derive(Debug, Clone)]
 enum Text {
     Name,
+    /// The name of an ancestor.
+    Ancestor(u64),
     Literal(Option<&'static str>),
     Join(Box<Text>, Box<Text>),
     If(Box<Condition>, Box<Text>, Box<Text>),
@@ -301,11 +357,12 @@ enum Text {
 impl Text {
     fn random(random: &mut Random, limits: Limits) -> Self {
         let inner = |random: &mut Random| Box::new(Text::random(random, limits.operand()));
-        match random.below(if limits.depth == 0 { 4 } else { 7 }) {
+        match random.below(if limits.depth == 0 { 5 } else { 8 }) {
             0 | 1 => Text::Name,
             2 => Text::Literal([None, Some("")][random.below(2) as usize]),
             3 => Text::Literal(["x", "y", "xy", "%", "_", "\\"].map(Some)[random.below(6) as usize]),
-            4 | 5 => Text::Join(inner(random), inner(random)),
+            4 => Text::Ancestor(1 + random.below(2)),
+            5 | 6 => Text::Join(inner(random), inner(random)),
             _ => Text::If(Box::new(Condition::random(random, limits.operand())), inner(random), inner(random)),
         }
     }
@@ -313,6 +370,7 @@ impl Text {
     fn sql(&self, i: &Names<'_>) -> Expr<Option<String>> {
         match self {
             Text::Name => i.own.name.into_expr(),
+            Text::Ancestor(steps) => of_ancestor(i.own, *steps, &|item| item.name.into_expr()),
             Text::Literal(None) => sql::null(),
             Text::Literal(text) => sql::value(text),
             Text::Join(left, right) => sql::add(left.sql(i), right.sql(i)),
@@ -323,6 +381,7 @@ impl Text {
     fn of(&self, item: &Place<'_>) -> Option<String> {
         match self {
             Text::Name => item.own.name.clone(),
+            Text::Ancestor(steps) => item.own.ancestor(*steps, item.table)?.name.clone(),
             Text::Literal(text) => text.map(str::to_owned),
             // As in C#, where `null` is an empty text for `+`.
             Text::Join(left, right) => Some(left.of(item).unwrap_or_default() + &right.of(item).unwrap_or_default()),
@@ -348,6 +407,8 @@ enum Condition {
     OneOf(Number, Vec<Option<i64>>),
     IsNone(Number),
     IsSome(Number),
+    /// Whether there is a parent of the item, or of its parent, or there is none.
+    HasParent(u64, bool),
     And(Box<Condition>, Box<Condition>),
     Or(Box<Condition>, Box<Condition>),
     Not(Box<Condition>),
@@ -373,13 +434,14 @@ impl Number {
             return Number::Of(end, rows, Box::new(number));
         }
         let inner = |random: &mut Random| Box::new(Number::random(random, limits.operand()));
-        match random.below(if limits.depth == 0 { 5 } else { 8 }) {
+        match random.below(if limits.depth == 0 { 6 } else { 9 }) {
             0 | 1 => Number::Size,
             2 => Number::Count,
             3 => Number::Literal(Some(random.below(3) as i64)),
             4 => Number::Literal(None),
-            5 => Number::Add(inner(random), inner(random)),
-            6 => Number::OrZero(inner(random)),
+            5 => Number::Ancestor(1 + random.below(2), random.flip()),
+            6 => Number::Add(inner(random), inner(random)),
+            7 => Number::OrZero(inner(random)),
             _ => Number::If(Box::new(Condition::random(random, limits.operand())), inner(random), inner(random)),
         }
     }
@@ -406,6 +468,8 @@ impl Number {
             }
             Number::Size => i.own.size.into_expr(),
             Number::Count => sql::some(i.own.count.into_expr()),
+            Number::Ancestor(steps, true) => of_ancestor(i.own, *steps, &|item| item.size.into_expr()),
+            Number::Ancestor(steps, false) => sql::some(of_ancestor(i.own, *steps, &|item| item.count.into_expr())),
             Number::Literal(None) => sql::null(),
             Number::Literal(number) => sql::value(number),
             Number::Add(left, right) => sql::add(left.sql(i), right.sql(i)),
@@ -438,6 +502,8 @@ impl Number {
             }
             Number::Size => item.own.size,
             Number::Count => Some(item.own.count),
+            Number::Ancestor(steps, true) => item.own.ancestor(*steps, item.table)?.size,
+            Number::Ancestor(steps, false) => Some(item.own.ancestor(*steps, item.table)?.count),
             Number::Literal(number) => *number,
             Number::Add(left, right) => Some(left.of(item)? + right.of(item)?),
             Number::OrZero(number) => Some(number.of(item).unwrap_or(0)),
@@ -467,7 +533,7 @@ impl Condition {
                 _ => Condition::Same(random.flip(), left, right),
             };
         }
-        match random.below(if limits.depth == 0 { 7 } else { 13 }) {
+        match random.below(if limits.depth == 0 { 8 } else { 14 }) {
             0..=2 => Condition::Compare(random.below(6), number(random), number(random)),
             3 => Condition::Named([None, Some("x"), Some("z")][random.below(3) as usize]),
             4 => {
@@ -476,9 +542,10 @@ impl Condition {
             }
             5 => Condition::IsNone(number(random)),
             6 => Condition::IsSome(number(random)),
-            7 | 8 => Condition::And(inner(random), inner(random)),
-            9 | 10 => Condition::Or(inner(random), inner(random)),
-            11 => Condition::Not(inner(random)),
+            7 => Condition::HasParent(random.below(2), random.flip()),
+            8 | 9 => Condition::And(inner(random), inner(random)),
+            10 | 11 => Condition::Or(inner(random), inner(random)),
+            12 => Condition::Not(inner(random)),
             _ => Condition::If(inner(random), inner(random), inner(random)),
         }
     }
@@ -511,6 +578,8 @@ impl Condition {
             Condition::IsNone(number) => sql::is_none(number.sql(i)),
             Condition::IsSome(number) => sql::is_some(number.sql(i)),
             Condition::And(left, right) => sql::and(left.sql(i), right.sql(i)),
+            Condition::HasParent(steps, true) => sql::is_some(of_ancestor(i.own, *steps, &|item| item.parent.into_expr())),
+            Condition::HasParent(steps, false) => sql::eq(of_ancestor(i.own, *steps, &|item| item.parent.into_expr()), sql::null()),
             Condition::Or(left, right) => sql::or(left.sql(i), right.sql(i)),
             Condition::Not(condition) => sql::not(condition.sql(i)),
             Condition::If(condition, then, otherwise) => sql::case(condition.sql(i), then.sql(i), otherwise.sql(i)),
@@ -546,6 +615,7 @@ impl Condition {
             Condition::IsNone(number) => number.of(item).is_none(),
             Condition::IsSome(number) => number.of(item).is_some(),
             Condition::And(left, right) => left.holds(item) && right.holds(item),
+            Condition::HasParent(steps, has) => item.own.ancestor(steps + 1, item.table).is_some() == *has,
             Condition::Or(left, right) => left.holds(item) || right.holds(item),
             Condition::Not(condition) => !condition.holds(item),
             Condition::If(condition, then, otherwise) => if condition.holds(item) { then.holds(item) } else { otherwise.holds(item) },
@@ -561,9 +631,9 @@ fn conditions_hold_for_the_same_rows() {
     for _ in 0..1500 {
         let limits = Limits::operators(1 + random.below(3) as u32);
         let condition = Condition::random(&mut random, limits);
-        let ([query, ..], items, _) = source(&mut random, &items);
-        let holds: Vec<bool> = items.iter().map(|item| condition.holds(&Place::new(item, &[]))).collect();
-        let ids: Vec<i64> = items.iter().zip(&holds).filter(|(_, holds)| **holds).map(|(item, _)| item.id).collect();
+        let ([query, ..], shown, _) = source(&mut random, &items);
+        let holds: Vec<bool> = shown.iter().map(|item| condition.holds(&Place::new(item, &items))).collect();
+        let ids: Vec<i64> = shown.iter().zip(&holds).filter(|(_, holds)| **holds).map(|(item, _)| item.id).collect();
         let sql = |i: &Columns| condition.sql(&Names::new(i, FILTERS[0]));
 
         let found = query.where_(sql).order_by(|i| i.id.into_expr()).select(|i| i.id.into_expr());
@@ -694,7 +764,15 @@ impl<R> Chain<R> {
     /// Filters, sorts or pages the rows. Only sorted rows are paged, since any others have no
     /// first one.
     fn step(mut self, random: &mut Random) -> Self {
-        match random.below(6) {
+        match random.below(7) {
+            // The parent of an item that a `select`, a page or a set operator let through is still known.
+            6 => {
+                let count = random.below(2) as i64;
+                self.log += &format!(".where_(parent.count != {count})");
+                self.queries = self.queries.map(|query| query.where_(|i| sql::ne(of_ancestor(i, 1, &|item| item.count.into_expr()), sql::value(&count))));
+                let (_, items) = items();
+                self.rows.retain(|item| item.ancestor(1, &items).is_none_or(|parent| parent.count != count));
+            }
             0 | 1 => {
                 let size = random.below(3) as i64;
                 self.log += &format!(".where_(size != {size})");
@@ -849,10 +927,14 @@ fn chains_of_operators_return_the_same_rows() {
 trait Row: FromRow + Clone + PartialEq + std::fmt::Debug {
     type Source: QuerySource;
 
+    /// The id and the size.
     fn numbers(&self) -> [Option<i64>; 2];
 
-    /// The same two numbers, the id and the size, as expressions.
-    fn columns(columns: &<Self::Source as QuerySource>::Columns) -> [Expr<Option<i64>>; 2];
+    /// The size of the parent, or for a row without one, a number after its size.
+    fn parent(&self, items: &[Item]) -> Option<i64>;
+
+    /// The same three numbers as expressions.
+    fn columns(columns: &<Self::Source as QuerySource>::Columns) -> [Expr<Option<i64>>; 3];
 }
 
 impl Row for Item {
@@ -862,8 +944,12 @@ impl Row for Item {
         [Some(self.id), self.size]
     }
 
-    fn columns(i: &Columns) -> [Expr<Option<i64>>; 2] {
-        [sql::some(i.id.into_expr()), i.size.into_expr()]
+    fn parent(&self, items: &[Item]) -> Option<i64> {
+        self.ancestor(1, items)?.size
+    }
+
+    fn columns(i: &Columns) -> [Expr<Option<i64>>; 3] {
+        [sql::some(i.id.into_expr()), i.size.into_expr(), of_ancestor(i, 1, &|item| item.size.into_expr())]
     }
 }
 
@@ -876,8 +962,12 @@ impl Row for Numbers {
         [Some(self.0), self.1]
     }
 
-    fn columns((id, size): &<SqlRows<Numbers> as QuerySource>::Columns) -> [Expr<Option<i64>>; 2] {
-        [sql::some(id.into_expr()), size.into_expr()]
+    fn parent(&self, _: &[Item]) -> Option<i64> {
+        Some(self.1? + 1)
+    }
+
+    fn columns((id, size): &<SqlRows<Numbers> as QuerySource>::Columns) -> [Expr<Option<i64>>; 3] {
+        [sql::some(id.into_expr()), size.into_expr(), sql::add(size.into_expr(), sql::value(&Some(1i64)))]
     }
 }
 
@@ -941,13 +1031,13 @@ impl Comparison {
         let mut operand = || match random.below(6) {
             0 => Err(None),
             1 => Err(Some(random.below(3) as i64)),
-            _ => Ok((random.below(2) as usize, random.below(2) as usize)),
+            _ => Ok((random.below(2) as usize, random.below(3) as usize)),
         };
         let operands = [operand(), operand()];
         Self { operator: random.below(6), operands, is_negated: random.flip() }
     }
 
-    fn sql(&self, sides: &[[Expr<Option<i64>>; 2]; 2]) -> Expr<bool> {
+    fn sql(&self, sides: &[[Expr<Option<i64>>; 3]; 2]) -> Expr<bool> {
         let [left, right] = self.operands.map(|operand| match operand {
             Ok((side, column)) => sides[side][column].clone(),
             Err(None) => sql::null(),
@@ -964,8 +1054,8 @@ impl Comparison {
         if self.is_negated { sql::not(compared) } else { compared }
     }
 
-    /// Both numbers of a side that has no row are `None`.
-    fn holds(&self, sides: &[[Option<i64>; 2]; 2]) -> bool {
+    /// The numbers of a side that has no row are `None`.
+    fn holds(&self, sides: &[[Option<i64>; 3]; 2]) -> bool {
         let [left, right] = self.operands.map(|operand| operand.map_or_else(|number| number, |(side, column)| sides[side][column]));
         let compared = match (self.operator, left.zip(right)) {
             (0, _) => left == right,
@@ -983,18 +1073,22 @@ impl Comparison {
 /// The rows of a join, where `None` stands for a side without a match.
 type Pairs<A, B> = Vec<(Option<A>, Option<B>)>;
 
-fn check_join<A: Row, B: Row>(connection: &Connection, random: &mut Random, left: Side<A>, right: Side<B>)
+fn check_join<A: Row, B: Row>((connection, items): &(Connection, Vec<Item>), random: &mut Random, left: Side<A>, right: Side<B>)
 where
     for<'a> &'a Queryable<B::Source, B>: JoinOperand<B::Source, B>,
 {
-    let (kind, key) = (random.below(4), random.below(2) as usize);
+    let (kind, key) = (random.below(4), random.below(3) as usize);
     let (first, second, is_and) = (Comparison::random(random), Comparison::random(random), random.flip());
     let name = ["join", "left_join", "right_join", "select_many"][kind as usize];
-    let log = format!("{}.{name}({}) on {}, {first:?} {} {second:?}", left.log, right.log, ["id", "size"][key], if is_and { "&&" } else { "||" });
+    let log = format!("{}.{name}({}) on {}, {first:?} {} {second:?}", left.log, right.log, ["id", "size", "parent.size"][key], if is_and { "&&" } else { "||" });
 
     let numbers = |pair: &(Option<A>, Option<B>)| [pair.0.as_ref().map_or([None; 2], A::numbers), pair.1.as_ref().map_or([None; 2], B::numbers)];
+    fn all<R: Row>(row: &R, items: &[Item]) -> [Option<i64>; 3] {
+        let [id, size] = row.numbers();
+        [id, size, row.parent(items)]
+    }
     // A key that is missing matches nothing, as in Entity Framework.
-    let matches = |a: &A, b: &B| kind == 3 || (a.numbers()[key].is_some() && a.numbers()[key] == b.numbers()[key]);
+    let matches = |a: &A, b: &B| kind == 3 || (all(a, items)[key].is_some() && all(a, items)[key] == all(b, items)[key]);
     let mut expected: Pairs<A, B> = Vec::new();
     for a in &left.rows {
         let before = expected.len();
@@ -1007,7 +1101,7 @@ where
         expected.extend(right.rows.iter().filter(|b| !left.rows.iter().any(|a| matches(a, b))).map(|b| (None, Some(b.clone()))));
     }
     expected.retain(|pair| {
-        let sides = numbers(pair);
+        let sides = [pair.0.as_ref().map_or([None; 3], |row| all(row, items)), pair.1.as_ref().map_or([None; 3], |row| all(row, items))];
         if is_and { first.holds(&sides) && second.holds(&sides) } else { first.holds(&sides) || second.holds(&sides) }
     });
     expected.sort_by_key(numbers);
@@ -1049,16 +1143,16 @@ where
 
 #[test]
 fn joins_return_the_same_pairs() {
-    let (connection, items) = items();
-    let mut random = Random(0xD1B5_4A32_D192_ED03);
+    let table = items();
+    let (mut random, items) = (Random(0xD1B5_4A32_D192_ED03), &table.1);
     for _ in 0..500 {
-        let (left, right) = (Side::items(&mut random, &items), Side::items(&mut random, &items));
-        check_join(&connection, &mut random, left, right);
-        let (left, right) = (Side::items(&mut random, &items), Side::numbers(&mut random, &items));
-        check_join(&connection, &mut random, left, right);
-        let (left, right) = (Side::numbers(&mut random, &items), Side::items(&mut random, &items));
-        check_join(&connection, &mut random, left, right);
-        let (left, right) = (Side::numbers(&mut random, &items), Side::numbers(&mut random, &items));
-        check_join(&connection, &mut random, left, right);
+        let (left, right) = (Side::items(&mut random, items), Side::items(&mut random, items));
+        check_join(&table, &mut random, left, right);
+        let (left, right) = (Side::items(&mut random, items), Side::numbers(&mut random, items));
+        check_join(&table, &mut random, left, right);
+        let (left, right) = (Side::numbers(&mut random, items), Side::items(&mut random, items));
+        check_join(&table, &mut random, left, right);
+        let (left, right) = (Side::numbers(&mut random, items), Side::numbers(&mut random, items));
+        check_join(&table, &mut random, left, right);
     }
 }

@@ -118,6 +118,7 @@ let sql = users.to_sql(&Postgres);
 | `list.contains(&u.id)` on a captured collection | `IN (...)`, or `1 = 0` for an empty list |
 | `db.order.where_(\|o\| o.user_id == u.id).any()`, or another query that returns one value | a [subquery](#subqueries): `EXISTS (SELECT ...)`, `(SELECT COUNT(*) ...)` |
 | `db.order.select(\|o\| o.user_id).contains(&u.id)` | `IN (SELECT ...)` |
+| `o.user.name`, `u.orders.any()` on a field with related entities | a [navigation](#navigations-in-closures): a column of a joined table, or a subquery |
 | `u.email.unwrap_or(x)` | `COALESCE("email", x)` |
 | `if c { a } else if d { b } else { e }` | `CASE WHEN c THEN a WHEN d THEN b ELSE e END` |
 | `trim()`, `trim_start()`, `trim_end()`, `replace(a, b)`, `is_empty()` | `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `= ''` |
@@ -230,6 +231,47 @@ let tagged = query!(db.post.where_(|p| db.tag.select(|t| t.post_id).contains(&p.
 - A subquery runs in the statement of the query around it, on the source of that one, like the other side of a join.
 - In the closure of a group, a subquery can use `g.key()`, but no value of the group's rows, such as `g.count()`.
 - Iterators in a closure stay Rust, such as `names.iter().all(|n| n.len() > 1)`. Their operators have the names of those of a query, so the macro looks for a method that returns an iterator: call `into_iter()` on one that a variable holds.
+
+### Navigations in closures
+
+A closure can use the [fields with related entities](#loading-related-rows) of its entity, like the navigations of Entity Framework. The columns of one entity are those of a table that the query joins by the foreign key, and a list of entities is a subquery:
+
+```rust
+let posts = query!(db.post
+    .where_(|p| p.blog.owner.name == "Ann" && p.stars > 3)
+    .order_by(|p| p.blog.name)
+    .select(|p| (p.title, p.blog.name)));
+// SELECT "j0"."title", "j1"."name" FROM "posts" AS "j0"
+// LEFT JOIN "blogs" AS "j1" ON "j0"."blog_id" = "j1"."id"
+// LEFT JOIN "authors" AS "j2" ON "j1"."owner_id" = "j2"."id"
+// WHERE "j2"."name" = ? AND "j0"."stars" > ? ORDER BY "j1"."name"
+
+let blogs = query!(db.blog
+    .where_(|b| b.posts.where_(|p| p.stars > 3).any())
+    .select(|b| (b.name, b.owner.name, b.posts.count())));
+// ... WHERE EXISTS (SELECT 1 FROM "posts" AS "t1" WHERE "t1"."blog_id" = "j0"."id" AND "t1"."stars" > ?)
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `Where(p => p.Blog.Name == "Rust")` | `where_(\|p\| p.blog.name == "Rust")` |
+| `OrderBy(p => p.Blog.Owner.Name)` | `order_by(\|p\| p.blog.owner.name)` |
+| `Where(p => p.Author == null)` | `where_(\|p\| p.author == None)`, or `p.author.is_none()` |
+| `Where(b => b.Posts.Any())` | `where_(\|b\| b.posts.any())` |
+| `Where(b => b.Posts.Any(p => p.Stars > 3))` | `where_(\|b\| b.posts.where_(\|p\| p.stars > 3).any())` |
+| `Select(b => new { b.Name, Count = b.Posts.Count() })` | `select(\|b\| (b.name, b.posts.count()))` |
+| `Select(b => b.Posts.OrderByDescending(p => p.Stars).Select(p => p.Title).FirstOrDefault())` | `select(\|b\| b.posts.order_by_descending(\|p\| p.stars).select(\|p\| p.title).first_or_default())` |
+| `GroupBy(p => p.Blog.Name)` | `group_by(\|p\| Some(p.blog.name))` |
+| `ExecuteDelete()` after `Where(p => p.Blog.Owner.Name == "Ann")` | the same, `where_(\|p\| p.blog.owner.name == "Ann")` and `execute_delete()` |
+
+- Every closure takes them, also those of `has_query_filter`, a join, a group, `execute_update`, an include and another subquery. Two uses of one path share its join.
+- A navigation without `Option` is an `INNER JOIN`, and an `Option` is a `LEFT JOIN`. Where that has no row, its columns are missing: `p.author.name != "Ann"` also finds the posts without an author, as in Entity Framework.
+- A column keeps its type, so read one of an `Option` as `Some(p.author.name)`, which is `None` without an author. `select(|p| p.author.name)` is a `String`, and fails with `QueryError` where there is no author.
+- `b.posts` takes the operators of a [subquery](#subqueries), and ends like one with an operator that returns one value.
+- A closure reaches the related entities, and does not load them: for that, [include](#loading-related-rows) them.
+- `p.author == p.editor` compares the keys of the two, which must be one field. `set` changes columns of the entity itself only.
+- A navigation whose foreign key is on the other side, such as `header: Option<Header>` of a `Blog`, joins every row that refers to the entity. Mark that foreign key `unique`, or the query may return the blog twice.
+- The related entities have the [query filters](#query-filters) of their table, as in an include.
 
 ## Running queries
 
@@ -458,7 +500,7 @@ for blog in &blogs {
 - An include returns a list or one entity, and has no stream. The keys are looked up 500 at a time. As with `AsSplitQuery()`, the queries see the database at different moments unless they run in a transaction. The async form on an explicit executor takes a pool or a `SharedConnection`, which it uses more than once.
 - Related entities are copies: two posts of one blog each hold a `Blog` of their own, and a query does not connect entities that another one loaded, where Entity Framework fixes up the navigations of those it tracks. All of them are tracked, so `update` works on each.
 - `add`, `update` and `remove` write the columns of the entity alone, not its related entities. The foreign key counts, such as `blog_id`, not the `blog` beside it. Add each new entity, with a [temporary key](#new-rows-that-refer-to-each-other) if needed. Where new posts are written often, declare `blog: Option<Blog>`, which a new one can leave `None`.
-- The closures of `where_` and `select` cannot use a navigation yet, as in `p.Blog.Name`: use a `join` or a [subquery](#subqueries).
+- The closures of the other operators use these fields too, as in `where_(|p| p.blog.name == "Rust")`: see [navigations in closures](#navigations-in-closures). They need no `include`.
 - Rows that no declared foreign key relates come with a `join` or `left_join`.
 
 ### Streaming rows
@@ -580,12 +622,13 @@ let orders = query!(db.order.where_(|o| o.total > 5.0)).to_list_async().await?; 
 - `find` reads the database each time, so it never returns a row that the filters hide. `Find` returns one that the context tracks.
 - A filter belongs to the field of the context, not to the entity: a second table of the same entity has its own, and `User::query()` has none.
 - `ignore_query_filters` is about the tables that a query reads so far, on both sides of a join and in a subquery, and one that is joined later keeps its filters. So one table alone can go without them, as in `db.blog.join(db.post.ignore_query_filters(), ...)`. In Entity Framework, it is always about the whole query. What an include adds has none either, also when it comes later.
-- The rows of an include have the filters that `on_model_creating` of the context gave their table. A filter that a table gets elsewhere, or in a context without `#[derive(DbContext)]`, is only for the queries that start from that table.
+- The rows of an include and of a [navigation](#navigations-in-closures) have the filters that `on_model_creating` of the context gave their table. A filter that a table gets elsewhere, or in a context without `#[derive(DbContext)]`, is only for the queries that start from that table.
 - An `Option` is `None` when its row is filtered out, and the entity itself stays. With a navigation that is no `Option`, the entity is left out too, as in Entity Framework with a required one. As there, give both tables such a filter, or make the navigation an `Option`.
 - A filter keeps the values it was given with. After one changed, such as `db.tenant`, call `db.on_model_creating()`: a filter takes the place of the one with its name. `db.blog = db.blog.ignore_query_filters_named(["SoftDeletion"])` takes one away.
 - Filters are about what is read. `add` and `update` write the tenant that the entity has.
 - `remove` deletes the row, as `Remove` does. To mark it as deleted instead, set the field and `update` the entity, or use `execute_update(|b| b.is_deleted.set(true))`.
-- A filter reaches another table with a [subquery](#subqueries), where `HasQueryFilter` uses a navigation: `self.post.has_query_filter("Blog", |p| self.blog.where_(|b| b.id == p.blog_id).any())`. The subquery has the filters that `self.blog` has by then, so declare those first. A subquery on the same table starts from `Post::query()`, since `self.post` is being changed.
+- A filter reaches another table with a [navigation](#navigations-in-closures), as `HasQueryFilter` does: `self.post.has_query_filter("Blog", |p| p.blog.is_some())` hides the posts of a hidden blog. The filters of both tables apply, so a filter that leads back to its own table would never end: `new` of the context panics, where Entity Framework translates without end.
+- A [subquery](#subqueries) is the other way: `self.post.has_query_filter("Blog", |p| self.blog.where_(|b| b.id == p.blog_id).any())`. It has the filters that `self.blog` has by then, so declare those first, and its own navigations have none. A subquery on the same table starts from `Post::query()`, since `self.post` is being changed.
 
 ### SQL by hand
 

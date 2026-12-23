@@ -137,7 +137,7 @@ A query also runs without a context: `User::query()` starts it, and `to_list_on(
 | `db.Users.Select(u => new { u.Name, Orders = db.Orders.Count(o => o.UserId == u.Id) })` | `db.user.select(\|u\| (u.name, db.order.where_(\|o\| o.user_id == u.id).count()))` | The same. |
 | `db.Users.Where(u => db.Orders.Select(o => o.UserId).Contains(u.Id))` | `db.user.where_(\|u\| db.order.select(\|o\| o.user_id).contains(&u.id))` | The same, as `IN`. |
 
-A subquery returns one value. For a list of rows, load [related entities](#related-entities).
+A subquery returns one value. For a list of rows, load [related entities](#related-entities). Entities with [navigations](#navigations-in-closures) need no subquery for theirs.
 
 ## Related entities
 
@@ -186,6 +186,21 @@ struct Post {
 | One SQL query, or `AsSplitQuery()` | Always one query for each navigation | No row is sent twice. In a transaction, all of them see the same state of the database. |
 
 Without `include`, a `Vec` is empty, as in Entity Framework. It does not tell whether there are posts.
+
+### Navigations in closures
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Blogs.Where(b => b.Owner.Name == "Ann")` | `db.blog.where_(\|b\| b.owner.name == "Ann")` | The same, as `INNER JOIN`. |
+| `db.Posts.Where(p => p.Author.Name != "Ann")` | `db.post.where_(\|p\| p.author.name != "Ann")` | The same, as `LEFT JOIN`. Posts without an author are found, too. |
+| `db.Posts.Where(p => p.Author == null)` | `db.post.where_(\|p\| p.author == None)` | The same. |
+| `db.Posts.Select(p => p.Author.Name)` | `db.post.select(\|p\| Some(p.author.name))` | A `String` cannot be missing in Rust. Without `Some`, a post without an author is an error. |
+| `db.Blogs.OrderBy(b => b.Owner.Name)` | `db.blog.order_by(\|b\| b.owner.name)` | The same, as in `group_by`, `sum` and every other closure. |
+| `db.Blogs.Where(b => b.Posts.Any(p => p.Stars > 3))` | `db.blog.where_(\|b\| b.posts.where_(\|p\| p.stars > 3).any())` | `any` has no condition of its own, as Rust has no overloads. The SQL is the same, `EXISTS`. |
+| `db.Blogs.Select(b => new { b.Name, Posts = b.Posts.Count() })` | `db.blog.select(\|b\| (b.name, b.posts.count()))` | The same. |
+| `db.Blogs.Where(b => b.Posts.Select(p => p.AuthorId).Contains(1))` | `db.blog.where_(\|b\| b.posts.select(\|p\| p.author_id).contains(&Some(1)))` | Both sides have the same type. |
+| `db.Blogs.Select(b => new { b.Name, b.Posts })` | `db.blog.include(\|b\| b.posts)` | A closure returns values and no lists. |
+| `db.Posts.Where(p => p.Author.Name == "Ann").ExecuteDelete()` | `db.post.where_(\|p\| p.author.name == "Ann").execute_delete()` | The same. |
 
 ## Saving
 
@@ -324,7 +339,7 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Entity Framework | Instead |
 | --- | --- |
 | Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
-| Navigations in `Where` and `Select`, such as `p.Blog.Name` | A join or a [subquery](#subqueries). |
+
 | `Add` of an entity together with its related entities | `add` for each of them, with `temporary_key()`. |
 | Many-to-many relations without an entity for the table between | An entity for that table, then `include` and `then_include`. |
 | Lazy loading, `Entry(blog).Collection(b => b.Posts).Load()` | `include`, or a query on the other table. |

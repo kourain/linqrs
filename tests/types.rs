@@ -420,6 +420,33 @@ fn decimals_of_subqueries_are_numbers() {
 }
 
 #[test]
+fn a_decimal_of_a_related_entity_is_one() {
+    #[derive(Entity)]
+    #[entity(table = "lines")]
+    struct Line {
+        id: i64,
+        #[entity(foreign_key = Product)]
+        product_id: i64,
+        #[entity(navigation)]
+        product: Option<Product>,
+    }
+
+    let lines = query!(Line::query().where_(|l| l.product.price > Decimal::from(9)).select(|l| l.id));
+    assert_eq!(
+        lines.to_sql(&Sqlite).sql,
+        r#"SELECT "j0"."id" FROM "lines" AS "j0" LEFT JOIN "products" AS "j1" ON "j0"."product_id" = "j1"."product_id" WHERE linqrs_compare("j1"."price", ?) > 0"#
+    );
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE products (product_id INTEGER PRIMARY KEY, price TEXT NOT NULL, discount TEXT); CREATE TABLE lines (id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL);
+             INSERT INTO products VALUES (1, '10.0', NULL), (2, '9.0', NULL); INSERT INTO lines VALUES (1, 2), (2, 1);",
+        )
+        .unwrap();
+    assert_eq!(lines.to_list_on(&connection).unwrap(), [2], "10.0 is more than 9, although its text comes before");
+}
+
+#[test]
 fn decimals_that_do_not_fit_or_read_fail() {
     let connection = shop("TEXT");
     let products: Table<Product, &rusqlite::Connection> = Table::from_source(&connection);

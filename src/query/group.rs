@@ -243,7 +243,7 @@ impl<E: QuerySource, P: Projection + Clone, O, S: Clone> GroupedQueryable<E, P, 
     /// assert_eq!(sql.sql, r#"SELECT "age" FROM "users" GROUP BY "age""#);
     /// ```
     pub fn translate<T: Translator + ?Sized>(&self, translator: &T) -> T::Output {
-        translator.translate(Statement::Select(&self.state))
+        translator.translate(Statement::Select(&self.state.with_joins()))
     }
 
     /// Renders the query of the group keys as SQL for `dialect`.

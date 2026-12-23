@@ -45,6 +45,7 @@ mod filters;
 mod flags;
 pub mod functions;
 mod group;
+mod joins;
 #[doc(hidden)]
 pub mod macro_support;
 mod model;
@@ -107,6 +108,7 @@ pub use execute::AsyncStreamExecutor;
 pub use futures_core::Stream;
 pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node, Number, NumberType, Setters};
 pub use group::{Group, GroupedQueryable};
+pub use joins::Hop;
 pub use linqrs_macros::{DbEnum, Entity};
 #[cfg(feature = "dbctx")]
 pub use linqrs_macros::DbContext;

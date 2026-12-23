@@ -5,7 +5,7 @@ use super::expr::{AggregateFunction, BinaryOp, Function, Node};
 #[cfg(feature = "sql")]
 use super::{Dialect, FromRow, QueryError, RowReader, SqlQuery};
 use super::entity::assert_key;
-use super::required::Relations;
+use super::joins::Relations;
 use super::{
     Direction, Entity, EntityValues, Expr, GroupedQueryable, JoinKind, KeyValue, Projection, QueryModel, QuerySource, SetOperator, Source, SqlValue,
     Statement, Translator, Value, semantics,
@@ -1680,7 +1680,7 @@ impl<T, S> Scalar<T, S> {
     pub fn translate<U: Translator + ?Sized>(&self, translator: &U) -> U::Output {
         match self.statement() {
             Statement::Select(model) => translator.translate(Statement::Select(&model.with_required())),
-            statement => translator.translate(statement),
+            statement => statement.joined(|statement| translator.translate(statement)),
         }
     }
 

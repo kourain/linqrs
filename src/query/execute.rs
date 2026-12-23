@@ -303,7 +303,7 @@ impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
         if assignments.is_empty() {
             return Err(QueryError::NothingToUpdate);
         }
-        Ok(sql::update(dialect, E::TABLE, &Self::key(), self.model(), &assignments))
+        Ok(sql::update(dialect, E::TABLE, &Self::key(), self.model(), assignments))
     }
 
     /// Deletes the rows the query selects on `executor` at once, without loading them, and

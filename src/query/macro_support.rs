@@ -7,6 +7,7 @@ use super::expr::{BinaryOp, Function, LikeKind, Node};
 use super::{Column, Entity, Expr, FromRow, FromValue, IntoExpr, Number, NumberType, QueryModel, Queryable, RawSql, RowReader, Scalar, SqlValue, Value};
 
 pub use super::entity::first_temporary_key;
+pub use super::navigation::{ManyRelated, OneRelated, RelatedKeys, Through};
 #[cfg(feature = "dbctx")]
 pub use super::filters::{ContextFilters, TableFilters};
 #[cfg(feature = "dbctx")]
@@ -222,6 +223,22 @@ pub fn value<T, M, V: Operand<T, M> + ?Sized>(value: &V) -> Expr<T> {
 /// An expression of the closure around the one that uses it.
 pub fn outer<T>(expr: Expr<T>) -> Expr<T> {
     Expr::new(Node::Outer(boxed(expr)))
+}
+
+/// What `take` chooses of the entity that a navigation such as `p.blog` leads to.
+pub fn navigate<N: OneRelated, R: Through>(navigation: &N, take: impl FnOnce(&<N::Entity as Entity>::Columns) -> R) -> R {
+    let (table, hop) = navigation.hop();
+    take(&N::Entity::columns()).through(table, hop)
+}
+
+/// How to find the entities of a navigation such as `b.posts`.
+pub fn related<N: ManyRelated>(navigation: &N) -> RelatedKeys<N::Entity> {
+    navigation.rows()
+}
+
+/// The query of these entities, `depth` closures inside of the one whose parameter has them.
+pub fn related_rows<T: Entity>(keys: RelatedKeys<T>, depth: usize) -> Queryable<T> {
+    keys.into_query(depth)
 }
 
 pub fn null<T>() -> Expr<Option<T>> {

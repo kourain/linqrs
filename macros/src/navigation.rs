@@ -249,7 +249,7 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
                 let key = navigation.key();
                 required.push(quote!(::linqrs::query::Required::new::<#owner, #entity>(#key)));
                 expansion.handle_fields.push(quote!(#vis #name: ::linqrs::query::RequiredNavigation<#entity>));
-                expansion.handle_values.push(quote!(#name: ::linqrs::query::RequiredNavigation::of::<#owner>(#position, #index)));
+                expansion.handle_values.push(quote!(#name: ::linqrs::query::RequiredNavigation::of::<#owner>(#position, #index).in_table(table)));
                 expansion.widths.extend(quote_spanned!(span=> + <#entity as ::linqrs::query::FromRow>::WIDTH));
                 let read = quote!(<#entity as ::linqrs::query::FromRow>::from_row(row)?);
                 let read = if is_boxed { quote!(::std::boxed::Box::new(#read)) } else { read };
@@ -258,8 +258,9 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
             }
             Kind::Many | Kind::One => {
                 defaults.push(quote!(#name: ::core::default::Default::default()));
-                expansion.handle_fields.push(quote!(#vis #name: ::linqrs::query::Navigation<#entity>));
-                expansion.handle_values.push(quote!(#name: ::linqrs::query::Navigation::new(#position, const { #link })));
+                let holder = if navigation.shape.kind == Kind::Many { quote!(::std::vec::Vec) } else { quote!(::core::option::Option) };
+                expansion.handle_fields.push(quote!(#vis #name: ::linqrs::query::Navigation<#entity, #holder<#entity>>));
+                expansion.handle_values.push(quote!(#name: ::linqrs::query::Navigation::of::<#owner>(#position, const { #link }).in_table(table)));
                 expansion.snapshots.extend(quote! {
                     self.#name.iter().for_each(|entity| <#entity as ::linqrs::query::FromRow>::snapshots(entity, out));
                 });
