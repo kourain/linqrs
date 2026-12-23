@@ -31,8 +31,6 @@ const QUERY_METHODS: &[&str] = &[
     "average_async",
     "min_by_async",
     "max_by_async",
-    "include_many",
-    "include_one",
     "has_query_filter",
     "execute_update",
     "to_update_sql",
@@ -337,6 +335,47 @@ pub fn closure(closure: &ExprClosure, outer: &[Vec<Ident>]) -> syn::Result<Token
     Ok(quote_spanned!(closure.span()=> #capture |#pattern| #body))
 }
 
+/// The methods whose closure chooses a navigation, which is a value of Rust.
+const INCLUDE_METHODS: &[&str] = &["include", "then_include"];
+
+/// Translates the closure of an `include`, such as `|b| b.posts.where_(|p| p.stars > 3)`: only the
+/// closures in it are about columns, those of the related entities.
+fn navigation_closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
+    if closure.inputs.len() != 1 {
+        return Err(syn::Error::new(closure.span(), "the closure of an `include` takes exactly one parameter, the columns of the entity"));
+    }
+    if let Some(asyncness) = &closure.asyncness {
+        return Err(syn::Error::new(asyncness.span(), "a query closure cannot be async"));
+    }
+    let mut params = Vec::new();
+    let pattern = parameter(&closure.inputs[0], &mut params)?;
+    let mut inner = InnerClosures { params: &params, error: None };
+    inner.visit_expr_mut(&mut closure.body.clone());
+    if let Some(error) = inner.error {
+        return Err(error);
+    }
+    let body = chain((*closure.body).clone(), &[])?;
+    let capture = &closure.capture;
+    Ok(quote_spanned!(closure.span()=> #capture |#pattern| #body))
+}
+
+/// Finds a closure in the one of an `include` that uses the parameter of that one.
+struct InnerClosures<'a> {
+    params: &'a [Ident],
+    error: Option<syn::Error>,
+}
+
+impl VisitMut for InnerClosures<'_> {
+    fn visit_expr_closure_mut(&mut self, inner: &mut ExprClosure) {
+        let own = inner.inputs.to_token_stream();
+        let is_used = |param: &&Ident| !mentions(own.clone(), param) && mentions(inner.body.to_token_stream(), param);
+        if let Some(param) = self.params.iter().find(is_used) {
+            let message = format!("a closure on a navigation can use the related entities only, not `{param}`, the entity that has them");
+            self.error.get_or_insert(syn::Error::new(inner.body.span(), message));
+        }
+    }
+}
+
 /// Translates the closures of the query operators in `expr`, inside the closures whose parameters are
 /// `outer`.
 pub fn chain(mut expr: Expr, outer: &[Vec<Ident>]) -> syn::Result<TokenStream> {
@@ -374,6 +413,10 @@ impl VisitMut for Rewriter<'_> {
         for arg in call.args.iter_mut() {
             match arg {
                 Expr::Closure(setters) if update && setters.inputs.len() == 2 => match update_closure(setters) {
+                    Ok(tokens) => *arg = Expr::Verbatim(tokens),
+                    Err(error) => self.errors.push(error),
+                },
+                Expr::Closure(included) if INCLUDE_METHODS.contains(&method.as_str()) => match navigation_closure(included) {
                     Ok(tokens) => *arg = Expr::Verbatim(tokens),
                     Err(error) => self.errors.push(error),
                 },
@@ -920,6 +963,22 @@ mod tests {
             let (value, plain): (Expr, String) = (syn::parse_str(value).unwrap(), value.replace(' ', ""));
             assert_eq!(expanded(parse_quote!(db.blog.where_(|_| #value))), format!("db.blog.where_(|_|value(&({plain})))"));
         }
+    }
+
+    #[test]
+    fn an_include_chooses_a_navigation() {
+        assert_eq!(expanded(parse_quote!(db.blog.include(|b| b.posts).then_include(|p| p.author))), "db.blog.include(|b|b.posts).then_include(|p|p.author)");
+        assert_eq!(
+            expanded(parse_quote!(db.blog.include(|b| b.posts.where_(|p| p.stars > least).order_by(|p| p.id).take(5)).where_(|b| b.id < 9))),
+            "db.blog.include(|b|b.posts.where_(|p|gt(column(p.stars),value(&(least)))).order_by(|p|column(p.id)).take(5)).where_(|b|lt(column(b.id),value(&(9))))"
+        );
+        // The name of the outer closure is free in the inner one.
+        assert_eq!(expanded(parse_quote!(db.blog.include(|b| b.posts.where_(|b| b.id > 1)))), "db.blog.include(|b|b.posts.where_(|b|gt(column(b.id),value(&(1)))))");
+        assert_eq!(
+            error(parse_quote!(db.blog.include(|b| b.posts.where_(|p| p.stars > b.stars)))),
+            "a closure on a navigation can use the related entities only, not `b`, the entity that has them"
+        );
+        assert_eq!(error(parse_quote!(db.blog.include(|a, b| b.posts))), "the closure of an `include` takes exactly one parameter, the columns of the entity");
     }
 
     #[test]

@@ -48,6 +48,7 @@ mod group;
 #[doc(hidden)]
 pub mod macro_support;
 mod model;
+mod navigation;
 #[cfg(feature = "dbctx")]
 mod order;
 mod projection;
@@ -55,6 +56,7 @@ mod projection;
 mod batch;
 mod queryable;
 mod raw;
+mod required;
 mod row;
 #[cfg(any(feature = "sql", feature = "sea-query"))]
 mod scope;
@@ -98,7 +100,7 @@ pub use entity::{Entity, EntityValues, KeyValue, QuerySource, Snapshot};
 #[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};
 #[cfg(feature = "sql")]
-pub use include::{AndIncluded, Include, IncludeScalar, Included, Related, Relation};
+pub use include::{Include, IncludeScalar};
 #[cfg(feature = "db-sqlite-async")]
 pub use execute::AsyncStreamExecutor;
 #[cfg(feature = "db-sqlite-async")]
@@ -109,9 +111,11 @@ pub use linqrs_macros::{DbEnum, Entity};
 #[cfg(feature = "dbctx")]
 pub use linqrs_macros::DbContext;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};
+pub use navigation::{FilteredNavigation, IncludedNavigation, Link, Navigation, Paged, RelatedRows, RequiredNavigation, Unpaged};
 pub use projection::Projection;
 pub use queryable::{JoinOperand, Ordered, QueryOperand, Queryable, Scalar, Unordered};
 pub use raw::{RawSql, SqlPart, SqlRow, SqlRows};
+pub use required::Required;
 pub use row::{FromRow, FromValue, QueryError, RowReader};
 #[cfg(feature = "sea-query")]
 pub use sea::SeaQuery;

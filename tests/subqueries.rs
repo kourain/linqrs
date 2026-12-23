@@ -34,12 +34,14 @@ struct Blog {
     owner: Option<String>,
     rating: Option<i64>,
     post_count: i64,
+    posts: Vec<Post>,
 }
 
 #[derive(Entity, Debug, Clone, PartialEq)]
 #[entity(table = "posts")]
 struct Post {
     id: i64,
+    #[entity(foreign_key = Blog)]
     blog_id: i64,
     title: String,
     author: Option<String>,
@@ -777,26 +779,12 @@ fn an_update_reads_its_own_table_whatever_its_key_is() {
 #[test]
 fn an_include_filters_by_another_table() {
     let db = open();
-    let tagged = query!(db.post.where_(|p| db.tag.where_(|t| t.post_id == p.id && t.name != "syntax").any()).order_by(|p| p.id));
-    let blogs = query!(db.blog.order_by(|b| b.id).include_many(&tagged, |b| b.id, |p| p.blog_id)).to_list().unwrap();
-    let ids = |posts: &[Post]| posts.iter().map(|post| post.id).collect::<Vec<_>>();
-    assert_eq!(blogs.iter().map(|(_, posts)| ids(posts)).collect::<Vec<_>>(), [vec![1], vec![4], vec![6], vec![]]);
+    let ids = |blogs: Vec<Blog>| blogs.iter().map(|blog| blog.posts.iter().map(|post| post.id).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let tagged = query!(db.blog.order_by(|b| b.id).include(|b| b.posts.where_(|p| db.tag.where_(|t| t.post_id == p.id && t.name != "syntax").any()).order_by(|p| p.id)));
+    assert_eq!(ids(tagged.to_list().unwrap()), [vec![1], vec![4], vec![6], vec![]]);
     // The best post of each blog, numbered by a subquery.
-    let most_tags = query!(db.post.order_by_descending(|p| db.tag.where_(|t| t.post_id == p.id).count()).then_by(|p| p.id).take(1));
-    let blogs = query!(db.blog.order_by(|b| b.id).include_many(&most_tags, |b| b.id, |p| p.blog_id)).to_list().unwrap();
-    assert_eq!(blogs.iter().map(|(_, posts)| ids(posts)).collect::<Vec<_>>(), [vec![1], vec![4], vec![6], vec![]]);
-    // A key that is a subquery: the tags of the most liked post, and the blog of a tag, which only its post has.
-    let best = query!(db.blog.order_by(|b| b.id).include_many(
-        db.tag.order_by(|t| t.id),
-        |b| db.post.where_(|p| p.blog_id == b.id).order_by_descending(|p| p.likes).select(|p| p.id).first_or_default(),
-        |t| Some(t.post_id)
-    ));
-    let names = |tags: &[Tag]| tags.iter().map(|tag| tag.id).collect::<Vec<_>>();
-    assert_eq!(best.to_list().unwrap().iter().map(|(_, tags)| names(tags)).collect::<Vec<_>>(), [vec![1, 2], vec![], vec![5], vec![]]);
-    let blogs = query!(db.tag.order_by(|t| t.id).include_one(&db.blog, |t| db.post.where_(|p| p.id == t.post_id).select(|p| p.blog_id).first_or_default(), |b| Some(b.id)));
-    assert_eq!(blogs.to_list().unwrap().iter().map(|(_, blog)| blog.as_ref().map(|blog| blog.id)).collect::<Vec<_>>(), [Some(1), Some(1), Some(1), Some(2), Some(3)]);
-    let tags = query!(db.blog.order_by(|b| b.id).include_many(db.tag.order_by(|t| t.id), |b| Some(b.id), |t| db.post.where_(|p| p.id == t.post_id).select(|p| p.blog_id).first_or_default()));
-    assert_eq!(tags.to_list().unwrap().iter().map(|(_, tags)| names(tags)).collect::<Vec<_>>(), [vec![1, 2, 3], vec![4], vec![5], vec![]]);
+    let most_tags = query!(db.blog.order_by(|b| b.id).include(|b| b.posts.order_by_descending(|p| db.tag.where_(|t| t.post_id == p.id).count()).then_by(|p| p.id).take(1)));
+    assert_eq!(ids(most_tags.to_list().unwrap()), [vec![1], vec![4], vec![6], vec![]]);
 }
 
 // Query filters

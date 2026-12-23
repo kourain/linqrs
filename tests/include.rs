@@ -1,232 +1,342 @@
-//! Related entities loaded with the entities of a query, like `Include` and `ThenInclude` with
-//! `AsSplitQuery()`.
-
-// The types spell out what an include returns.
-#![allow(clippy::type_complexity)]
-
-mod db_common;
-mod query_common;
+//! Navigations: fields of an entity that hold its related entities. `include` and `then_include` load
+//! them, like `Include` and `ThenInclude` with `AsSplitQuery()`, and those without `Option` are always
+//! loaded, like the ones with `AutoInclude()`.
 
 use std::cell::RefCell;
 
-use db_common::SCHEMA;
-use linqrs::query;
-use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
-use linqrs::query::sqlx::{Executor as _, SqliteConnection, SqlitePool};
-use linqrs::query::{DbContext, Dialect, Entity, Executor, Include, MySql, Postgres, QueryError, SharedConnection, SqlQuery, Sqlite, Table, Value};
-use query_common::{Order, OrderLine, User};
+use linqrs::query::sqlx::SqliteConnection;
+use linqrs::query::{
+    DataSource, DbContext, Dialect, Entity, EntityValues, Executor, Include, MySql, OnModelCreating, Postgres, QueryError, RawSql, SeaQuery, SharedConnection, SqlQuery, Sqlite,
+    Table, Value,
+};
+use linqrs::{query, sql};
+use sea_query::SqliteQueryBuilder;
 
-#[derive(DbContext)]
-struct Db {
-    user: Table<User, SharedConnection<rusqlite::Connection>>,
-    order: Table<Order, SharedConnection<rusqlite::Connection>>,
-    line: Table<OrderLine, SharedConnection<rusqlite::Connection>>,
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "owners")]
+struct Owner {
+    id: i64,
+    name: String,
+    blogs: Vec<Blog>,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "blogs")]
+struct Blog {
+    id: i64,
+    #[entity(foreign_key = Owner)]
+    owner_id: Option<i64>,
+    // A navigation between columns does not move them.
+    owner: Option<Owner>,
+    name: String,
+    posts: Vec<Post>,
+    /// The foreign key is on the other side, so its type alone does not tell that it is a navigation.
+    #[entity(navigation)]
+    header: Option<Header>,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "headers")]
+struct Header {
+    id: i64,
+    #[entity(foreign_key = Blog, unique)]
+    blog_id: i64,
+    title: String,
+    blog: Option<Box<Blog>>,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "people")]
+struct Person {
+    id: i64,
+    name: String,
+    #[entity(navigation = author_id)]
+    written: Vec<Post>,
+    #[entity(navigation = editor_id)]
+    edited: Vec<Post>,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "posts")]
+struct Post {
+    id: i64,
+    #[entity(foreign_key = Blog)]
+    blog_id: i64,
+    #[entity(foreign_key = Person, column = "written_by")]
+    author_id: i64,
+    #[entity(foreign_key = Person)]
+    editor_id: Option<i64>,
+    title: String,
+    stars: i64,
+    blog: Option<Blog>,
+    #[entity(navigation = author_id)]
+    author: Option<Person>,
+    #[entity(navigation = editor_id)]
+    editor: Option<Person>,
+    comments: Vec<Comment>,
+}
+
+/// Always read with its writer.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "comments")]
+struct Comment {
+    id: i64,
+    #[entity(foreign_key = Post)]
+    post_id: i64,
+    #[entity(foreign_key = Person)]
+    writer_id: i64,
+    #[entity(auto_include)]
+    writer: Person,
+    text: String,
+    post: Option<Post>,
+}
+
+/// Always read with its comment and the writer of that.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "likes")]
+struct Like {
+    id: i64,
+    #[entity(foreign_key = Comment)]
+    comment_id: i64,
+    #[entity(foreign_key = Person)]
+    fan_id: i64,
+    #[entity(auto_include)]
+    comment: Box<Comment>,
+    #[entity(auto_include, navigation = fan_id)]
+    fan: Person,
 }
 
 #[derive(DbContext)]
-struct PoolDb {
-    user: Table<User, SqlitePool>,
-    order: Table<Order, SqlitePool>,
+struct Db<S: DataSource> {
+    owner: Table<Owner, S>,
+    blog: Table<Blog, S>,
+    header: Table<Header, S>,
+    person: Table<Person, S>,
+    post: Table<Post, S>,
+    comment: Table<Comment, S>,
+    like: Table<Like, S>,
 }
 
-fn open() -> Db {
-    let conn = SharedConnection::new(rusqlite::Connection::open_in_memory().unwrap());
-    conn.lock().execute_batch(SCHEMA).unwrap();
-    // An order whose user does not exist.
-    conn.lock().execute_batch("INSERT INTO orders (id, user_id, total) VALUES (5, 99, 3.0)").unwrap();
-    Db::new(conn)
-}
+type Shared = SharedConnection<rusqlite::Connection>;
 
-/// The names of the parents with the ids of their related rows.
-fn summary(loaded: Vec<(User, Vec<Order>)>) -> Vec<(String, Vec<i64>)> {
-    loaded.into_iter().map(|(user, orders)| (user.name, orders.into_iter().map(|order| order.id).collect())).collect()
-}
+/// Blog 3 has no owner, blog 4 no posts, and blogs 2 and 4 no header. Post 2 has no editor.
+const ROWS: &str = "
+    INSERT INTO owners VALUES (1, 'Ann'), (2, 'Ben');
+    INSERT INTO blogs VALUES (1, 1, 'Rust'), (2, 1, 'SQL'), (3, NULL, 'Go'), (4, 2, 'Empty');
+    INSERT INTO headers VALUES (1, 1, 'Welcome'), (2, 3, 'Gophers');
+    INSERT INTO people VALUES (1, 'Mia'), (2, 'Tom'), (3, 'Zoe');
+    INSERT INTO posts VALUES (1, 1, 1, 2, 'Traits', 5), (2, 1, 1, NULL, 'Macros', 3), (3, 1, 2, 1, 'Async', 4), (4, 2, 2, 2, 'Joins', 2), (5, 3, 1, 3, 'Channels', 1);
+    INSERT INTO comments VALUES (1, 1, 2, 'Nice'), (2, 1, 3, 'More'), (3, 4, 1, 'Why');
+    INSERT INTO likes VALUES (1, 1, 1), (2, 3, 3), (3, 3, 2);
+";
 
-#[test]
-fn parents_are_read_with_their_key() {
-    let include = query!(User::query().where_(|u| u.age >= 18).include_many(Order::query(), |u| u.id, |o| o.user_id));
-    assert_eq!(include.to_sql(&Sqlite).sql, r#"SELECT "id", "name", "age", "email", "id" FROM "users" WHERE "age" >= ?"#);
-}
-
-#[test]
-fn include_many_loads_every_parent_with_its_rows() {
-    let db = open();
-    let users = query!(db.user.order_by(|u| u.id).include_many(&db.order, |u| u.id, |o| o.user_id)).to_list().unwrap();
-    assert_eq!(
-        summary(users),
-        [
-            ("Anna".to_owned(), vec![1, 2]),
-            ("Bob".to_owned(), vec![]),
-            ("Alice".to_owned(), vec![3]),
-            ("Chris".to_owned(), vec![4]),
-            ("Eve".to_owned(), vec![]),
-        ]
-    );
-
-    // The parents keep their filter, order and paging; the related rows their own, like a
-    // filtered include.
-    let users = query!(db
-        .user
-        .where_(|u| u.age < 60)
-        .order_by_descending(|u| u.age)
-        .take(3)
-        .include_many(db.order.where_(|o| o.total > 5.0).order_by_descending(|o| o.total), |u| u.id, |o| o.user_id))
-    .to_list()
-    .unwrap();
-    assert_eq!(summary(users), [("Alice".to_owned(), vec![3]), ("Bob".to_owned(), vec![]), ("Eve".to_owned(), vec![])]);
-    let anna = query!(db.user.where_(|u| u.id == 1).include_many(db.order.order_by_descending(|o| o.total), |u| u.id, |o| o.user_id)).to_list().unwrap();
-    assert_eq!(summary(anna), [("Anna".to_owned(), vec![1, 2])], "10.5 before 4.5");
-}
-
-/// The ids of the orders of Anna and Alice, who have three and one.
-fn orders_of(loaded: Vec<(User, Vec<Order>)>) -> [Vec<i64>; 2] {
-    let ids = |name: &str| loaded.iter().find(|(user, _)| user.name == name).unwrap().1.iter().map(|order| order.id).collect();
-    [ids("Anna"), ids("Alice")]
-}
-
-#[test]
-fn skip_and_take_count_the_rows_of_each_entity() {
-    let db = open();
-    // Anna has the orders 6 (1.0), 2 (4.5) and 1 (10.5), Alice only 3 (20.0).
-    db.source().lock().execute_batch("INSERT INTO orders (id, user_id, total) VALUES (6, 1, 1.0)").unwrap();
-    let cheap = query!(db.order.order_by(|o| o.total));
-    let load = |orders: &Table<Order, SharedConnection<rusqlite::Connection>>| orders_of(query!(db.user.include_many(orders, |u| u.id, |o| o.user_id)).to_list().unwrap());
-    assert_eq!(load(&cheap.take(2)), [vec![6, 2], vec![3]]);
-    assert_eq!(load(&cheap.skip(1)), [vec![2, 1], vec![]]);
-    assert_eq!(load(&cheap.skip(1).take(1)), [vec![2], vec![]]);
-    assert_eq!(load(&cheap.take(0)), [Vec::<i64>::new(), vec![]]);
-    assert_eq!(load(&query!(db.order.where_(|o| o.total > 1.0 && o.id < 9).order_by_descending(|o| o.total).then_by(|o| o.id)).take(1)), [vec![1], vec![3]]);
-    assert_eq!(load(&db.order.shuffle().take(2)).map(|ids| ids.len()), [2, 1]);
-    // `DISTINCT` and set operations count before the paging.
-    assert_eq!(load(&query!(db.order.distinct().order_by(|o| o.total)).take(2)), [vec![6, 2], vec![3]]);
-    let either = query!(db.order.where_(|o| o.id < 3).union(db.order.where_(|o| o.id > 1)).order_by(|o| o.total));
-    assert_eq!(load(&either.skip(1)), [vec![2, 1], vec![]]);
-    // The latest order of every user, or `None`.
-    let latest = query!(db.user.order_by(|u| u.id).include_one(db.order.order_by_descending(|o| o.id).take(1), |u| u.id, |o| o.user_id)).to_list().unwrap();
-    assert_eq!(latest.iter().map(|(_, order)| order.as_ref().map(|order| order.id)).collect::<Vec<_>>(), [Some(6), None, Some(3), Some(4), None]);
-}
-
-#[test]
-fn include_one_loads_the_referenced_row_or_none() {
-    let db = open();
-    let orders = query!(db.order.order_by(|o| o.id).include_one(&db.user, |o| o.user_id, |u| u.id)).to_list().unwrap();
-    let names: Vec<(i64, Option<String>)> = orders.into_iter().map(|(order, user)| (order.id, user.map(|user| user.name))).collect();
-    // Orders 1 and 2 share their user, and both get it.
-    assert_eq!(
-        names,
-        [(1, Some("Anna".to_owned())), (2, Some("Anna".to_owned())), (3, Some("Alice".to_owned())), (4, Some("Chris".to_owned())), (5, None)]
-    );
-}
-
-#[test]
-fn many_parents_are_looked_up_in_several_queries() {
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
-    connection.execute_batch(SCHEMA).unwrap();
-    connection
-        .execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 1299)
-             INSERT INTO users (id, name, age) SELECT i, 'user ' || i, 30 FROM n;
-             INSERT INTO orders (user_id, total) SELECT id, 1.0 FROM users WHERE id >= 100;
-             INSERT INTO orders (user_id, total) SELECT id, 2.0 FROM users WHERE id >= 100;",
-        )
-        .unwrap();
-    let users = query!(User::query().where_(|u| u.id >= 100).include_many(Order::query(), |u| u.id, |o| o.user_id)).to_list_on(&connection).unwrap();
-    assert_eq!(users.len(), 1200);
-    assert!(users.iter().all(|(user, orders)| orders.len() == 2 && orders.iter().all(|order| order.user_id == user.id)));
-}
-
-#[tokio::test]
-async fn includes_run_asynchronously() {
-    let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-    pool.execute(SCHEMA).await.unwrap();
-    let db = PoolDb::new(pool.clone());
-    let users = query!(db.user.where_(|u| u.id <= 3).order_by(|u| u.id).include_many(&db.order, |u| u.id, |o| o.user_id)).to_list_async().await.unwrap();
-    assert_eq!(summary(users), [("Anna".to_owned(), vec![1, 2]), ("Bob".to_owned(), vec![]), ("Alice".to_owned(), vec![3])]);
-    let orders = query!(Order::query().order_by(|o| o.id).include_one(User::query(), |o| o.user_id, |u| u.id)).to_list_on_async(&pool).await.unwrap();
-    assert_eq!(orders.len(), 4);
-    assert!(orders.iter().all(|(order, user)| user.as_ref().map(|user| user.id) == Some(order.user_id)));
-
-    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
-    conn.lock().await.unwrap().execute(SCHEMA).await.unwrap();
-    let users: Table<User, SharedConnection<SqliteConnection>> = Table::from_source(conn.clone());
-    let loaded = query!(users.where_(|u| u.id == 1).include_many(Order::query(), |u| u.id, |o| o.user_id)).to_list_async().await.unwrap();
-    assert_eq!(loaded[0].1.len(), 2);
-}
-
-// Several includes, and includes of includes
-
-/// Adds lines to the orders 1, 2 and 3.
-fn with_lines() -> Db {
-    let db = open();
-    db.source().lock().execute_batch("INSERT INTO order_line (order_id, quantity) VALUES (1, 10), (1, 11), (2, 20), (3, 30)").unwrap();
+fn open() -> Db<Shared> {
+    let db = Db::new(SharedConnection::new(rusqlite::Connection::open_in_memory().unwrap()));
+    db.ensure_created().unwrap();
+    db.source().lock().execute_batch(ROWS).unwrap();
     db
 }
 
-fn quantities(lines: &[OrderLine]) -> Vec<i32> {
-    lines.iter().map(|line| line.quantity).collect()
+async fn open_async() -> Db<SharedConnection<SqliteConnection>> {
+    let db = Db::new(SharedConnection::connect("sqlite::memory:").await.unwrap());
+    db.ensure_created_async().await.unwrap();
+    db.execute_sql_async(RawSql::trusted(ROWS)).await.unwrap();
+    db
+}
+
+fn ids(posts: &[Post]) -> Vec<i64> {
+    posts.iter().map(|post| post.id).collect()
+}
+
+/// What a panic says.
+fn panic_of<T>(run: impl FnOnce() -> T) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).err().expect("a panic");
+    payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string)).unwrap()
+}
+
+// Navigations are no columns
+
+#[test]
+fn a_navigation_is_no_column() {
+    assert_eq!(Blog::COLUMNS, ["id", "owner_id", "name"]);
+    assert_eq!(Post::COLUMNS, ["id", "blog_id", "written_by", "editor_id", "title", "stars"]);
+    assert_eq!(Blog::query().to_sql(&Sqlite).sql, r#"SELECT "id", "owner_id", "name" FROM "blogs""#);
+    let blog = Blog { id: 7, owner_id: None, owner: None, name: "New".into(), posts: Vec::new(), header: None };
+    assert_eq!(blog.values(), [Value::Int(7), Value::Null, Value::Text("New".into())]);
+
+    let db = open();
+    let blogs = db.blog.to_list().unwrap();
+    assert_eq!(blogs.len(), 4);
+    assert!(blogs.iter().all(|blog| blog.posts.is_empty() && blog.owner.is_none() && blog.header.is_none()), "nothing is loaded without `include`");
+}
+
+// One include
+
+#[test]
+fn include_fills_a_list_of_every_entity() {
+    let db = open();
+    let blogs: Vec<Blog> = query!(db.blog.include(|b| b.posts)).to_list().unwrap();
+    assert_eq!(blogs.iter().map(|blog| (blog.id, ids(&blog.posts))).collect::<Vec<_>>(), [(1, vec![1, 2, 3]), (2, vec![4]), (3, vec![5]), (4, vec![])]);
+    assert_eq!((blogs[0].posts[2].title.as_str(), blogs[0].posts[2].editor_id), ("Async", Some(1)));
+    // The closure of an unfiltered include needs no macro.
+    assert_eq!(db.blog.include(|b| b.posts).to_list().unwrap(), blogs);
 }
 
 #[test]
-fn an_entity_can_have_several_includes() {
-    let db = with_lines();
-    let orders: Vec<(Order, Option<User>, Vec<OrderLine>)> =
-        query!(db.order.order_by(|o| o.id).include_one(&db.user, |o| o.user_id, |u| u.id).include_many(&db.line, |o| o.id, |l| l.order)).to_list().unwrap();
-    let found: Vec<(i64, Option<&str>, Vec<i32>)> =
-        orders.iter().map(|(order, user, lines)| (order.id, user.as_ref().map(|user| user.name.as_str()), quantities(lines))).collect();
-    assert_eq!(
-        found,
-        [
-            (1, Some("Anna"), vec![10, 11]),
-            (2, Some("Anna"), vec![20]),
-            (3, Some("Alice"), vec![30]),
-            (4, Some("Chris"), vec![]),
-            (5, None, vec![]),
-        ]
-    );
+fn include_fills_one_entity_or_none() {
+    let db = open();
+    let blogs = query!(db.blog.include(|b| b.owner)).to_list().unwrap();
+    let owners = |blogs: &[Blog]| blogs.iter().map(|blog| blog.owner.as_ref().map(|owner| owner.name.clone())).collect::<Vec<_>>();
+    assert_eq!(owners(&blogs), [Some("Ann".into()), Some("Ann".into()), None, Some("Ben".into())]);
+    // One to one, from the side with the foreign key and from the other one.
+    let headers = query!(db.header.include(|h| h.blog)).to_list().unwrap();
+    assert_eq!(headers.iter().map(|header| header.blog.as_ref().unwrap().name.as_str()).collect::<Vec<_>>(), ["Rust", "Go"]);
+    let blogs = query!(db.blog.include(|b| b.header)).to_list().unwrap();
+    assert_eq!(blogs.iter().map(|blog| blog.header.as_ref().map(|header| header.title.as_str())).collect::<Vec<_>>(), [Some("Welcome"), None, Some("Gophers"), None]);
 }
 
 #[test]
-fn an_include_can_have_includes_of_its_own() {
-    let db = with_lines();
-    let users: Vec<(User, Vec<(Order, Vec<OrderLine>)>)> = query!(db
-        .user
-        .order_by(|u| u.id)
-        .include_many(db.order.order_by(|o| o.id).include_many(&db.line, |o| o.id, |l| l.order), |u| u.id, |o| o.user_id))
-    .to_list()
-    .unwrap();
-    let found: Vec<(&str, Vec<(i64, Vec<i32>)>)> = users
-        .iter()
-        .map(|(user, orders)| (user.name.as_str(), orders.iter().map(|(order, lines)| (order.id, quantities(lines))).collect()))
-        .collect();
-    assert_eq!(
-        found,
-        [
-            ("Anna", vec![(1, vec![10, 11]), (2, vec![20])]),
-            ("Bob", vec![]),
-            ("Alice", vec![(3, vec![30])]),
-            ("Chris", vec![(4, vec![])]),
-            ("Eve", vec![]),
-        ]
-    );
-
-    // Relations before and after a nested one read their own rows, and entities that share a
-    // related entity each get it with its relations.
-    let lines: Vec<(OrderLine, Option<(Order, Option<User>, Vec<OrderLine>)>, Vec<User>)> = query!(db
-        .line
-        .order_by(|l| l.quantity)
-        .include_one(db.order.include_one(&db.user, |o| o.user_id, |u| u.id).include_many(&db.line, |o| o.id, |l| l.order), |l| l.order, |o| o.id)
-        .include_many(db.user.where_(|u| u.age > 30), |l| l.order, |u| u.id))
-    .to_list()
-    .unwrap();
-    let found: Vec<(i32, i64, &str, Vec<i32>, usize)> = lines
-        .iter()
-        .map(|(line, order, users)| {
-            let (order, user, siblings) = order.as_ref().unwrap();
-            (line.quantity, order.id, user.as_ref().unwrap().name.as_str(), quantities(siblings), users.len())
-        })
-        .collect();
-    assert_eq!(found, [(10, 1, "Anna", vec![10, 11], 0), (11, 1, "Anna", vec![10, 11], 0), (20, 2, "Anna", vec![20], 0), (30, 3, "Alice", vec![30], 1)]);
+fn a_name_tells_two_foreign_keys_apart() {
+    let db = open();
+    let people = query!(db.person.include(|p| p.written).include(|p| p.edited)).to_list().unwrap();
+    assert_eq!(people.iter().map(|person| (ids(&person.written), ids(&person.edited))).collect::<Vec<_>>(), [(vec![1, 2, 5], vec![3]), (vec![3, 4], vec![1, 4]), (vec![], vec![5])]);
+    let posts = query!(db.post.include(|p| p.author).include(|p| p.editor)).to_list().unwrap();
+    let names = |post: &Post| (post.author.as_ref().unwrap().name.clone(), post.editor.as_ref().map(|editor| editor.name.clone()));
+    let found: Vec<_> = posts.iter().map(names).collect();
+    assert_eq!(found[..2], [("Mia".to_owned(), Some("Tom".to_owned())), ("Mia".to_owned(), None)]);
 }
+
+#[test]
+fn a_filtered_include_is_about_the_rows_of_each_entity() {
+    let db = open();
+    let load = |include: Include<Blog, Post, _, Shared>| include.to_list().unwrap().iter().map(|blog| ids(&blog.posts)).collect::<Vec<_>>();
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.where_(|p| p.stars > 2)))), [vec![1, 2, 3], vec![], vec![], vec![]]);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.order_by(|p| p.stars)))), [vec![2, 3, 1], vec![4], vec![5], vec![]]);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.order_by_descending(|p| p.stars).take(2)))), [vec![1, 3], vec![4], vec![5], vec![]]);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.order_by(|p| p.stars).skip(1)))), [vec![3, 1], vec![], vec![], vec![]]);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.order_by(|p| p.author_id).then_by_descending(|p| p.id).skip(1).take(1)))), [vec![1], vec![], vec![], vec![]]);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.order_by(|p| p.author_id).then_by(|p| p.id).take(1)))), [vec![1], vec![4], vec![5], vec![]]);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.skip(1)))).iter().map(Vec::len).collect::<Vec<_>>(), [2, 0, 0, 0]);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.take(0)))).iter().map(Vec::len).collect::<Vec<_>>(), [0, 0, 0, 0]);
+    // Several conditions, a value of Rust and another table.
+    let (least, words) = (2, ["Macros", "Joins"]);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.where_(|p| p.stars >= least).where_(|p| words.contains(&p.title))))), [vec![2], vec![4], vec![], vec![]]);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.where_(|p| db.comment.where_(|c| c.post_id == p.id && c.writer_id > 1).any())))), [vec![1], vec![], vec![], vec![]]);
+}
+
+// Several includes
+
+#[test]
+fn then_include_goes_on_from_the_entity_before_it() {
+    let db = open();
+    let owners = query!(db.owner.include(|o| o.blogs).then_include(|b| b.posts.order_by_descending(|p| p.id)).then_include(|p| p.author)).to_list().unwrap();
+    let written = |blog: &Blog| (blog.id, blog.posts.iter().map(|post| (post.id, post.author.as_ref().unwrap().name.clone())).collect::<Vec<_>>());
+    let found: Vec<Vec<_>> = owners.iter().map(|owner| owner.blogs.iter().map(written).collect()).collect();
+    let by = |id: i64, name: &str| (id, name.to_owned());
+    assert_eq!(found, [vec![(1, vec![by(3, "Tom"), by(2, "Mia"), by(1, "Mia")]), (2, vec![by(4, "Tom")])], vec![(4, vec![])]]);
+    // Entities that share a related entity each get it, with what it includes.
+    let posts = query!(db.post.include(|p| p.blog).then_include(|b| b.owner).include(|p| p.blog).then_include(|b| b.posts)).to_list().unwrap();
+    let found: Vec<(Option<&str>, Vec<i64>)> = posts.iter().map(|post| post.blog.as_ref().unwrap()).map(|blog| (blog.owner.as_ref().map(|owner| owner.name.as_str()), ids(&blog.posts))).collect();
+    let rust = (Some("Ann"), vec![1, 2, 3]);
+    assert_eq!(found, [rust.clone(), rust.clone(), rust, (Some("Ann"), vec![4]), (None, vec![5])]);
+}
+
+#[test]
+fn a_navigation_that_is_included_again_is_loaded_once() {
+    let db = open();
+    let twice = query!(db.blog.include(|b| b.posts).then_include(|p| p.author).include(|b| b.posts).then_include(|p| p.editor));
+    assert_eq!(queries(&twice, Sqlite, vec![vec![blog_row(1)], vec![post_row(1, 1, 7, Some(8))], vec![], vec![]]).len(), 4, "blogs, posts, authors and editors");
+    let post = &twice.first().execute().unwrap().posts[0];
+    assert_eq!((post.author.as_ref().unwrap().id, post.editor.as_ref().unwrap().id), (1, 2));
+
+    // A condition holds wherever it is.
+    let load = |include: Include<Blog, Person, _, Shared>| include.to_list().unwrap().iter().map(|blog| ids(&blog.posts)).collect::<Vec<_>>();
+    let good = [vec![1, 3], vec![], vec![], vec![]];
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.where_(|p| p.stars > 3)).then_include(|p| p.author).include(|b| b.posts).then_include(|p| p.editor))), good);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts).then_include(|p| p.author).include(|b| b.posts.where_(|p| p.stars > 3)).then_include(|p| p.editor))), good);
+    assert_eq!(load(query!(db.blog.include(|b| b.posts.where_(|p| p.stars > 3)).include(|b| b.posts.where_(|p| p.stars > 3)).then_include(|p| p.editor))), good);
+    let message = panic_of(|| query!(db.blog.include(|b| b.posts.where_(|p| p.stars > 3)).include(|b| b.posts.where_(|p| p.stars > 4))));
+    assert!(message.starts_with("a navigation is included twice with different conditions, orders or pages"), "{message}");
+}
+
+#[derive(Entity, Debug)]
+#[entity(table = "categories")]
+struct Category {
+    id: i64,
+    #[entity(foreign_key = Category, on_delete = Restrict)]
+    parent_id: Option<i64>,
+    parent: Option<Box<Category>>,
+    children: Vec<Category>,
+}
+
+#[test]
+fn an_entity_refers_to_its_own_table() {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch("CREATE TABLE categories (id INTEGER PRIMARY KEY, parent_id INTEGER); INSERT INTO categories VALUES (1, NULL), (2, 1), (3, 1), (4, 3);").unwrap();
+    let categories = query!(Category::query().include(|c| c.parent).then_include(|p| p.parent).include(|c| c.children).then_include(|c| c.children)).to_list_on(&connection).unwrap();
+    let parent = |category: &Category| category.parent.as_ref().map(|parent| (parent.id, parent.parent.as_ref().map(|parent| parent.id)));
+    assert_eq!(categories.iter().map(parent).collect::<Vec<_>>(), [None, Some((1, None)), Some((1, None)), Some((3, Some(1)))]);
+    let children = |category: &Category| category.children.iter().map(|child| (child.id, child.children.len())).collect::<Vec<_>>();
+    assert_eq!(categories.iter().map(children).collect::<Vec<_>>(), [vec![(2, 0), (3, 1)], vec![], vec![(4, 0)], vec![]]);
+}
+
+#[derive(Entity, Debug)]
+#[entity(table = "seats")]
+struct Seat {
+    #[entity(key)]
+    hall: String,
+    #[entity(key)]
+    number: i64,
+    bookings: Vec<Booking>,
+}
+
+#[derive(Entity, Debug)]
+#[entity(table = "bookings", foreign_key(hall, number, references = Seat))]
+struct Booking {
+    id: i64,
+    hall: String,
+    number: Option<i64>,
+    seat: Option<Seat>,
+}
+
+/// Read with its seat, by the same key.
+#[derive(Entity, Debug)]
+#[entity(table = "bookings", foreign_key(hall, number, references = Seat))]
+struct Reserved {
+    id: i64,
+    hall: String,
+    number: i64,
+    #[entity(auto_include)]
+    seat: Seat,
+}
+
+#[test]
+fn a_key_of_several_columns_relates_entities() {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE seats (hall TEXT, number INTEGER, PRIMARY KEY (hall, number)); CREATE TABLE bookings (id INTEGER PRIMARY KEY, hall TEXT NOT NULL, number INTEGER);
+             INSERT INTO seats VALUES ('A', 1), ('A', 2), ('B', 1); INSERT INTO bookings VALUES (1, 'A', 1), (2, 'B', 1), (3, 'A', 1), (4, 'A', NULL), (5, 'A', 9);",
+        )
+        .unwrap();
+    let bookings = |include: Include<Seat, Booking>| {
+        let seats = include.to_list_on(&connection).unwrap();
+        seats.iter().map(|seat| seat.bookings.iter().map(|booking| booking.id).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    assert_eq!(bookings(query!(Seat::query().include(|s| s.bookings))), [vec![1, 3], vec![], vec![2]]);
+    assert_eq!(bookings(query!(Seat::query().include(|s| s.bookings.order_by_descending(|b| b.id).take(1)))), [vec![3], vec![], vec![2]]);
+    let seats = Booking::query().include(|b| b.seat).to_list_on(&connection).unwrap();
+    assert_eq!(seats.iter().map(|booking| booking.seat.as_ref().map(|seat| (seat.hall.as_str(), seat.number))).collect::<Vec<_>>(), [Some(("A", 1)), Some(("B", 1)), Some(("A", 1)), None, None]);
+    let found = queries(&Seat::query().include(|s| s.bookings), Postgres, vec![vec![vec![Value::Text("A".into()), Value::Int(1)], vec![Value::Text("B".into()), Value::Int(2)]], vec![]]);
+    assert_eq!(found[1].sql, r#"SELECT "id", "hall", "number" FROM "bookings" WHERE "hall" = $1 AND "number" = $2 OR "hall" = $3 AND "number" = $4"#);
+    assert_eq!(found[1].params, [Value::Text("A".into()), Value::Int(1), Value::Text("B".into()), Value::Int(2)]);
+
+    let reserved = Reserved::query().to_list_on(&connection).unwrap();
+    assert_eq!(reserved.iter().map(|booking| (booking.id, booking.seat.hall.as_str(), booking.seat.number)).collect::<Vec<_>>(), [(1, "A", 1), (2, "B", 1), (3, "A", 1)]);
+    assert!(reserved.iter().all(|booking| booking.hall == booking.seat.hall && booking.number == booking.seat.number));
+}
+
+// The queries
 
 /// A database that answers from a list, and keeps the queries it runs.
 struct Recorder<D> {
@@ -253,7 +363,7 @@ impl<D: Dialect> Executor for Recorder<D> {
 }
 
 /// The queries `include` runs on a database that returns `answers`.
-fn queries<R: linqrs::query::Included, D: Dialect>(include: &Include<R>, dialect: D, answers: Vec<Vec<Vec<Value>>>) -> Vec<SqlQuery> {
+fn queries<E: Entity + linqrs::query::FromRow, N, O, S: Clone, D: Dialect>(include: &Include<E, N, O, S>, dialect: D, answers: Vec<Vec<Vec<Value>>>) -> Vec<SqlQuery> {
     let database = Recorder {
         dialect,
         answers: RefCell::new(answers),
@@ -263,180 +373,407 @@ fn queries<R: linqrs::query::Included, D: Dialect>(include: &Include<R>, dialect
     database.queries.into_inner()
 }
 
-/// The row of a user and of an order, followed by keys.
-fn user_row(id: i64, keys: &[i64]) -> Vec<Value> {
-    let columns = [Value::Int(id), Value::Text(format!("user {id}")), Value::Int(30), Value::Null];
-    columns.into_iter().chain(keys.iter().map(|key| Value::Int(*key))).collect()
+fn blog_row(id: i64) -> Vec<Value> {
+    vec![Value::Int(id), Value::Null, Value::Text("Rust".into())]
 }
 
-fn order_row(id: i64, user_id: i64, keys: &[i64]) -> Vec<Value> {
-    let columns = [Value::Int(id), Value::Int(user_id), Value::Float(1.5)];
-    columns.into_iter().chain(keys.iter().map(|key| Value::Int(*key))).collect()
+fn post_row(id: i64, blog_id: i64, author_id: i64, editor_id: Option<i64>) -> Vec<Value> {
+    vec![Value::Int(id), Value::Int(blog_id), Value::Int(author_id), editor_id.map_or(Value::Null, Value::Int), Value::Text("Traits".into()), Value::Int(5)]
 }
 
 #[test]
 fn every_include_runs_one_query_with_the_keys_once() {
-    let include = query!(User::query().include_many(Order::query().where_(|o| o.total > 1.0).order_by(|o| o.total), |u| u.id, |o| o.user_id));
-    let found = queries(&include, Sqlite, vec![vec![user_row(1, &[1]), user_row(2, &[2]), user_row(1, &[1])], vec![]]);
-    assert_eq!(found.len(), 2);
-    assert_eq!(found[1].sql, r#"SELECT "id", "user_id", "total", "user_id" FROM "orders" WHERE "total" > ? AND "user_id" IN (?, ?) ORDER BY "total""#);
-    assert_eq!(found[1].params, [Value::Float(1.0), Value::Int(1), Value::Int(2)]);
+    let include = query!(Blog::query().where_(|b| b.id < 9).include(|b| b.posts.where_(|p| p.stars > 1).order_by(|p| p.title)).then_include(|p| p.editor));
+    assert_eq!(include.to_sql(&Sqlite).sql, r#"SELECT "id", "owner_id", "name" FROM "blogs" WHERE "id" < ?"#);
+    let posts = vec![post_row(1, 1, 7, Some(8)), post_row(2, 1, 7, None), post_row(3, 2, 7, Some(8))];
+    let found = queries(&include, Sqlite, vec![vec![blog_row(1), blog_row(2)], posts, vec![]]);
+    assert_eq!(found.len(), 3);
+    assert_eq!(
+        found[1].sql,
+        r#"SELECT "id", "blog_id", "written_by", "editor_id", "title", "stars" FROM "posts" WHERE "stars" > ? AND "blog_id" IN (?, ?) ORDER BY "title""#
+    );
+    assert_eq!(found[1].params, [Value::Int(1), Value::Int(1), Value::Int(2)]);
+    assert_eq!((found[2].sql.as_str(), found[2].params.as_slice()), (r#"SELECT "id", "name" FROM "people" WHERE "id" IN (?)"#, [Value::Int(8)].as_slice()));
 
-    // Without rows there is nothing to look up, on any level.
-    let nested = query!(User::query().include_many(Order::query().include_many(OrderLine::query(), |o| o.id, |l| l.order), |u| u.id, |o| o.user_id));
-    assert_eq!(queries(&nested, Sqlite, vec![vec![]]).len(), 1);
-    assert_eq!(queries(&nested, Sqlite, vec![vec![user_row(1, &[1])], vec![]]).len(), 2);
-    let all = queries(&nested, Sqlite, vec![vec![user_row(1, &[1])], vec![order_row(7, 1, &[7, 1]), order_row(8, 1, &[8, 1])], vec![]]);
-    assert_eq!(all[1].sql, r#"SELECT "id", "user_id", "total", "id", "user_id" FROM "orders" WHERE "user_id" IN (?)"#);
-    assert_eq!(all[2].sql, r#"SELECT "order_id", "quantity", "order_id" FROM "order_line" WHERE "order_id" IN (?, ?)"#);
-    assert_eq!(all[2].params, [Value::Int(7), Value::Int(8)]);
+    // Without rows, or without keys, there is nothing to look up, on any level.
+    assert_eq!(queries(&include, Sqlite, vec![vec![]]).len(), 1);
+    assert_eq!(queries(&include, Sqlite, vec![vec![blog_row(1)], vec![]]).len(), 2);
+    assert_eq!(queries(&include, Sqlite, vec![vec![blog_row(1)], vec![post_row(1, 1, 7, None)]]).len(), 2);
 }
 
 #[test]
-fn paged_includes_number_the_rows_of_each_key() {
-    let include = query!(User::query().include_many(Order::query().order_by_descending(|o| o.total).skip(1).take(2), |u| u.id, |o| o.user_id));
-    let answers = || vec![vec![user_row(1, &[1])], vec![]];
+fn a_paged_include_numbers_the_rows_of_each_key() {
+    let include = query!(Blog::query().include(|b| b.posts.order_by_descending(|p| p.stars).skip(1).take(2)));
+    let answers = || vec![vec![blog_row(1)], vec![]];
     assert_eq!(
         queries(&include, Sqlite, answers())[1].sql,
-        r#"SELECT "c0", "c1", "c2", "c3" FROM (SELECT "id" AS "c0", "user_id" AS "c1", "total" AS "c2", "user_id" AS "c3", ROW_NUMBER() OVER (PARTITION BY "user_id" ORDER BY "total" DESC) AS "row" FROM "orders" WHERE "user_id" IN (?)) AS "t0" WHERE "row" > 1 AND "row" <= 3 ORDER BY "row""#
+        r#"SELECT "c0", "c1", "c2", "c3", "c4", "c5" FROM (SELECT "id" AS "c0", "blog_id" AS "c1", "written_by" AS "c2", "editor_id" AS "c3", "title" AS "c4", "stars" AS "c5", ROW_NUMBER() OVER (PARTITION BY "blog_id" ORDER BY "stars" DESC) AS "row" FROM "posts" WHERE "blog_id" IN (?)) AS "t0" WHERE "row" > 1 AND "row" <= 3 ORDER BY "row""#
     );
-    assert!(queries(&include, Postgres, answers())[1].sql.contains(r#"WHERE "user_id" IN ($1)) AS "t0" WHERE "row" > 1"#));
-    assert!(queries(&include, MySql, answers())[1].sql.contains("ROW_NUMBER() OVER (PARTITION BY `user_id` ORDER BY `total` DESC) AS `row`"));
+    assert!(queries(&include, Postgres, answers())[1].sql.contains(r#"WHERE "blog_id" IN ($1)) AS "t0" WHERE "row" > 1"#));
+    assert!(queries(&include, MySql, answers())[1].sql.contains("ROW_NUMBER() OVER (PARTITION BY `blog_id` ORDER BY `stars` DESC) AS `row`"));
 }
-
-// One entity
 
 #[test]
-fn first_and_single_return_one_entity_with_its_rows() {
+fn many_entities_are_looked_up_in_several_queries() {
     let db = open();
-    let by_name = |name: &'static str| query!(db.user.where_(|u| u.name == name).include_many(&db.order, |u| u.id, |o| o.user_id));
-    let (anna, orders) = by_name("Anna").first().execute().unwrap();
-    assert_eq!((anna.name.as_str(), orders.len()), ("Anna", 2));
-    assert_eq!(by_name("Alice").single().execute().unwrap().1.len(), 1);
-    assert!(by_name("Zoe").first_or_default().execute().unwrap().is_none());
-    assert!(by_name("Zoe").single_or_default().execute().unwrap().is_none());
-    assert!(matches!(by_name("Zoe").first().execute(), Err(QueryError::NoElements)));
-    assert!(matches!(by_name("Zoe").single().execute(), Err(QueryError::NoElements)));
-
-    let everyone = query!(db.user.order_by_descending(|u| u.id).include_many(&db.order, |u| u.id, |o| o.user_id));
-    assert_eq!(everyone.first().execute().unwrap().0.name, "Eve");
-    assert!(matches!(everyone.single().execute(), Err(QueryError::MoreThanOneElement)));
-    assert!(matches!(everyone.single_or_default().execute(), Err(QueryError::MoreThanOneElement)));
-    // The paging of the entities stays.
-    let second = query!(db.user.order_by(|u| u.id).skip(1).take(1).include_many(&db.order, |u| u.id, |o| o.user_id));
-    assert_eq!(second.single().execute().unwrap().0.name, "Bob");
-    assert!(query!(db.user.take(0).include_many(&db.order, |u| u.id, |o| o.user_id)).first_or_default().execute().unwrap().is_none());
-    let unbound = query!(User::query().where_(|u| u.id == 1).include_many(Order::query(), |u| u.id, |o| o.user_id));
-    assert_eq!(unbound.first().execute_on(&*db.source().lock()).unwrap().1.len(), 2);
-}
-
-#[tokio::test]
-async fn one_entity_with_its_rows_asynchronously() {
-    let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-    pool.execute(SCHEMA).await.unwrap();
-    let db = PoolDb::new(pool.clone());
-    let by_id = |id: i64| query!(db.user.where_(|u| u.id == id).include_many(&db.order, |u| u.id, |o| o.user_id));
-    assert_eq!(by_id(1).first_async().await.unwrap().1.len(), 2);
-    assert_eq!(by_id(3).single_async().await.unwrap().0.name, "Alice");
-    assert!(by_id(9).first_or_default_async().await.unwrap().is_none());
-    assert!(by_id(9).single_or_default_async().await.unwrap().is_none());
-    assert!(matches!(by_id(9).first_async().await, Err(QueryError::NoElements)));
-    let everyone = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id));
-    assert!(matches!(everyone.single_async().await, Err(QueryError::MoreThanOneElement)));
-    let unbound = query!(User::query().where_(|u| u.id == 1).include_many(Order::query(), |u| u.id, |o| o.user_id));
-    assert_eq!(unbound.first().execute_on_async(&pool).await.unwrap().1.len(), 2);
-    // Paging by entity and nested includes run the same way.
-    let users: Vec<(User, Vec<(Order, Option<User>)>)> = query!(db
-        .user
-        .order_by(|u| u.id)
-        .include_many(db.order.order_by_descending(|o| o.id).take(1).include_one(&db.user, |o| o.user_id, |u| u.id), |u| u.id, |o| o.user_id))
-    .to_list_async()
-    .await
-    .unwrap();
-    let found: Vec<Vec<(i64, &str)>> = users.iter().map(|(_, orders)| orders.iter().map(|(order, user)| (order.id, user.as_ref().unwrap().name.as_str())).collect()).collect();
-    assert_eq!(found, [vec![(2, "Anna")], vec![], vec![(3, "Alice")], vec![(4, "Chris")], vec![]]);
-}
-
-#[tokio::test]
-async fn the_futures_of_an_include_borrow_nothing() {
-    let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-    pool.execute(SCHEMA).await.unwrap();
-    let (list, first) = {
-        let db = PoolDb::new(pool);
-        let include = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id));
-        (tokio::spawn(include.to_list_async()), tokio::spawn(include.first_async()))
-    };
-    assert_eq!(list.await.unwrap().unwrap().len(), 5);
-    assert_eq!(first.await.unwrap().unwrap().0.name, "Anna");
-}
-
-// Nullable keys
-
-#[derive(Entity, Debug)]
-#[entity(table = "employees")]
-struct Employee {
-    id: i64,
-    name: String,
-    manager_id: Option<i64>,
-}
-
-/// Mia manages Bob and Eve, and Eve manages Tom.
-fn staff() -> Table<Employee, SharedConnection<rusqlite::Connection>> {
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
-    connection
+    db.source()
+        .lock()
         .execute_batch(
-            "CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT NOT NULL, manager_id INTEGER);
-             INSERT INTO employees VALUES (1, 'Mia', NULL), (2, 'Bob', 1), (3, 'Eve', 1), (4, 'Tom', 3);",
+            "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 1299) INSERT INTO blogs SELECT i, 1, 'blog ' || i FROM n;
+             INSERT INTO posts (blog_id, written_by, title, stars) SELECT id, 1, 'a', 1 FROM blogs WHERE id >= 100;
+             INSERT INTO posts (blog_id, written_by, title, stars) SELECT id, 2, 'b', 2 FROM blogs WHERE id >= 100;",
         )
         .unwrap();
-    Table::from_source(SharedConnection::new(connection))
+    let blogs = query!(db.blog.where_(|b| b.id >= 100).include(|b| b.posts).then_include(|p| p.author)).to_list().unwrap();
+    assert_eq!(blogs.len(), 1200);
+    let is_right = |blog: &Blog, post: &Post| post.blog_id == blog.id && post.author.as_ref().unwrap().id == post.author_id;
+    assert!(blogs.iter().all(|blog| blog.posts.len() == 2 && blog.posts.iter().all(|post| is_right(blog, post))));
+}
+
+// The entities
+
+#[test]
+fn operators_after_include_are_about_the_entities() {
+    let db = open();
+    let include = query!(db.blog.include(|b| b.posts));
+    let found = |blogs: Vec<Blog>| blogs.iter().map(|blog| (blog.id, blog.posts.len())).collect::<Vec<_>>();
+    assert_eq!(found(query!(include.where_(|b| b.id > 1).order_by_descending(|b| b.id)).to_list().unwrap()), [(4, 0), (3, 1), (2, 1)]);
+    assert_eq!(found(query!(include.order_by(|b| b.owner_id).then_by_descending(|b| b.id).skip(1).take(2)).to_list().unwrap()), [(2, 1), (1, 3)]);
+    assert_eq!(found(query!(include.order_by(|b| b.owner_id).then_by(|b| b.name)).to_list().unwrap()), [(3, 1), (1, 3), (2, 1), (4, 0)]);
+    assert_eq!(query!(include.where_(|b| b.id > 1)).count().execute().unwrap(), 3);
+    assert_eq!((include.any().execute().unwrap(), query!(include.where_(|b| b.id > 9)).any().execute().unwrap()), (true, false));
+    // A `select` returns no entities, so there is nothing to include.
+    let names = query!(include.where_(|b| b.id < 3).select(|b| b.name));
+    assert_eq!((names.to_sql(&Sqlite).sql.as_str(), names.to_list().unwrap()), (r#"SELECT "name" FROM "blogs" WHERE "id" < ?"#, vec!["Rust".to_owned(), "SQL".to_owned()]));
+    // Before `include` they do the same.
+    assert_eq!(found(query!(db.blog.where_(|b| b.id < 4).order_by_descending(|b| b.id).take(2).include(|b| b.posts)).to_list().unwrap()), [(3, 1), (2, 1)]);
+    assert_eq!(found(query!(db.blog.from_sql(sql!("SELECT * FROM blogs WHERE id = 1")).include(|b| b.posts)).to_list().unwrap()), [(1, 3)]);
 }
 
 #[test]
-fn nullable_foreign_keys_match_a_key_in_some() {
-    let staff = staff();
-    let with_manager = query!(staff.order_by(|e| e.id).include_one(&staff, |e| e.manager_id, |m| Some(m.id))).to_list().unwrap();
-    let managers: Vec<(&str, Option<&str>)> = with_manager.iter().map(|(employee, manager)| (employee.name.as_str(), manager.as_ref().map(|manager| manager.name.as_str()))).collect();
-    assert_eq!(managers, [("Mia", None), ("Bob", Some("Mia")), ("Eve", Some("Mia")), ("Tom", Some("Eve"))]);
+fn first_and_single_return_one_entity_with_its_navigations() {
+    let db = open();
+    let by_name = |name: &'static str| query!(db.blog.include(|b| b.posts).where_(|b| b.name == name));
+    let rust: Blog = by_name("Rust").first().execute().unwrap();
+    assert_eq!((rust.name.as_str(), rust.posts.len()), ("Rust", 3));
+    assert_eq!(by_name("SQL").single().execute().unwrap().posts.len(), 1);
+    assert!(by_name("Zig").first_or_default().execute().unwrap().is_none());
+    assert!(by_name("Zig").single_or_default().execute().unwrap().is_none());
+    assert!(matches!(by_name("Zig").first().execute(), Err(QueryError::NoElements)));
+    assert!(matches!(by_name("Zig").single().execute(), Err(QueryError::NoElements)));
 
-    let with_reports = query!(staff.order_by(|m| m.id).include_many(staff.order_by(|e| e.id), |m| Option::Some(m.id), |e| e.manager_id)).to_list().unwrap();
-    let reports: Vec<Vec<&str>> = with_reports.iter().map(|(_, reports)| reports.iter().map(|report| report.name.as_str()).collect()).collect();
-    assert_eq!(reports, [vec!["Bob", "Eve"], vec![], vec!["Tom"], vec![]]);
-
-    // The same in a join and in a condition.
-    let pairs = query!(staff.join(&staff, |e| e.manager_id, |m| Some(m.id)).order_by(|(e, _m)| e.id).select(|(e, m)| (e.name, m.name))).to_list().unwrap();
-    assert_eq!(pairs, [("Bob".to_owned(), "Mia".to_owned()), ("Eve".to_owned(), "Mia".to_owned()), ("Tom".to_owned(), "Eve".to_owned())]);
-    let next = query!(staff.where_(|e| e.manager_id == Some(e.id - 1)).select(|e| e.name)).to_list().unwrap();
-    assert_eq!(next, ["Bob", "Tom"]);
-    // A value in `Some` is still a parameter.
-    let boss = 1;
-    let of_mia = query!(staff.where_(|e| e.manager_id == Some(boss)));
-    assert_eq!(of_mia.to_sql(&Sqlite).params, [Value::Int(1)]);
-    assert_eq!(of_mia.count().execute().unwrap(), 2);
+    let all = query!(db.blog.include(|b| b.posts).order_by(|b| b.id));
+    assert_eq!((all.first().execute().unwrap().id, all.last().execute().unwrap().id, all.last_or_default().execute().unwrap().map(|blog| blog.id)), (1, 4, Some(4)));
+    assert!(matches!(all.single().execute(), Err(QueryError::MoreThanOneElement)));
+    assert!(matches!(all.single_or_default().execute(), Err(QueryError::MoreThanOneElement)));
+    // The paging of the entities stays.
+    assert_eq!(all.skip(1).take(1).single().execute().unwrap().name, "SQL");
+    assert!(all.take(0).first_or_default().execute().unwrap().is_none());
+    let unbound = query!(Blog::query().where_(|b| b.id == 1).include(|b| b.posts));
+    assert_eq!(unbound.first().execute_on(&*db.source().lock()).unwrap().posts.len(), 3);
 }
 
-// Tracking
+#[tokio::test]
+async fn includes_run_asynchronously() {
+    let db = open_async().await;
+    let include = query!(db.blog.include(|b| b.posts.order_by_descending(|p| p.id).take(1)).then_include(|p| p.author).include(|b| b.owner).order_by(|b| b.id));
+    let blogs = include.to_list_async().await.unwrap();
+    let found = |blog: &Blog| (blog.owner.as_ref().map(|owner| owner.name.clone()), blog.posts.iter().map(|post| (post.id, post.author.as_ref().unwrap().name.clone())).collect::<Vec<_>>());
+    let expected = [(Some("Ann"), vec![(3, "Tom")]), (Some("Ann"), vec![(4, "Tom")]), (None, vec![(5, "Mia")]), (Some("Ben"), vec![])];
+    let expected = expected.map(|(owner, posts)| (owner.map(str::to_owned), posts.into_iter().map(|(id, name)| (id, name.to_owned())).collect::<Vec<_>>()));
+    assert_eq!(blogs.iter().map(found).collect::<Vec<_>>(), expected);
+
+    assert_eq!((include.count_async().await.unwrap(), include.any_async().await.unwrap()), (4, true));
+    assert_eq!((include.first_async().await.unwrap().id, include.last_async().await.unwrap().id), (1, 4));
+    assert_eq!(include.last_or_default_async().await.unwrap().unwrap().id, 4);
+    assert!(matches!(include.single_async().await, Err(QueryError::MoreThanOneElement)));
+    let none = query!(include.where_(|b| b.id > 9));
+    assert!(none.first_or_default_async().await.unwrap().is_none() && none.single_or_default_async().await.unwrap().is_none());
+    assert!(matches!(none.first_async().await, Err(QueryError::NoElements)));
+    assert_eq!(query!(include.where_(|b| b.id == 2)).single().execute_async().await.unwrap().posts.len(), 1);
+    // The futures borrow nothing, so they can be spawned.
+    let (list, first) = {
+        let include = query!(db.blog.include(|b| b.posts));
+        (tokio::spawn(include.to_list_async()), tokio::spawn(include.first_async()))
+    };
+    assert_eq!((list.await.unwrap().unwrap().len(), first.await.unwrap().unwrap().posts.len()), (4, 3));
+    let unbound = query!(Blog::query().include(|b| b.posts));
+    assert_eq!(unbound.to_list_on_async(db.source()).await.unwrap().len(), 4);
+    assert_eq!(unbound.first().execute_on_async(db.source()).await.unwrap().posts.len(), 3);
+
+    let comments = db.comment.to_list_async().await.unwrap();
+    assert_eq!(comments.iter().map(|comment| comment.writer.name.as_str()).collect::<Vec<_>>(), ["Tom", "Zoe", "Mia"]);
+    assert_eq!(db.like.find_async(1).await.unwrap().unwrap().comment.writer.name, "Tom");
+}
+
+// Navigations without `Option`
+
+#[test]
+fn a_navigation_without_option_is_joined_by_every_query() {
+    let db = open();
+    let comments = db.comment.to_list().unwrap();
+    assert_eq!(comments.iter().map(|comment| (comment.id, comment.writer.name.as_str(), comment.text.as_str())).collect::<Vec<_>>(), [(1, "Tom", "Nice"), (2, "Zoe", "More"), (3, "Mia", "Why")]);
+    assert_eq!(
+        query!(Comment::query().where_(|c| c.id > 1).order_by(|c| c.text).take(5)).to_sql(&Sqlite).sql,
+        r#"SELECT "j0"."id", "j0"."post_id", "j0"."writer_id", "j0"."text", "j1"."id", "j1"."name" FROM "comments" AS "j0" INNER JOIN "people" AS "j1" ON "j0"."writer_id" = "j1"."id" WHERE "j0"."id" > ? ORDER BY "j0"."text" LIMIT 5"#
+    );
+    // The comment has a writer of its own, after which comes the fan.
+    assert_eq!(
+        Like::query().to_sql(&Postgres).sql,
+        r#"SELECT "j0"."id", "j0"."comment_id", "j0"."fan_id", "j1"."id", "j1"."post_id", "j1"."writer_id", "j1"."text", "j2"."id", "j2"."name", "j3"."id", "j3"."name" FROM "likes" AS "j0" INNER JOIN "comments" AS "j1" ON "j0"."comment_id" = "j1"."id" INNER JOIN "people" AS "j2" ON "j1"."writer_id" = "j2"."id" INNER JOIN "people" AS "j3" ON "j0"."fan_id" = "j3"."id""#
+    );
+    let likes = query!(db.like.order_by_descending(|l| l.id)).to_list().unwrap();
+    let found: Vec<_> = likes.iter().map(|like| (like.id, like.comment.text.as_str(), like.comment.writer.name.as_str(), like.fan.name.as_str())).collect();
+    assert_eq!(found, [(3, "Why", "Mia", "Tom"), (2, "Why", "Mia", "Zoe"), (1, "Nice", "Tom", "Mia")]);
+
+    // What returns no entity does not join: nor do changes.
+    assert_eq!(query!(Comment::query().select(|c| c.text)).to_sql(&Sqlite).sql, r#"SELECT "text" FROM "comments""#);
+    assert_eq!(Comment::query().count().to_sql(&Sqlite).sql, r#"SELECT COUNT(*) FROM "comments""#);
+    assert_eq!(query!(Comment::query().where_(|c| c.id == 1)).to_delete_sql(&Sqlite).sql, r#"DELETE FROM "comments" WHERE "id" = ?"#);
+}
+
+#[test]
+fn every_query_that_returns_the_entity_has_the_navigation() {
+    let db = open();
+    let by_sea_query = |text: String| db.source().lock().fetch(&SqlQuery { sql: text, params: Vec::new() }).unwrap();
+    macro_rules! check {
+        ($($query:expr => [$($expected:expr),*]);+ $(;)?) => {$(
+            let query = query!($query);
+            let found: Vec<Comment> = query.to_list().unwrap();
+            assert_eq!(found.iter().map(|comment| comment.id).collect::<Vec<_>>(), [$($expected),*], "{}", query.to_sql(&Sqlite).sql);
+            assert!(found.iter().all(|comment| comment.writer.id == comment.writer_id && !comment.writer.name.is_empty()));
+            // The same rows from sea-query.
+            let rows = by_sea_query(query.translate(&SeaQuery).to_string(SqliteQueryBuilder));
+            assert_eq!(rows, db.source().lock().fetch(&query.to_sql(&Sqlite)).unwrap());
+        )+};
+    }
+    check! {
+        db.comment.order_by(|c| c.id) => [1, 2, 3];
+        db.comment.where_(|c| c.text != "More").order_by_descending(|c| c.id) => [3, 1];
+        db.comment.order_by(|c| c.id).skip(1).take(1) => [2];
+        // A condition on a page needs a subquery.
+        db.comment.order_by(|c| c.id).take(2).where_(|c| c.id != 1) => [2];
+        db.comment.order_by(|c| c.id).take(2).order_by_descending(|c| c.id) => [2, 1];
+        db.comment.distinct().order_by(|c| c.id) => [1, 2, 3];
+        db.comment.where_(|c| c.id == 1).union(db.comment.where_(|c| c.id == 3)).order_by(|c| c.id) => [1, 3];
+        db.comment.except(db.comment.where_(|c| c.id == 3)).order_by(|c| c.id) => [1, 2];
+        db.comment.from_sql(sql!("SELECT * FROM comments WHERE id > 1")).order_by(|c| c.id) => [2, 3];
+        db.comment.where_(|c| db.like.where_(|l| l.comment_id == c.id && l.fan_id != c.writer_id).any()).order_by(|c| c.id) => [1, 3];
+        db.comment.order_by(|c| db.like.where_(|l| l.comment_id == c.id).count()).then_by(|c| c.id) => [2, 1, 3];
+    }
+    assert_eq!(db.comment.find(2).execute().unwrap().unwrap().writer.name, "Zoe");
+    assert_eq!(query!(db.comment.order_by(|c| c.id)).last().execute().unwrap().writer.name, "Mia");
+    assert_eq!(query!(db.comment.max_by(|c| c.id)).execute().unwrap().unwrap().writer.name, "Mia");
+    assert_eq!(db.comment.element_at(1).execute().unwrap().writer.name, "Zoe");
+    assert!(db.comment.find(9).execute().unwrap().is_none());
+    let mut names = Vec::new();
+    query!(db.comment.order_by(|c| c.id)).for_each(|comment| names.push(comment.writer.name)).unwrap();
+    assert_eq!(names, ["Tom", "Zoe", "Mia"]);
+    let (comments, like) = db.source().batch((&db.comment, db.like.find(2))).unwrap();
+    assert_eq!((comments[1].writer.name.as_str(), like.unwrap().fan.name.as_str()), ("Zoe", "Zoe"));
+    assert_eq!(db.sql_query::<Comment>(sql!("SELECT text, id, post_id, writer_id FROM comments WHERE id = 2")).single().execute().unwrap().writer.name, "Zoe");
+}
+
+#[test]
+fn a_join_reads_the_navigations_without_option_of_both_sides() {
+    let db = open();
+    let pairs = query!(db.comment.join(&db.like, |c| c.id, |l| l.comment_id).order_by(|(_, l)| l.id));
+    assert_eq!(
+        pairs.to_sql(&Sqlite).sql,
+        r#"SELECT "j0"."id", "j0"."post_id", "j0"."writer_id", "j0"."text", "j2"."id", "j2"."name", "j1"."id", "j1"."comment_id", "j1"."fan_id", "j3"."id", "j3"."post_id", "j3"."writer_id", "j3"."text", "j4"."id", "j4"."name", "j5"."id", "j5"."name" FROM "comments" AS "j0" INNER JOIN "people" AS "j2" ON "j0"."writer_id" = "j2"."id" INNER JOIN "likes" AS "j1" ON "j0"."id" = "j1"."comment_id" INNER JOIN "comments" AS "j3" ON "j1"."comment_id" = "j3"."id" INNER JOIN "people" AS "j4" ON "j3"."writer_id" = "j4"."id" INNER JOIN "people" AS "j5" ON "j1"."fan_id" = "j5"."id""#
+            .to_owned()
+            + r#" ORDER BY "j1"."id""#
+    );
+    let found: Vec<_> = pairs.to_list().unwrap().into_iter().map(|(comment, like)| (comment.writer.name, like.comment.writer.name, like.fan.name)).collect();
+    let row = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
+    assert_eq!(found, [row("Tom", "Tom", "Mia"), row("Mia", "Mia", "Zoe"), row("Mia", "Mia", "Tom")]);
+
+    // Either side may be missing in an outer join, which keeps the other one.
+    let posts = query!(db.post.left_join(&db.comment, |p| p.id, |c| c.post_id).order_by(|(p, _)| p.id).then_by(|(_, c)| c.id)).to_list().unwrap();
+    let found: Vec<_> = posts.iter().map(|(post, comment)| (post.id, comment.as_ref().map(|comment| comment.writer.name.as_str()))).collect();
+    assert_eq!(found, [(1, Some("Tom")), (1, Some("Zoe")), (2, None), (3, None), (4, Some("Mia")), (5, None)]);
+    let posts = query!(db.comment.right_join(&db.post, |c| c.post_id, |p| p.id).order_by(|(_, p)| p.id).then_by(|(c, _)| c.id)).to_list().unwrap();
+    assert_eq!(posts.iter().map(|(comment, post)| (post.id, comment.as_ref().map(|comment| comment.writer.name.as_str()))).collect::<Vec<_>>(), found);
+    // Three tables, and one that returns no entity.
+    let three = query!(db.post.join(&db.comment, |p| p.id, |c| c.post_id).left_join(&db.like, |(_, c)| c.id, |l| l.comment_id).order_by(|((_, c), _)| c.id).then_by(|(_, l)| l.id));
+    let found: Vec<_> = three.to_list().unwrap().into_iter().map(|((post, comment), like)| (post.id, comment.writer.name, like.map(|like| like.fan.name))).collect();
+    let row = |post: i64, writer: &str, fan: Option<&str>| (post, writer.to_owned(), fan.map(str::to_owned));
+    assert_eq!(found, [row(1, "Tom", Some("Mia")), row(1, "Zoe", None), row(4, "Mia", Some("Zoe")), row(4, "Mia", Some("Tom"))]);
+    // The first side returns only what it selects.
+    let some = query!(db.comment.select(|c| (c.id, c.text.to_uppercase())).join(&db.comment, |c| c.id, |c| c.id).order_by(|(_, c)| c.id)).to_list().unwrap();
+    assert_eq!(some.iter().map(|((_, text), comment)| (text.as_str(), comment.writer.name.as_str())).collect::<Vec<_>>(), [("NICE", "Tom"), ("MORE", "Zoe"), ("WHY", "Mia")]);
+}
+
+#[test]
+fn includes_and_navigations_without_option_combine() {
+    let db = open();
+    // The comments of a post come with their writers, also when they are paged.
+    let posts = query!(db.post.include(|p| p.comments.order_by_descending(|c| c.id))).to_list().unwrap();
+    let writers = |post: &Post| post.comments.iter().map(|comment| comment.writer.name.clone()).collect::<Vec<_>>();
+    assert_eq!(posts.iter().map(writers).collect::<Vec<_>>(), [vec!["Zoe", "Tom"], vec![], vec![], vec!["Mia"], vec![]]);
+    let paged = query!(db.post.include(|p| p.comments.where_(|c| c.text != "Why").order_by_descending(|c| c.id).take(1)));
+    assert_eq!(paged.to_list().unwrap().iter().map(writers).collect::<Vec<_>>(), [vec!["Zoe"], vec![], vec![], vec![], vec![]]);
+    assert_eq!(
+        queries(&query!(Post::query().include(|p| p.comments.take(1))), Sqlite, vec![vec![post_row(1, 1, 7, None)], vec![]])[1].sql,
+        r#"SELECT "c0", "c1", "c2", "c3", "c4", "c5" FROM (SELECT "j0"."id" AS "c0", "j0"."post_id" AS "c1", "j0"."writer_id" AS "c2", "j0"."text" AS "c3", "j1"."id" AS "c4", "j1"."name" AS "c5", ROW_NUMBER() OVER (PARTITION BY "j0"."post_id") AS "row" FROM "comments" AS "j0" INNER JOIN "people" AS "j1" ON "j0"."writer_id" = "j1"."id" WHERE "j0"."post_id" IN (?)) AS "t0" WHERE "row" > 0 AND "row" <= 1 ORDER BY "row""#
+    );
+
+    // `include` on one that is there already leads on from it, without a query of its own.
+    let comments = query!(db.comment.include(|c| c.writer).then_include(|w| w.written.order_by(|p| p.id)).then_include(|p| p.blog).include(|c| c.post)).to_list().unwrap();
+    let found: Vec<_> = comments.iter().map(|comment| (ids(&comment.writer.written), comment.post.as_ref().unwrap().title.as_str())).collect();
+    assert_eq!(found, [(vec![3, 4], "Traits"), (vec![], "Traits"), (vec![1, 2, 5], "Joins")]);
+    assert_eq!(comments[2].writer.written[2].blog.as_ref().unwrap().name, "Go");
+    // Through two of them, one in a `Box`, and beside another one.
+    let likes = query!(db.like.include(|l| l.fan).then_include(|f| f.edited).include(|l| l.comment).then_include(|c| c.writer).then_include(|w| w.edited).include(|l| l.comment).then_include(|c| c.post)).to_list().unwrap();
+    let found: Vec<_> = likes.iter().map(|like| (ids(&like.fan.edited), ids(&like.comment.writer.edited), like.comment.post.as_ref().unwrap().id)).collect();
+    assert_eq!(found, [(vec![3], vec![1, 4], 1), (vec![5], vec![3], 4), (vec![1, 4], vec![3], 4)]);
+    // Inside a list.
+    let posts = query!(db.post.include(|p| p.comments).then_include(|c| c.writer).then_include(|w| w.written)).to_list().unwrap();
+    assert_eq!(posts[0].comments.iter().map(|comment| ids(&comment.writer.written)).collect::<Vec<_>>(), [vec![3, 4], vec![]]);
+}
+
+// Contexts
 
 #[test]
 fn a_context_tracks_every_entity_of_an_include() {
     let db = open();
     let conn = db.source();
-    // Orders of one user, their user and the orders of that user again.
-    let orders = query!(db.order.where_(|o| o.user_id == 1).include_one(db.user.include_many(&db.order, |u| u.id, |o| o.user_id), |o| o.user_id, |u| u.id)).to_list().unwrap();
-    assert_eq!(conn.tracked_count(), 3, "two orders and their user, once each");
-    let (_, Some((mut anna, _))) = orders.into_iter().next().unwrap() else {
-        panic!("the order has a user");
-    };
-    anna.age = 18;
-    db.user.update(&anna);
-    assert_eq!(conn.pending_changes()[0].to_sql(&Sqlite).sql, r#"UPDATE "users" SET "age" = ? WHERE "id" = ?"#);
+    let mut blog = query!(db.blog.include(|b| b.posts).then_include(|p| p.author).include(|b| b.owner).where_(|b| b.id == 1)).first().execute().unwrap();
+    assert_eq!(conn.tracked_count(), 1 + 3 + 2 + 1, "the blog, its posts, two authors and the owner, once each");
+    let mut post = blog.posts.remove(0);
+    post.stars = 1;
+    db.post.update(&post);
+    let mut author = post.author.unwrap();
+    author.name = "Ria".into();
+    db.person.update(&author);
+    let changes: Vec<_> = conn.pending_changes().iter().map(|change| change.to_sql(&Sqlite).sql).collect();
+    assert_eq!(changes, [r#"UPDATE "posts" SET "stars" = ? WHERE "id" = ?"#, r#"UPDATE "people" SET "name" = ? WHERE "id" = ?"#]);
+    db.save_changes().unwrap();
+    assert_eq!(db.comment.find(3).execute().unwrap().unwrap().writer.name, "Ria");
     conn.discard_changes();
 
-    query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id)).as_no_tracking().to_list().unwrap();
-    query!(db.user.include_many(db.order.as_no_tracking(), |u| u.id, |o| o.user_id)).to_list().unwrap();
-    query!(db.user.as_no_tracking().include_many(&db.order, |u| u.id, |o| o.user_id)).first().execute().unwrap();
-    query!(db.user.include_many(db.order.include_one(db.user.as_no_tracking(), |o| o.user_id, |u| u.id), |u| u.id, |o| o.user_id)).to_list().unwrap();
+    query!(db.blog.include(|b| b.posts)).as_no_tracking().to_list().unwrap();
+    query!(db.blog.as_no_tracking().include(|b| b.posts)).first().execute().unwrap();
+    db.comment.as_no_tracking().to_list().unwrap();
     assert_eq!(conn.tracked_count(), 0);
-    query!(db.user.where_(|u| u.id == 1).include_many(&db.order, |u| u.id, |o| o.user_id)).first().execute().unwrap();
-    assert_eq!(conn.tracked_count(), 3);
+    // A box, and what is always there.
+    query!(db.header.include(|h| h.blog)).to_list().unwrap();
+    assert_eq!(conn.tracked_count(), 2 + 2);
+    conn.discard_changes();
+    db.like.find(1).execute().unwrap();
+    assert_eq!(conn.tracked_count(), 4, "the like, its comment, the writer and the fan");
+}
+
+#[test]
+fn reload_keeps_the_navigations_of_an_entity() {
+    let db = open();
+    let run = |text: &str| db.source().lock().execute_batch(text).unwrap();
+    let mut post = query!(db.post.include(|p| p.blog).include(|p| p.comments).include(|p| p.editor)).first().execute().unwrap();
+    run("UPDATE posts SET title = 'Types', editor_id = 3 WHERE id = 1");
+    assert!(db.post.reload(&mut post).unwrap());
+    assert_eq!((post.title.as_str(), post.blog.as_ref().unwrap().name.as_str(), post.comments.len()), ("Types", "Rust", 2));
+    assert_eq!((post.editor_id, &post.editor), (Some(3), &None), "the old one is not its editor any more");
+
+    // One without `Option` is what the row refers to now.
+    let mut comment = query!(db.comment.include(|c| c.writer).then_include(|w| w.written)).first().execute().unwrap();
+    run("UPDATE comments SET text = 'Good' WHERE id = 1");
+    assert!(db.comment.reload(&mut comment).unwrap());
+    assert_eq!((comment.text.as_str(), comment.writer.written.len()), ("Good", 2));
+    run("UPDATE comments SET writer_id = 1 WHERE id = 1");
+    assert!(db.comment.reload(&mut comment).unwrap());
+    assert_eq!((comment.writer.name.as_str(), comment.writer.written.len()), ("Mia", 0));
+}
+
+#[test]
+fn a_change_writes_the_entity_without_its_navigations() {
+    let db = open();
+    let tom = db.person.find(2).execute().unwrap().unwrap();
+    // The foreign key counts, not the entity beside it.
+    let mut comment = Comment { id: 0, post_id: 5, writer_id: 1, writer: tom, text: "First".into(), post: None };
+    let added = db.comment.add(&comment);
+    db.save_changes().unwrap();
+    added.assign_key(&mut comment);
+    assert_eq!(db.comment.find(comment.id).execute().unwrap().unwrap().writer.name, "Mia");
+    let blog = Blog { id: 0, owner_id: None, owner: None, name: "New".into(), posts: vec![db.post.find(1).execute().unwrap().unwrap()], header: None };
+    db.blog.add(&blog);
+    db.save_changes().unwrap();
+    assert_eq!((db.blog.count().execute().unwrap(), db.post.count().execute().unwrap()), (5, 5));
+}
+
+/// Deleted people are hidden, and so are the posts of other tenants.
+#[derive(DbContext)]
+struct Filtered<S: DataSource> {
+    blog: Table<Blog, S>,
+    comment: Table<Comment, S>,
+    post: Table<Post, S>,
+    like: Table<Like, S>,
+    person: Table<Person, S>,
+    #[db_context(parameter)]
+    least: i64,
+}
+
+impl<S: DataSource> OnModelCreating for Filtered<S> {
+    fn on_model_creating(&mut self) {
+        query!(self.post.has_query_filter("Stars", |p| p.stars >= self.least));
+        query!(self.person.has_query_filter("Hidden", |p| p.name != "Tom"));
+    }
+}
+
+#[test]
+fn navigations_have_the_query_filters_of_their_table() {
+    let mut db = Filtered::new(open().source().clone(), 3);
+    let posts = |db: &Filtered<Shared>| query!(db.blog.include(|b| b.posts)).to_list().unwrap().iter().map(|blog| ids(&blog.posts)).collect::<Vec<_>>();
+    assert_eq!(posts(&db), [vec![1, 2, 3], vec![], vec![], vec![]]);
+    let good = query!(db.blog.include(|b| b.posts.where_(|p| p.id > 1).order_by_descending(|p| p.id).take(1)));
+    assert_eq!(good.to_list().unwrap().iter().map(|blog| ids(&blog.posts)).collect::<Vec<_>>(), [vec![3], vec![], vec![], vec![]]);
+    // For the whole query, wherever it is called.
+    let all = [vec![1, 2, 3], vec![4], vec![5], vec![]];
+    let ignored = [query!(db.blog.include(|b| b.posts)).ignore_query_filters(), query!(db.blog.ignore_query_filters().include(|b| b.posts)), query!(db.blog.include(|b| b.posts)).ignore_query_filters_named(["Stars"])];
+    for include in ignored {
+        assert_eq!(include.to_list().unwrap().iter().map(|blog| ids(&blog.posts)).collect::<Vec<_>>(), all);
+    }
+    assert_eq!(query!(db.blog.include(|b| b.posts)).ignore_query_filters_named(["Hidden"]).to_list().unwrap()[1].posts, []);
+    // On every level, and for one that may be missing.
+    let authors = query!(db.blog.include(|b| b.posts).then_include(|p| p.author)).first().execute().unwrap();
+    assert_eq!(authors.posts.iter().map(|post| post.author.is_some()).collect::<Vec<_>>(), [true, true, false]);
+
+    // The filters read the fields of the context when `on_model_creating` runs. A copy of a table
+    // keeps what it had.
+    let before = db.blog.clone();
+    db.least = 5;
+    assert_eq!(posts(&db)[0], [1, 2, 3]);
+    db.on_model_creating();
+    assert_eq!(posts(&db)[0], [1]);
+    assert_eq!(ids(&query!(before.include(|b| b.posts)).first().execute().unwrap().posts), [1, 2, 3]);
+}
+
+#[test]
+fn an_entity_whose_navigation_without_option_is_filtered_out_is_missing() {
+    let db = Filtered::new(open().source().clone(), 0);
+    // As an inner join leaves it out, also in Entity Framework.
+    let texts = |comments: Vec<Comment>| comments.into_iter().map(|comment| comment.text).collect::<Vec<_>>();
+    assert_eq!(texts(db.comment.to_list().unwrap()), ["More", "Why"]);
+    assert_eq!(texts(db.comment.ignore_query_filters().to_list().unwrap()), ["Nice", "More", "Why"]);
+    assert_eq!(db.comment.count().execute().unwrap(), 3, "a count does not join");
+    assert!(db.comment.find(1).execute().unwrap().is_none());
+    assert_eq!(query!(db.comment.order_by(|c| c.id)).first().execute().unwrap().text, "More");
+    assert_eq!(texts(query!(db.comment.where_(|c| c.id == 1).concat(db.comment.where_(|c| c.id == 2))).to_list().unwrap()), ["More"]);
+    // Through another one: the like 1 is of a comment by Tom, and 3 by Tom.
+    assert_eq!(db.like.to_list().unwrap().iter().map(|like| like.id).collect::<Vec<_>>(), [2]);
+    // An outer join keeps the other side.
+    let pairs = query!(db.post.left_join(&db.comment, |p| p.id, |c| c.post_id).order_by(|(p, _)| p.id).then_by(|(_, c)| c.id)).to_list().unwrap();
+    let found: Vec<_> = pairs.iter().map(|(post, comment)| (post.id, comment.as_ref().map(|comment| comment.text.as_str()))).collect();
+    assert_eq!(found, [(1, None), (1, Some("More")), (2, None), (3, None), (4, Some("Why")), (5, None)]);
+    let pairs = query!(db.comment.join(&db.post, |c| c.post_id, |p| p.id).order_by(|(c, _)| c.id)).to_list().unwrap();
+    assert_eq!(pairs.iter().map(|(comment, _)| comment.id).collect::<Vec<_>>(), [2, 3]);
+    // Each side of a join has the filters of its own query, or none.
+    let kept = query!(db.comment.ignore_query_filters().join(&db.like, |c| c.id, |l| l.comment_id).order_by(|(_, l)| l.id)).to_list().unwrap();
+    assert_eq!(kept.iter().map(|(comment, like)| (comment.id, like.id)).collect::<Vec<_>>(), [(3, 2)]);
+    let kept = query!(db.comment.join(db.like.ignore_query_filters(), |c| c.id, |l| l.comment_id).order_by(|(_, l)| l.id)).to_list().unwrap();
+    assert_eq!(kept.iter().map(|(comment, like)| (comment.id, like.id)).collect::<Vec<_>>(), [(3, 2), (3, 3)]);
+    // And an include.
+    let posts = query!(db.post.include(|p| p.comments)).to_list().unwrap();
+    assert_eq!(posts.iter().map(|post| post.comments.len()).collect::<Vec<_>>(), [1, 0, 0, 1, 0]);
+    let posts = query!(db.post.include(|p| p.comments.order_by(|c| c.id).take(1))).to_list().unwrap();
+    assert_eq!(posts[0].comments[0].id, 2, "the page counts the comments that are left");
 }

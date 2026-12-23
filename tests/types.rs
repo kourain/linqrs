@@ -182,6 +182,23 @@ struct Product {
     discount: Option<Decimal>,
 }
 
+#[derive(Entity)]
+#[entity(table = "shelves")]
+struct Shelf {
+    id: i64,
+    products: Vec<Shelved>,
+}
+
+#[derive(Entity)]
+#[entity(table = "products")]
+struct Shelved {
+    #[entity(key)]
+    product_id: i64,
+    #[entity(foreign_key = Shelf)]
+    shelf_id: i64,
+    price: Decimal,
+}
+
 #[test]
 fn decimals_use_the_format_of_entity_framework() {
     assert_eq!(text(Decimal::new(15, 1)), "1.5");
@@ -276,8 +293,9 @@ fn decimals_compare_and_sort_as_numbers() {
         assert_eq!(query!(products.max(|p| p.price)).execute().unwrap(), Some(Decimal::from(100)), "{price_type}");
         assert_eq!(query!(products.min(|p| p.price)).execute().unwrap(), Some(Decimal::from(-2)), "{price_type}");
         // The page of an include that sorts by a decimal.
-        let dearest = query!(products.where_(|p| p.product_id == 1).include_many(products.order_by_descending(|p| p.price).take(2), |_p| true, |_p| true));
-        assert_eq!(dearest.first().execute().unwrap().1.iter().map(|product| product.product_id).collect::<Vec<_>>(), [3, 2], "{price_type}");
+        connection.execute_batch("ALTER TABLE products ADD COLUMN shelf_id INTEGER NOT NULL DEFAULT 1; CREATE TABLE shelves (id INTEGER PRIMARY KEY); INSERT INTO shelves VALUES (1)").unwrap();
+        let dearest = query!(Shelf::query().include(|s| s.products.order_by_descending(|p| p.price).take(2))).first().execute_on(&connection).unwrap();
+        assert_eq!(dearest.products.iter().map(|product| product.product_id).collect::<Vec<_>>(), [3, 2], "{price_type}");
     }
 }
 

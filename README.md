@@ -223,7 +223,7 @@ let tagged = query!(db.post.where_(|p| db.tag.select(|t| t.post_id).contains(&p.
 - Every closure takes subqueries: also those of `order_by`, `group_by`, a join, `has_query_filter` and `execute_update`, and those of another subquery. A query that a variable holds is one too: after `let average = query!(db.post.average(|p| p.likes));`, write `where_(|p| Some(p.likes as f64) > average)`.
 - A subquery without a row is a missing value: `first_or_default`, `min`, `max` and `average` return an `Option`, and one `Option` where the column has one already. `FirstOrDefault()` of a number is 0 in Entity Framework.
 - SQL reports no missing row, and no second one, inside a statement. `single` takes the first row, as in Entity Framework, and `first` without a row is `NULL`, which fails when it is read as a type that is no `Option`.
-- A list of rows is no value. To load the posts of each blog, use [`include_many`](#loading-related-rows).
+- A list of rows is no value. To load the posts of each blog, [include](#loading-related-rows) them.
 - A subquery runs in the statement of the query around it, on the source of that one, like the other side of a join.
 - In the closure of a group, a subquery can use `g.key()`, but no value of the group's rows, such as `g.count()`.
 - Iterators in a closure stay Rust, such as `names.iter().all(|n| n.len() > 1)`. Their operators have the names of those of a query, so the macro looks for a method that returns an iterator: call `into_iter()` on one that a variable holds.
@@ -386,34 +386,77 @@ An untracked entity, from `as_no_tracking` or built by hand, is updated as a who
 
 ### Loading related rows
 
-`include_many` and `include_one` load related rows with their entities, like `Include` with `AsSplitQuery()`: one query reads the entities with their keys, and another one the related rows of all of them. There are no navigation properties: an entity comes back as a tuple with its related rows, one element for each include.
+A field of an entity can hold its related entities, like a navigation property of Entity Framework: `Vec<Post>` holds many, `Option<Author>` one or none, and `Author` the one that is always there. A foreign key relates the two entities, [declared](#indexes-and-foreign-keys) on either of them. A navigation is no column.
 
 ```rust
-let users: Vec<(User, Vec<Order>)> = query!(db.user
-    .where_(|u| u.age >= 18)
-    .include_many(db.order.where_(|o| o.total > 5.0).order_by_descending(|o| o.total).take(3), |u| u.id, |o| o.user_id))
+#[derive(Entity)]
+#[entity(table = "authors")]
+struct Author {
+    id: i64,
+    name: String,
+    blogs: Vec<Blog>,
+}
+
+#[derive(Entity)]
+#[entity(table = "blogs")]
+struct Blog {
+    id: i64,
+    name: String,
+    #[entity(foreign_key = Author)]
+    owner_id: i64,
+    #[entity(auto_include)]
+    owner: Author,                  // read by every query of blogs, like Navigation(b => b.Owner).AutoInclude()
+    posts: Vec<Post>,               // read by include(|b| b.posts)
+}
+
+#[derive(Entity)]
+#[entity(table = "posts")]
+struct Post {
+    id: i64,
+    title: String,
+    stars: i32,
+    #[entity(foreign_key = Blog)]
+    blog_id: i64,
+    #[entity(foreign_key = Author)]
+    author_id: Option<i64>,
+    blog: Option<Blog>,             // read by include(|p| p.blog)
+    author: Option<Author>,
+}
+
+let blogs: Vec<Blog> = query!(db.blog
+    .include(|b| b.posts.where_(|p| p.stars > 3).order_by_descending(|p| p.stars).take(5))
+    .then_include(|p| p.author)
+    .where_(|b| b.name.starts_with("Rust")))
 .to_list_async().await?;
 
-// Another include of the same entity, and one of the related rows, ThenInclude.
-let orders: Vec<(Order, Option<User>, Vec<(Line, Option<Product>)>)> = query!(db.order
-    .include_one(&db.user, |o| o.user_id, |u| u.id)
-    .include_many(db.line.include_one(&db.product, |l| l.product_id, |p| p.id), |o| o.id, |l| l.order_id))
-.to_list()?;
-
-let (user, orders) = query!(db.user.where_(|u| u.id == 1).include_many(&db.order, |u| u.id, |o| o.user_id)).first_async().await?;
+for blog in &blogs {
+    println!("{} of {} has {} good posts", blog.name, blog.owner.name, blog.posts.len());
+}
 ```
 
 | Entity Framework | linqrs |
 | --- | --- |
-| `Include(u => u.Orders)` | `include_many(&db.order, \|u\| u.id, \|o\| o.user_id)`, returning `(User, Vec<Order>)` |
-| `Include(u => u.Orders.Where(...).OrderBy(...).Take(3))` | `include_many(db.order.where_(...).order_by(...).take(3), ...)`, three orders of each user |
-| `Include(o => o.User)` | `include_one(&db.user, \|o\| o.user_id, \|u\| u.id)`, returning `(Order, Option<User>)`, or a `left_join` in one query |
-| `Include(o => o.User).Include(o => o.Lines)` | `include_one(...).include_many(...)`, returning `(Order, Option<User>, Vec<Line>)` |
-| `Include(u => u.Orders).ThenInclude(o => o.Lines)` | `include_many(db.order.include_many(&db.line, ...), ...)`, returning `(User, Vec<(Order, Vec<Line>)>)` |
-| `First()`, `FirstOrDefault()`, `Single()`, `SingleOrDefault()` after `Include` | `first().execute()`, `first_async()` and the others |
-| `AsSplitQuery()` | how all of them run |
+| `List<Post> Posts`, `Author? Author` | `posts: Vec<Post>`, `author: Option<Author>` |
+| `Include(b => b.Posts)` | `include(\|b\| b.posts)` |
+| `Include(b => b.Posts.Where(...).OrderBy(...).Take(5))` | `include(\|b\| b.posts.where_(...).order_by(...).take(5))`, five posts of each blog |
+| `Include(b => b.Posts).ThenInclude(p => p.Author)` | `include(\|b\| b.posts).then_include(\|p\| p.author)` |
+| `Include(p => p.Blog).Include(p => p.Author)` | `include(\|p\| p.blog).include(\|p\| p.author)` |
+| `Navigation(b => b.Owner).AutoInclude()` | `owner: Author`, without `Option` |
+| `[ForeignKey("AuthorId")]`, `[InverseProperty("Author")]` | `#[entity(navigation = author_id)]`, on both sides |
+| `AsSplitQuery()` | how `include` runs: one query for the entities, and one for each navigation |
 
-The entities keep their filter, order and paging. `skip` and `take` on the related query count the rows of each entity on their own, as in a filtered include. When one of the two keys is nullable, wrap the other in `Some`: `|e| e.manager_id, |m| Some(m.id)`. The keys are looked up 500 at a time. As with `AsSplitQuery()`, the queries see the database at different moments unless they run in a transaction. An include runs with `to_list()`, `to_list_async()`, `to_list_on(&connection)` or `to_list_on_async(&pool)`; the async form on an explicit executor takes a pool or a `SharedConnection`, which it uses more than once.
+- `include` fills a `Vec` or an `Option`. Without it, the `Vec` is empty and the `Option` is `None`, as in Entity Framework, so an empty `Vec` does not tell whether there are posts.
+- A navigation without `Option` is part of each entity, so every query that returns the entity joins it, also `find`, `first`, a stream, the sides of a join and the `include` of another entity. `count`, `select`, `execute_update` and `execute_delete` do not. Its foreign key belongs to the same entity and is no `Option`, or it does not compile. To go on from there, include it: `include(|b| b.owner).then_include(|a| a.blogs)` needs no query for the owner.
+- As that is easy to miss, `#[derive(Entity)]` gives a warning for such a field: "`Blog.owner` is no `Option`, so every query that returns a `Blog` also joins and reads its `Author`". `#[entity(auto_include)]` on the field says that this is what you want, and the warning is gone. `Option<Author>` makes it wait for `include`.
+- The type of the field tells that it is a navigation: a `Vec` of anything but numbers, `bool`, `char` and `String`, an `Option<Box<T>>`, or an entity to which the struct declares a foreign key. Say `#[entity(navigation)]` where that is not enough, for one entity whose foreign key is on the other side, such as `header: Option<Header>` of a `Blog`. When two foreign keys relate the entities, `#[entity(navigation = author_id)]` names a field of the right one.
+- Two entities that hold each other need a `Box` on one side, as any Rust types: `Option<Box<Blog>>`.
+- The operators after `include` are about the entities: `where_`, `order_by`, `skip`, `take`, `first`, `single`, `count` and `any`. Those in its closure are about the related rows of each entity: `where_`, `order_by`, `then_by`, `skip` and `take`.
+- To include two navigations of the posts, include the posts twice: `include(|b| b.posts).then_include(|p| p.author).include(|b| b.posts).then_include(|p| p.tags)`. They are loaded once. With two different conditions, the second `include` panics, as it fails in Entity Framework.
+- An include returns a list or one entity, and has no stream. The keys are looked up 500 at a time. As with `AsSplitQuery()`, the queries see the database at different moments unless they run in a transaction. The async form on an explicit executor takes a pool or a `SharedConnection`, which it uses more than once.
+- Related entities are copies: two posts of one blog each hold a `Blog` of their own, and a query does not connect entities that another one loaded, where Entity Framework fixes up the navigations of those it tracks. All of them are tracked, so `update` works on each.
+- `add`, `update` and `remove` write the columns of the entity alone, not its related entities. The foreign key counts, such as `blog_id`, not the `blog` beside it. Add each new entity, with a [temporary key](#new-rows-that-refer-to-each-other) if needed. Where new posts are written often, declare `blog: Option<Blog>`, which a new one can leave `None`.
+- The closures of `where_` and `select` cannot use a navigation yet, as in `p.Blog.Name`: use a `join` or a [subquery](#subqueries).
+- Rows that no declared foreign key relates come with a `join` or `left_join`.
 
 ### Streaming rows
 
@@ -533,8 +576,9 @@ let orders = query!(db.order.where_(|o| o.total > 5.0)).to_list_async().await?; 
 - Every query that starts from the table has its filters: `count`, `find`, `group_by`, both sides of a join, a union, a subquery, the rows of an include, `from_sql`, `execute_update` and `execute_delete`. As in Entity Framework, `reload`, `save_changes`, `sql_query` and `execute_sql` have none.
 - `find` reads the database each time, so it never returns a row that the filters hide. `Find` returns one that the context tracks.
 - A filter belongs to the field of the context, not to the entity: a second table of the same entity has its own, and `User::query()` has none.
-- `ignore_query_filters` is about the tables that a query reads so far, on both sides of a join, in a subquery and in an include, and one that is joined or included later keeps its filters. So one table alone can go without them, as in `db.blog.join(db.post.ignore_query_filters(), ...)`. In Entity Framework, it is always about the whole query.
-- `include_one` returns `None` for a row that is filtered out, and the entity itself stays. Entity Framework drops an entity whose required navigation is filtered out.
+- `ignore_query_filters` is about the tables that a query reads so far, on both sides of a join and in a subquery, and one that is joined later keeps its filters. So one table alone can go without them, as in `db.blog.join(db.post.ignore_query_filters(), ...)`. In Entity Framework, it is always about the whole query. What an include adds has none either, also when it comes later.
+- The rows of an include have the filters that `on_model_creating` of the context gave their table. A filter that a table gets elsewhere, or in a context without `#[derive(DbContext)]`, is only for the queries that start from that table.
+- An `Option` is `None` when its row is filtered out, and the entity itself stays. With a navigation that is no `Option`, the entity is left out too, as in Entity Framework with a required one. As there, give both tables such a filter, or make the navigation an `Option`.
 - A filter keeps the values it was given with. After one changed, such as `db.tenant`, call `db.on_model_creating()`: a filter takes the place of the one with its name. `db.blog = db.blog.ignore_query_filters_named(["SoftDeletion"])` takes one away.
 - Filters are about what is read. `add` and `update` write the tenant that the entity has.
 - `remove` deletes the row, as `Remove` does. To mark it as deleted instead, set the field and `update` the entity, or use `execute_update(|b| b.is_deleted.set(true))`.
@@ -572,7 +616,7 @@ let raised = db.execute_sql_async(sql!("UPDATE orders SET total = total * {facto
 | `FromSqlRaw("... {0}", name)` | `from_sql(sql!("... {}", name))` |
 | `FromSqlRaw(text)`, `SqlQueryRaw<T>(text)`, `ExecuteSqlRaw(text)` | `RawSql::trusted(text)` in the place of `sql!(...)` |
 
-- `from_sql` comes right after the table. Its SQL returns every column of the entity by its name, in any order, as `FromSql` needs. `include_many`, `execute_update` and `execute_delete` apply to its rows too.
+- `from_sql` comes right after the table. Its SQL returns every column of the entity by its name, in any order, as `FromSql` needs. `include`, `execute_update` and `execute_delete` apply to its rows too.
 - `sql_query` reads values and tuples by the position of their columns, which need no names. Entity Framework needs the name `Value` when an operator or `First()` follows `SqlQuery<int>`. A struct is read by the names of its columns, and needs no table. A query closure receives the value itself, as in `|age| age >= 18`, a tuple, or the columns of the struct. The query can be either side of a join: `db.user.join(&totals, |u| u.id, |(user, _)| user)`. Its rows are not tracked, nor are entities that are joined with a struct.
 - When operators follow, the SQL becomes a subquery, as it always does for entities and structs, so it must be a `SELECT`. Values and tuples without operators, also with `first` or `single`, are read from the SQL as it is: `db.sql_query::<(i64, i32)>(sql!("UPDATE users SET age = age + 1 RETURNING id, age")).to_list()`.
 - An `ORDER BY` in the SQL chooses the rows of its own `LIMIT`. For the order of the result, use `order_by`: SQLite keeps the order of a subquery, but no database has to.
@@ -664,7 +708,7 @@ struct Post {
 | `IsUnique()` | `unique` instead of `index` |
 | `IsDescending(false, true)` | `index(blog_id, descending(year))` |
 | `HasFilter("...")`, `HasDatabaseName("...")` | `filter = "..."`, `name = "..."` on the struct |
-| `HasOne<Blog>().WithMany().HasForeignKey(p => p.BlogId)` | `#[entity(foreign_key = Blog)]` on the field |
+| `HasOne<Blog>().WithMany().HasForeignKey(p => p.BlogId)` | `#[entity(foreign_key = Blog)]` on the field, and a [navigation](#loading-related-rows) on either side or none |
 | `HasForeignKey(b => new { b.Shelf, b.Place })` | `#[entity(foreign_key(shelf, place, references = Slot))]` on the struct |
 | `OnDelete(DeleteBehavior.Restrict)`, `HasConstraintName("...")` | `on_delete = Restrict`, `name = "..."` |
 
@@ -677,7 +721,7 @@ struct Post {
 
 ### New rows that refer to each other
 
-A new row and the rows that refer to it are written by one `save_changes`, also when the database generates its key. Entity Framework gives such a key a temporary value, which the navigations pass on to the foreign keys. Entities have no navigations here, so `temporary_key` returns that value:
+A new row and the rows that refer to it are written by one `save_changes`, also when the database generates its key. Entity Framework gives such a key a temporary value, which the navigations pass on to the foreign keys. A save here does not look at the [navigations](#loading-related-rows), so `temporary_key` returns that value:
 
 ```rust
 let blog = db.blog.add(&Blog { id: 0, url: "https://example.com".into() });

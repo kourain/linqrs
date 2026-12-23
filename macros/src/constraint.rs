@@ -84,7 +84,7 @@ impl Index {
 /// A foreign key of some fields to the key of the entity `principal`.
 pub struct ForeignKey {
     columns: Vec<Ident>,
-    principal: Type,
+    pub principal: Type,
     on_delete: Option<Ident>,
     name: Option<LitStr>,
 }
@@ -302,7 +302,7 @@ mod tests {
             "a field has one `foreign_key`; `foreign_key(...)` on the struct declares another one"
         );
         assert_eq!(error(parse_quote!(#[entity(indexes(id))] struct Post { id: i64 })), "expected `table = \"...\"`, `index(...)`, `unique(...)` or `foreign_key(...)`");
-        assert!(error(parse_quote!(struct Post { id: i64, #[entity(uniqe)] slug: String })).contains("`index`, `unique`, `foreign_key = ...` or `on_delete = ...`"));
+        assert!(error(parse_quote!(struct Post { id: i64, #[entity(uniqe)] slug: String })).contains("`index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `navigation` or `auto_include`"));
     }
 
     #[test]

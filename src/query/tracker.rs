@@ -549,7 +549,8 @@ impl Tracker {
             }
             return false;
         };
-        *entity = loaded;
+        let mut old = std::mem::replace(entity, loaded);
+        entity.take_related(&mut old);
         let values = entity.values();
         // The database may write the key in another way, in a column that ignores case.
         let stored = RowId::of::<E>(&values);

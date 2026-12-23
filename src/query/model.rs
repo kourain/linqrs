@@ -1,4 +1,5 @@
 use super::filters::QueryFilters;
+use super::required::Relations;
 use super::{Node, RawSql, Value};
 
 /// The translator-independent form of a query: the intermediate representation that
@@ -26,6 +27,8 @@ pub struct QueryModel {
     pub no_tracking: bool,
     /// The parts of `filter` that `ignore_query_filters` tells apart.
     pub(crate) query_filters: QueryFilters,
+    /// What relates to the entities in `source`, by the position of their table.
+    pub(crate) relations: Vec<Relations>,
 }
 
 impl QueryModel {
@@ -42,6 +45,7 @@ impl QueryModel {
             take: None,
             no_tracking: false,
             query_filters: QueryFilters::default(),
+            relations: Vec::new(),
         }
     }
 

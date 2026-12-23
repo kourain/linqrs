@@ -1,10 +1,11 @@
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
-use syn::{Attribute, Data, DeriveInput, Fields, Ident, LitStr, Type};
+use syn::{Attribute, Data, DeriveInput, Field, Fields, Ident, LitStr, Type};
 
 use crate::constraint::{self, ForeignKey, Index};
+use crate::navigation::{self, Navigation};
 
 pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let ident = &input.ident;
@@ -45,10 +46,22 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let mut type_id_field = None;
     // `UserId` for a `User` in Entity Framework, `user_id` here.
     let type_id = format!("{}_id", snake_case(&ident.unraw().to_string()));
-    for (position, field) in fields.iter().enumerate() {
+    let fields: Vec<(&Field, FieldAttributes)> = fields.iter().map(|field| Ok((field, field_attributes(&field.attrs)?))).collect::<syn::Result<_>>()?;
+    let principals: Vec<&Type> = fields.iter().filter_map(|(_, attributes)| attributes.foreign_key.as_ref()).chain(struct_foreign_keys.iter().map(|key| &key.principal)).collect();
+    let (navigations, fields): (Vec<_>, Vec<_>) = fields
+        .iter()
+        .map(|(field, attributes)| (*field, attributes, navigation::shape_of(&field.ty, &attributes.navigation, &principals)))
+        .partition(|(_, _, shape)| shape.is_some());
+    let navigations = navigations
+        .into_iter()
+        .map(|(field, attributes, shape)| Navigation::new(field, &attributes.navigation, shape.expect("a navigation has a shape"), attributes.of_column))
+        .collect::<syn::Result<Vec<_>>>()?;
+    for (position, (field, attributes, _)) in fields.into_iter().enumerate() {
         let name = field.ident.as_ref().expect("named field");
-        let attributes = field_attributes(&field.attrs)?;
-        let column = attributes.column.unwrap_or_else(|| name.unraw().to_string());
+        if attributes.navigation.is_given() {
+            return Err(syn::Error::new(field.ty.span(), "a navigation is a `Vec<T>`, an `Option<T>` or a `T`, where `T` is the related entity"));
+        }
+        let column = attributes.column.clone().unwrap_or_else(|| name.unraw().to_string());
         if attributes.key {
             marked_keys.push(position);
         }
@@ -66,7 +79,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         }
         indexes.extend(attributes.index.then(|| Index::of(name, false)));
         indexes.extend(attributes.unique.then(|| Index::of(name, true)));
-        foreign_keys.extend(attributes.foreign_key.map(|principal| ForeignKey::of(name, principal, attributes.on_delete)));
+        foreign_keys.extend(attributes.foreign_key.clone().map(|principal| ForeignKey::of(name, principal, attributes.on_delete.clone())));
         if name.unraw() == "id" {
             id_field = Some(position);
         } else if name.unraw() == type_id {
@@ -174,6 +187,15 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         _ => quote!(),
     };
 
+    // Only a column with a name of its own needs the one of its field.
+    let has_names = field_names.iter().zip(&column_names).any(|(name, column)| name.unraw() != column.as_str());
+    let field_texts = field_names.iter().map(|name| name.unraw().to_string());
+    let fields_constant = has_names.then(|| quote!(const FIELDS: &'static [&'static str] = &[#(#field_texts),*];));
+    let navigations = navigation::expand(ident, &navigations);
+    let (navigation_items, navigation_fields, navigation_values) = (navigations.items, navigations.handle_fields, navigations.handle_values);
+    let (entity_navigations, required_widths, read_navigations) = (navigations.entity_items, navigations.widths, navigations.reads);
+    let (is_missing, navigation_snapshots, required) = (navigations.is_missing, navigations.snapshots, navigations.required);
+
     let doc = format!("Column handles of [`{ident}`] for query closures.");
     Ok(quote! {
         #[doc = #doc]
@@ -181,11 +203,14 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         #[allow(dead_code)]
         #vis struct #columns_ident {
             #(#handle_fields,)*
+            #(#navigation_fields,)*
         }
 
         #check_name
 
         #check_constraints
+
+        #navigation_items
 
         impl ::linqrs::query::Entity for #ident {
             type Columns = #columns_ident;
@@ -196,21 +221,28 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             fn columns_in(table: ::core::option::Option<u8>) -> Self::Columns {
                 #columns_ident {
                     #(#handle_values,)*
+                    #(#navigation_values,)*
                 }
             }
+
+            #entity_navigations
         }
 
         impl ::linqrs::query::FromRow for #ident {
-            const WIDTH: usize = 0 #(+ <#field_types as ::linqrs::query::FromRow>::WIDTH)*;
+            const WIDTH: usize = 0 #(+ <#field_types as ::linqrs::query::FromRow>::WIDTH)* #required_widths;
 
             fn from_row(row: &mut ::linqrs::query::RowReader) -> ::core::result::Result<Self, ::linqrs::query::QueryError> {
                 ::core::result::Result::Ok(Self {
                     #(#field_names: <#field_types as ::linqrs::query::FromRow>::from_row(row)?,)*
+                    #(#read_navigations,)*
                 })
             }
 
+            #is_missing
+
             fn snapshots(&self, out: &mut ::std::vec::Vec<::linqrs::query::Snapshot>) {
                 out.extend(::linqrs::query::Snapshot::of(self));
+                #navigation_snapshots
             }
         }
 
@@ -218,6 +250,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             type Columns = #columns_ident;
 
             const COLUMN_NAMES: &'static [&'static str] = <Self as ::linqrs::query::Entity>::COLUMNS;
+            #required
 
             fn row_columns(table: ::core::option::Option<u8>) -> Self::Columns {
                 <Self as ::linqrs::query::Entity>::columns_in(table)
@@ -233,6 +266,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
             const COLUMN_TYPES: &'static [(&'static str, bool)] = &[#(#column_types),*];
             #constraint_constants
+            #fields_constant
 
             fn values(&self) -> ::std::vec::Vec<::linqrs::query::Value> {
                 ::std::vec![#(<#field_types as ::linqrs::query::SqlValue<#field_types>>::to_value(&self.#field_names)),*]
@@ -259,6 +293,9 @@ struct FieldAttributes {
     unique: bool,
     foreign_key: Option<Type>,
     on_delete: Option<Ident>,
+    navigation: navigation::Options,
+    /// An option that is about a column.
+    of_column: Option<Span>,
 }
 
 fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
@@ -266,6 +303,10 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
     let mut on_delete = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("entity")) {
         attr.parse_nested_meta(|meta| {
+            if found.navigation.parse(&meta)? {
+                return Ok(());
+            }
+            found.of_column.get_or_insert(meta.path.span());
             if meta.path.is_ident("column") {
                 found.column = Some(meta.value()?.parse::<LitStr>()?.value());
                 Ok(())
@@ -298,7 +339,7 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
                 Ok(())
             } else {
                 Err(meta.error(
-                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...` or `on_delete = ...`",
+                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `navigation` or `auto_include`",
                 ))
             }
         })?;

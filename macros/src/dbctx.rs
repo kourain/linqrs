@@ -122,6 +122,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         });
     }
     let entities: Vec<&Type> = fields.iter().filter_map(|field| table_types(&field.ty).map(|(entity, _)| entity)).collect();
+    let tables: Vec<&Ident> = fields.iter().filter(|field| table_source(&field.ty).is_some()).filter_map(|field| field.ident.as_ref()).collect();
 
     let source_expr = match source_field {
         Some(field) => quote!(&self.#field),
@@ -135,13 +136,24 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         impl #impl_generics #ident #ty_generics #where_clause {
             #[doc = #doc]
             #vis fn new(#source_name: #source #(, #parameters)*) -> Self {
-                #[allow(unused_imports)]
-                use ::linqrs::query::macro_support::NoModel as _;
                 let mut context = Self {
                     #(#inits,)*
                 };
-                ::linqrs::query::macro_support::Model(&mut context).create();
+                context.on_model_creating();
                 context
+            }
+
+            /// Sets up the tables with the `on_model_creating` of `OnModelCreating`, if the context has
+            /// one, and gives their query filters to the related entities that queries load. `new`
+            /// calls it. Call it again after a change of a field that the filters read.
+            #vis fn on_model_creating(&mut self) {
+                #[allow(unused_imports)]
+                use ::linqrs::query::macro_support::NoModel as _;
+                // A filter that asks another table is about that table alone, not about its context.
+                #(::linqrs::query::macro_support::ContextFilters::default().share(&mut self.#tables);)*
+                ::linqrs::query::macro_support::Model(&mut *self).create();
+                let filters = ::linqrs::query::macro_support::ContextFilters::of([#(::linqrs::query::macro_support::TableFilters::of(&self.#tables)),*]);
+                #(filters.share(&mut self.#tables);)*
             }
         }
 

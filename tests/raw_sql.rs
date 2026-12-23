@@ -27,6 +27,22 @@ struct AsyncDb {
     order: Table<Order, SharedConnection<SqliteConnection>>,
 }
 
+/// A user with their orders.
+#[derive(Entity)]
+#[entity(table = "users")]
+struct Member {
+    id: i64,
+    purchases: Vec<Purchase>,
+}
+
+#[derive(Entity)]
+#[entity(table = "orders")]
+struct Purchase {
+    id: i64,
+    #[entity(foreign_key = Member)]
+    user_id: i64,
+}
+
 /// Rows that no table has, read by the names of their columns.
 #[derive(Entity, Debug, Clone, PartialEq)]
 struct Spending {
@@ -153,8 +169,6 @@ fn a_column_that_the_sql_does_not_return_is_an_error() {
         query!(users.join(&db.order, |u| u.age as i64, |o| o.id).select(|(_, o)| o.id)).to_list().unwrap_err(),
         query!(db.order.join(&users, |o| o.id, |u| u.age as i64).select(|(o, _)| o.id)).to_list().unwrap_err(),
         query!(users.where_(|u| u.age > 18)).execute_delete().unwrap_err(),
-        query!(db.order.include_one(&users, |o| o.user_id, |u| u.id)).to_list().unwrap_err(),
-        query!(db.order.include_many(users.take(1), |o| o.user_id, |u| u.id)).to_list().unwrap_err(),
     ];
     for error in errors {
         assert!(error.to_string().contains("no such column: j"), "{error}");
@@ -217,9 +231,6 @@ fn operators_apply_to_the_rows_of_the_sql() {
         |users| query!(users.join(&db.order, |u| u.id, |o| o.user_id).where_(|(u, o)| u.age > 17 || o.total > 5.0).order_by(|(_, o)| o.id)).to_list();
         |users| query!(db.order.left_join(users.where_(|u| u.age < 30), |o| o.user_id, |u| u.id).order_by(|(o, _)| o.id)).to_list();
         |users| query!(db.order.right_join(users, |o| o.user_id, |u| u.id).where_(|(o, _)| o.id != 1).order_by(|(_, u)| u.id).select(|(_, u)| u.id)).to_list();
-        |users| query!(users.include_many(&db.order, |u| u.id, |o| o.user_id)).to_list();
-        |users| query!(db.order.include_one(users, |o| o.user_id, |u| u.id)).to_list();
-        |users| query!(db.order.include_many(users.order_by_descending(|u| u.id).take(1), |o| o.user_id, |u| u.id)).to_list();
         |users| query!(users.where_(|u| u.name == "Bob")).single().execute();
         |users| query!(users.order_by(|u| u.age)).last().execute();
         |users| users.find(4).execute();
@@ -605,8 +616,9 @@ async fn raw_sql_on_an_async_context() {
     assert_eq!(names(users.to_list_async().await.unwrap()), ["Alice", "Chris", "Eve"]);
     assert_eq!(users.first_async().await.unwrap().name, "Alice");
     assert_eq!(db.source().tracked_count(), 3);
-    let with_orders = query!(db.user.from_sql(sql!("SELECT * FROM users WHERE id = 1")).include_many(&db.order, |u| u.id, |o| o.user_id));
-    assert_eq!(with_orders.to_list_async().await.unwrap()[0].1.len(), 2);
+    let members: Table<Member, SharedConnection<SqliteConnection>> = Table::from_source(db.source().clone());
+    let with_orders = query!(members.from_sql(sql!("SELECT * FROM users WHERE id = 1")).include(|m| m.purchases));
+    assert_eq!(with_orders.to_list_async().await.unwrap()[0].purchases.len(), 2);
 
     let ages = db.sql_query::<i32>(sql!("SELECT age FROM users"));
     assert_eq!(query!(ages.where_(|age| age < 30).order_by(|age| age)).to_list_async().await.unwrap(), [17, 25, 25]);

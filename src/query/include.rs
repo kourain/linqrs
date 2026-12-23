@@ -1,596 +1,469 @@
 //! Related entities loaded with the entities of a query, like `Include` and `ThenInclude` with
 //! `AsSplitQuery()` in Entity Framework: one query reads the entities, and one more for each
-//! include looks up the related rows of all of them by key.
+//! navigation looks up the related rows of all of them by key.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::marker::PhantomData;
 
 use super::filters::named;
+use super::navigation::{Link, Loaded, LoadedStep, Related, RowKey, Rows};
 use super::value::ValueKey;
-use super::{AsyncExecutor, Dialect, Entity, Executor, Expr, FromRow, Node, QueryError, QueryModel, QueryOperand, Queryable, RowReader, Snapshot, SqlQuery, Statement, Translator, Value, sql};
+use super::{
+    AsyncExecutor, Dialect, Entity, Executor, Expr, FromRow, IncludedNavigation, Ordered, Projection, QueryError, QueryModel, Queryable, Scalar, SqlQuery, Statement, Translator,
+    Unordered, Value, sql,
+};
 
-/// How many keys one query looks up, to stay under the parameter limit of SQLite.
+/// How many values the keys of one query have, to stay under the parameter limit of SQLite.
 const KEYS_PER_QUERY: usize = 500;
 
-/// The queries of an include: the entities first, then each relation after the entities it
-/// belongs to.
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct Plan {
-    steps: Vec<Step>,
-}
-
+/// The related entities that an include loads.
 #[derive(Debug, Clone)]
 struct Step {
-    model: QueryModel,
-    columns: &'static [&'static str],
-    /// How the rows relate to those of an earlier step: `None` for the first.
-    link: Option<Link>,
-}
-
-#[derive(Debug, Clone)]
-struct Link {
-    /// The step with the entities the rows relate to.
+    /// The step of the entities that have the navigation: 0 for the entities of the query, which
+    /// come before the steps of an [`Include`].
     parent: usize,
-    /// The key of those entities, from their columns.
-    parent_key: Node,
-    /// The key of the rows that equals it, from their columns.
-    key: Node,
-    /// Whether an entity has only the first row of its key, for `include_one`.
-    single: bool,
+    /// The position of the navigation in them.
+    navigation: usize,
+    rows: Rows,
+    columns: &'static [&'static str],
 }
 
-impl Plan {
-    fn of<E: Entity>(model: QueryModel) -> Self {
-        Plan {
-            steps: vec![Step {
-                model,
-                columns: E::COLUMNS,
-                link: None,
-            }],
-        }
-    }
-
-    /// Adds the entities of `related` whose `key` equals the `parent_key` of the first step.
-    /// Its steps stay together, as [`Included::read`] expects.
-    fn relate(&self, related: Plan, parent_key: Node, key: Node, single: bool) -> Self {
-        let mut plan = self.clone();
-        let first = plan.steps.len();
-        plan.steps.extend(related.steps.into_iter().map(|mut step| {
-            if let Some(link) = &mut step.link {
-                link.parent += first;
-            }
-            step
-        }));
-        plan.steps[first].link = Some(Link {
-            parent: 0,
-            parent_key,
-            key,
-            single,
-        });
-        plan
-    }
-
-    /// The columns to read in `step`: those of the entity, then its keys for the relations
-    /// that belong to it, and last its own key.
-    fn projection(&self, step: usize) -> Vec<Node> {
-        let columns = self.steps[step].columns.iter().map(|name| Node::column(name));
-        let keys = self.relations(step).map(|(_, link)| link.parent_key.clone());
-        let own = self.steps[step].link.iter().map(|link| link.key.clone());
-        columns.chain(keys).chain(own).collect()
-    }
-
-    /// The relations that belong to `parent`, with their steps.
-    fn relations(&self, parent: usize) -> impl Iterator<Item = (usize, &Link)> {
-        let links = self.steps.iter().enumerate().filter_map(|(step, found)| Some((step, found.link.as_ref()?)));
-        links.filter(move |(_, link)| link.parent == parent)
-    }
-
-    fn entities_sql<D: Dialect + ?Sized>(&self, dialect: &D) -> SqlQuery {
-        let mut model = self.steps[0].model.clone();
-        model.projection = Some(self.projection(0));
-        dialect.translate(Statement::Select(&model))
-    }
-
-    /// The query of the rows in `step` whose key is one of `keys`.
-    fn related_sql<D: Dialect + ?Sized>(&self, dialect: &D, step: usize, keys: &[Value]) -> SqlQuery {
-        let Step { model, link, .. } = &self.steps[step];
-        let link = link.as_ref().expect("only the first step has no key");
-        sql::rows_of_keys(dialect, model, &self.projection(step), &link.key, keys)
-    }
-
-    /// Whether a context tracks the entities: `as_no_tracking` on one of the queries holds for
-    /// all of them.
-    #[cfg(feature = "dbctx")]
-    fn is_tracked(&self) -> bool {
-        !self.steps.iter().any(|step| step.model.no_tracking)
-    }
-
-    fn load<X: Executor + ?Sized>(&self, executor: &X) -> Result<Loaded, QueryError> {
-        let mut loader = Loader::new(self);
-        while let Some(query) = loader.next_query(executor.dialect()) {
-            loader.receive(executor.fetch(&query)?);
-        }
-        Ok(loader.finish())
-    }
-
-    async fn load_async<X: AsyncExecutor + Copy>(&self, executor: X) -> Result<Loaded, QueryError> {
-        let mut loader = Loader::new(self);
-        while let Some(query) = loader.next_query(executor.dialect()) {
-            loader.receive(executor.fetch(query).await?);
-        }
-        Ok(loader.finish())
-    }
-}
-
-/// The rows a [`Plan`] read, by step.
-#[doc(hidden)]
-#[derive(Debug, Default)]
-pub struct Loaded {
-    steps: Vec<LoadedStep>,
-}
-
-#[derive(Debug, Default)]
-struct LoadedStep {
-    /// The columns of every row.
-    rows: Vec<Vec<Value>>,
-    /// How many entities are still to be read from each row: every order of a user reads the
-    /// user of its own, so that entities need not be `Clone`.
-    uses: Vec<usize>,
-    /// The rows of each key.
-    groups: HashMap<ValueKey, Vec<usize>>,
-    /// The key of every row in the step the rows relate to.
-    parent_keys: Vec<ValueKey>,
-}
-
-impl Loaded {
-    /// The rows of `step` that relate to the row `parent` of the step they belong to.
-    fn related(&self, step: usize, parent: usize) -> Vec<usize> {
-        let step = &self.steps[step];
-        step.groups.get(&step.parent_keys[parent]).cloned().unwrap_or_default()
-    }
-
-    /// The columns of a row for one more entity: the last one gets the values themselves.
-    fn take(&mut self, step: usize, row: usize) -> Vec<Value> {
-        let step = &mut self.steps[step];
-        step.uses[row] -= 1;
-        if step.uses[row] == 0 { std::mem::take(&mut step.rows[row]) } else { step.rows[row].clone() }
-    }
-
-    fn read_all<R: Included>(mut self) -> Result<Vec<R>, QueryError> {
-        (0..self.steps[0].rows.len()).map(|row| R::read(&mut self, 0, row)).collect()
-    }
-}
-
-/// Runs the queries of a plan one after the other: `next_query` and `receive` take turns.
-struct Loader<'p> {
-    plan: &'p Plan,
+/// Runs the queries of an include one after the other: `next_query` and `receive` take turns.
+struct Loader<'i> {
+    /// The query of the entities, until it runs.
+    entities: Option<&'i QueryModel>,
+    steps: &'i [Step],
+    /// For the entities of each step, the step whose rows have their columns, and where these begin.
+    places: Vec<(usize, usize)>,
     loaded: Loaded,
-    /// The step being read, or `None` before the first query.
-    step: Option<usize>,
+    /// The step being read.
+    step: usize,
     /// The keys of the step that are still to be looked up.
-    pending: std::vec::IntoIter<Value>,
+    pending: std::vec::IntoIter<Vec<Value>>,
 }
 
-impl<'p> Loader<'p> {
-    fn new(plan: &'p Plan) -> Self {
+impl<'i> Loader<'i> {
+    fn new(entities: &'i QueryModel, steps: &'i [Step]) -> Self {
+        let related = steps.iter().map(|step| LoadedStep {
+            parent: Some((step.parent, step.navigation)),
+            is_within: matches!(step.rows, Rows::Within(_)),
+            ..LoadedStep::default()
+        });
+        let mut places = vec![(0, 0)];
+        for (index, step) in (1..).zip(steps) {
+            places.push(match step.rows {
+                Rows::Query { .. } => (index, 0),
+                Rows::Within(offset) => (places[step.parent].0, places[step.parent].1 + offset),
+            });
+        }
         Loader {
-            plan,
+            entities: Some(entities),
+            steps,
+            places,
             loaded: Loaded {
-                steps: plan.steps.iter().map(|_| LoadedStep::default()).collect(),
+                steps: std::iter::once(LoadedStep::default()).chain(related).collect(),
             },
-            step: None,
+            step: 0,
             pending: Vec::new().into_iter(),
         }
     }
 
     /// The next query to run, or `None` when every row is there.
     fn next_query<D: Dialect + ?Sized>(&mut self, dialect: &D) -> Option<SqlQuery> {
-        let Some(mut step) = self.step else {
-            self.step = Some(0);
-            return Some(self.plan.entities_sql(dialect));
-        };
+        if let Some(entities) = self.entities.take() {
+            return Some(dialect.translate(Statement::Select(&entities.with_required())));
+        }
         loop {
-            let keys: Vec<Value> = self.pending.by_ref().take(KEYS_PER_QUERY).collect();
-            if !keys.is_empty() {
-                return Some(self.plan.related_sql(dialect, step, &keys));
+            if let Some(step) = self.step.checked_sub(1).map(|step| &self.steps[step])
+                && let Rows::Query { link, model } = &step.rows
+            {
+                let count = (KEYS_PER_QUERY / link.related.len()).max(1);
+                let keys: Vec<Vec<Value>> = self.pending.by_ref().take(count).collect();
+                if !keys.is_empty() {
+                    return Some(sql::rows_of_keys(dialect, model, step.columns, link.related, &keys));
+                }
             }
             // The step is complete, and so are the rows that the next one relates to.
-            step += 1;
-            self.step = Some(step);
-            self.pending = distinct(&self.loaded.steps.get(step)?.parent_keys).into_iter();
+            self.step += 1;
+            self.pending = distinct(&self.loaded.steps.get(self.step)?.parent_keys).into_iter();
         }
     }
 
     /// Takes the rows of the query that `next_query` returned.
     fn receive(&mut self, rows: Vec<Vec<Value>>) {
-        let step = self.step.expect("next_query returned a query");
-        let Step { columns, link, .. } = &self.plan.steps[step];
-        let relations: Vec<usize> = self.plan.relations(step).map(|(relation, _)| relation).collect();
-        for mut row in rows {
-            let mut keys = row.split_off(columns.len().min(row.len())).into_iter();
-            let mut next_key = || ValueKey(keys.next().unwrap_or(Value::Null));
-            let parent_keys: Vec<ValueKey> = relations.iter().map(|_| next_key()).collect();
-            let loaded = &mut self.loaded.steps[step];
+        let link = self.step.checked_sub(1).and_then(|step| self.link(step));
+        // The steps that find their rows by a key in these ones, and where the key's entity begins.
+        let is_child = |step: &usize| self.places[self.steps[*step].parent].0 == self.step;
+        let child = |step: usize| Some((step + 1, self.link(step)?, self.places[self.steps[step].parent].1));
+        let children: Vec<(usize, Link, usize)> = (0..self.steps.len()).filter(is_child).filter_map(child).collect();
+        for row in rows {
+            let loaded = &mut self.loaded.steps[self.step];
             if let Some(link) = link {
-                let group = loaded.groups.entry(next_key()).or_default();
+                let group = loaded.groups.entry(key_of(&row, 0, link.related)).or_default();
                 if link.single && !group.is_empty() {
                     continue;
                 }
                 group.push(loaded.rows.len());
             }
-            loaded.rows.push(row);
-            for (relation, key) in relations.iter().zip(parent_keys) {
-                self.loaded.steps[*relation].parent_keys.push(key);
+            for (child, link, first) in &children {
+                self.loaded.steps[*child].parent_keys.push(key_of(&row, *first, link.entity));
             }
+            self.loaded.steps[self.step].rows.push(row);
         }
     }
 
-    fn finish(mut self) -> Loaded {
-        for (index, step) in self.plan.steps.iter().enumerate() {
-            let mut uses = vec![0; self.loaded.steps[index].rows.len()];
-            match &step.link {
-                None => uses.fill(1),
-                Some(link) => {
-                    let loaded = &self.loaded.steps[index];
-                    for (key, count) in loaded.parent_keys.iter().zip(&self.loaded.steps[link.parent].uses) {
-                        loaded.groups.get(key).into_iter().flatten().for_each(|row| uses[*row] += count);
-                    }
-                }
-            }
-            self.loaded.steps[index].uses = uses;
+    /// How the step at `index` of the include finds its rows, unless other ones have them.
+    fn link(&self, index: usize) -> Option<Link> {
+        match &self.steps[index].rows {
+            Rows::Query { link, .. } => Some(*link),
+            Rows::Within(_) => None,
         }
-        self.loaded
+    }
+
+    /// Reads the entities with the related ones.
+    fn finish<E: Entity + FromRow>(mut self) -> Result<Vec<E>, QueryError> {
+        let steps = &mut self.loaded.steps;
+        steps[0].uses = vec![1; steps[0].rows.len()];
+        for index in 1..steps.len() {
+            let (before, rest) = steps.split_at_mut(index);
+            let step = &mut rest[0];
+            let parent = &before[self.steps[index - 1].parent];
+            if step.is_within {
+                step.uses = parent.uses.clone();
+                continue;
+            }
+            step.uses = vec![0; step.rows.len()];
+            for (key, count) in step.parent_keys.iter().zip(&parent.uses) {
+                step.groups.get(key).into_iter().flatten().for_each(|row| step.uses[*row] += count);
+            }
+        }
+        (0..self.loaded.steps[0].rows.len()).map(|row| self.loaded.read(0, row)).collect()
     }
 }
 
-/// The keys to look up: each once, and none for a row whose key is `NULL`.
-fn distinct(keys: &[ValueKey]) -> Vec<Value> {
+/// The values of the columns at `positions` of the entity whose columns begin at `first`. A row that
+/// lacks one fails when it is read.
+fn key_of(row: &[Value], first: usize, positions: &[usize]) -> RowKey {
+    positions.iter().map(|&position| ValueKey(row.get(first + position).cloned().unwrap_or(Value::Null))).collect()
+}
+
+/// The keys to look up: each once, and none that is `NULL` in a column.
+fn distinct(keys: &[RowKey]) -> Vec<Vec<Value>> {
     let mut seen = HashSet::new();
-    keys.iter().filter(|key| key.0 != Value::Null && seen.insert(*key)).map(|key| key.0.clone()).collect()
+    let known = keys.iter().filter(|key| key.iter().all(|value| value.0 != Value::Null));
+    known.filter(|&key| seen.insert(key)).map(|key| key.iter().map(|value| value.0.clone()).collect()).collect()
 }
 
-/// What an include returns for one entity: the entity, or a tuple of the entity and what each
-/// include loads, such as `(User, Vec<Order>)`. An include of an include nests them, as in
-/// `(User, Vec<(Order, Vec<Line>)>)`.
-pub trait Included: Sized {
-    /// The entity that the others relate to.
-    type Entity: Entity;
-
-    /// How many steps of a [`Plan`] it reads.
-    #[doc(hidden)]
-    const STEPS: usize;
-
-    /// Reads the entity from a row of `step`, and its relations from the steps after it.
-    #[doc(hidden)]
-    fn read(loaded: &mut Loaded, step: usize, row: usize) -> Result<Self, QueryError>;
-
-    /// Adds the values of every entity to `out`, for a context that tracks them.
-    #[doc(hidden)]
-    fn record(&self, out: &mut Vec<Snapshot>);
-}
-
-impl<E: Entity + FromRow> Included for E {
-    type Entity = E;
-
-    const STEPS: usize = 1;
-
-    fn read(loaded: &mut Loaded, step: usize, row: usize) -> Result<Self, QueryError> {
-        E::from_row(&mut RowReader::new(loaded.take(step, row)))
-    }
-
-    fn record(&self, out: &mut Vec<Snapshot>) {
-        self.snapshots(out);
-    }
-}
-
-/// What one include adds to an entity: a `Vec` from `include_many` or an `Option` from
-/// `include_one`.
-pub trait Relation: Sized {
-    #[doc(hidden)]
-    const STEPS: usize;
-
-    /// Reads the rows of `step` that relate to the row `parent`.
-    #[doc(hidden)]
-    fn read(loaded: &mut Loaded, step: usize, parent: usize) -> Result<Self, QueryError>;
-
-    #[doc(hidden)]
-    fn record(&self, out: &mut Vec<Snapshot>);
-}
-
-impl<T: Included> Relation for Vec<T> {
-    const STEPS: usize = T::STEPS;
-
-    fn read(loaded: &mut Loaded, step: usize, parent: usize) -> Result<Self, QueryError> {
-        loaded.related(step, parent).into_iter().map(|row| T::read(loaded, step, row)).collect()
-    }
-
-    fn record(&self, out: &mut Vec<Snapshot>) {
-        self.iter().for_each(|related| related.record(out));
-    }
-}
-
-impl<T: Included> Relation for Option<T> {
-    const STEPS: usize = T::STEPS;
-
-    fn read(loaded: &mut Loaded, step: usize, parent: usize) -> Result<Self, QueryError> {
-        loaded.related(step, parent).first().map(|row| T::read(loaded, step, *row)).transpose()
-    }
-
-    fn record(&self, out: &mut Vec<Snapshot>) {
-        self.iter().for_each(|related| related.record(out));
-    }
-}
-
-/// An entity and its relations with one more relation, for an include after another one: the
-/// tuple gets one more element.
-pub trait AndIncluded<T> {
-    /// The longer tuple.
-    type Output;
-}
-
-macro_rules! impl_included {
-    ($($relation:ident $index:tt),+) => {
-        impl<P: Entity + FromRow, $($relation: Relation),+> Included for (P, $($relation),+) {
-            type Entity = P;
-
-            const STEPS: usize = 1 $(+ $relation::STEPS)+;
-
-            fn read(loaded: &mut Loaded, step: usize, row: usize) -> Result<Self, QueryError> {
-                let entity = P::from_row(&mut RowReader::new(loaded.take(step, row)))?;
-                let mut next = step + 1;
-                // The step of each relation comes after the steps of those before it.
-                let mut steps = |count| {
-                    let first = next;
-                    next += count;
-                    first
-                };
-                Ok((entity, $($relation::read(loaded, steps($relation::STEPS), row)?),+))
-            }
-
-            fn record(&self, out: &mut Vec<Snapshot>) {
-                self.0.snapshots(out);
-                $(self.$index.record(out);)+
-            }
-        }
-    };
-}
-
-impl_included!(R1 1);
-impl_included!(R1 1, R2 2);
-impl_included!(R1 1, R2 2, R3 3);
-impl_included!(R1 1, R2 2, R3 3, R4 4);
-impl_included!(R1 1, R2 2, R3 3, R4 4, R5 5);
-impl_included!(R1 1, R2 2, R3 3, R4 4, R5 5, R6 6);
-impl_included!(R1 1, R2 2, R3 3, R4 4, R5 5, R6 6, R7 7);
-impl_included!(R1 1, R2 2, R3 3, R4 4, R5 5, R6 6, R7 7, R8 8);
-
-macro_rules! impl_and_included {
-    ($($relation:ident),+) => {
-        impl<P, $($relation,)+ T> AndIncluded<T> for (P, $($relation),+) {
-            type Output = (P, $($relation,)+ T);
-        }
-    };
-}
-
-impl_and_included!(R1);
-impl_and_included!(R1, R2);
-impl_and_included!(R1, R2, R3);
-impl_and_included!(R1, R2, R3, R4);
-impl_and_included!(R1, R2, R3, R4, R5);
-impl_and_included!(R1, R2, R3, R4, R5, R6);
-impl_and_included!(R1, R2, R3, R4, R5, R6, R7);
-
-/// The entities an include loads: a query of them, or an include of its own, like
-/// `ThenInclude`.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is not a query of entities that can be included",
-    label = "expected a query of whole entities, or an include",
-    note = "`include_many` and `include_one` load whole entities: leave out `select` and joins"
-)]
-pub trait Related {
-    /// What it returns for one related entity.
-    type Row: Included;
-
-    #[doc(hidden)]
-    fn into_plan(self) -> Plan;
-}
-
-impl<E: Entity + FromRow, O, S> Related for Queryable<E, E, O, S> {
-    type Row = E;
-
-    fn into_plan(self) -> Plan {
-        Plan::of::<E>(self.into_model())
-    }
-}
-
-impl<E: Entity + FromRow, O, S> Related for &Queryable<E, E, O, S> {
-    type Row = E;
-
-    fn into_plan(self) -> Plan {
-        Plan::of::<E>(self.into_model())
-    }
-}
-
-impl<R: Included, S> Related for Include<R, S> {
-    type Row = R;
-
-    fn into_plan(self) -> Plan {
-        self.plan
-    }
-}
-
-impl<R: Included, S> Related for &Include<R, S> {
-    type Row = R;
-
-    fn into_plan(self) -> Plan {
-        self.plan.clone()
-    }
-}
-
-/// The columns of the entity that `R` starts with, as a query closure receives them.
-type ColumnsOf<R> = <<R as Included>::Entity as Entity>::Columns;
-
-fn key_of<R: Included, K>(key: impl FnOnce(&ColumnsOf<R>) -> Expr<K>) -> Node {
-    key(&<R::Entity as Entity>::columns()).into_node()
-}
-
-/// A query of entities with their related entities, from `include_many` and `include_one`,
-/// like an `IQueryable` with `Include` and `AsSplitQuery()`. It returns rows of type `R`: a
-/// tuple of the entity and what each include loads. Filter, order and page the entities before
-/// the first include, and run it with `to_list`, `first` and the other operators below.
+/// A query of entities with their related entities, from `include`, like an `IIncludableQueryable`
+/// with `AsSplitQuery()`: it returns the entities of type `E` with the navigations filled that it
+/// includes. Filter, order and page the entities before or after `include`, and run it with
+/// `to_list`, `first` and the other operators below.
+///
+/// `N` is the entity that the last `include` or `then_include` loads, for the next `then_include`.
 ///
 /// ```ignore
-/// let include = query!(db.order.where_(|o| o.total > 5.0).include_one(&db.user, |o| o.user_id, |u| u.id));
-/// let orders: Vec<(Order, Option<User>)> = include.to_list_async().await?;
+/// let blogs: Vec<Blog> = query!(db.blog.include(|b| b.posts).then_include(|p| p.author).where_(|b| b.id < 9)).to_list_async().await?;
+/// println!("{}", blogs[0].posts[0].title);
 /// ```
-pub struct Include<R, S = ()> {
-    plan: Plan,
-    source: S,
-    _marker: PhantomData<fn() -> R>,
+pub struct Include<E, N = (), O = Unordered, S = ()> {
+    query: Queryable<E, E, O, S>,
+    steps: Vec<Step>,
+    /// The step of `N`.
+    last: usize,
+    _marker: PhantomData<fn() -> N>,
 }
 
-impl<P: Entity + FromRow, O, S: Clone> Queryable<P, P, O, S> {
-    /// Loads every entity of the query with the entities of `related` whose `related_key`
-    /// equals its `key`, like `Include(u => u.Orders)` with `AsSplitQuery()`: one query reads
-    /// the entities, and another one the related rows of all of them. They come back as
-    /// `(User, Vec<Order>)`.
+impl<E: Entity + FromRow, O, S: Clone> Queryable<E, E, O, S> {
+    /// Loads a navigation of every entity too, like `Include(b => b.Posts)` with `AsSplitQuery()`:
+    /// one query reads the entities, and another one the related rows of all of them. The field of
+    /// the navigation says whether they are several: a `Vec<Post>` gets all of them, an
+    /// `Option<Blog>` the one that there is. The navigations that no query includes stay empty, but
+    /// one that is a `Blog` without `Option` is always there: every query of the entity joins it.
     ///
-    /// `related` may filter, order and page the rows, like a filtered include: `skip` and `take`
-    /// count the rows of each entity on their own. It may also be an include, like
-    /// `ThenInclude`. Call `include_many` or `include_one` again for another relation of the same
-    /// entity: the tuple gets one more element.
-    ///
-    /// ```ignore
-    /// let users: Vec<(User, Vec<Order>)> = query!(db.user.include_many(db.order.order_by_descending(|o| o.total).take(3), |u| u.id, |o| o.user_id)).to_list()?;
-    /// let users: Vec<(User, Vec<(Order, Vec<Line>)>)> =
-    ///     query!(db.user.include_many(db.order.include_many(&db.line, |o| o.id, |l| l.order_id), |u| u.id, |o| o.user_id)).to_list()?;
-    /// ```
-    pub fn include_many<Q, K, PK, RK>(&self, related: Q, key: PK, related_key: RK) -> Include<(P, Vec<Q::Row>), S>
-    where
-        Q: Related,
-        PK: FnOnce(&P::Columns) -> Expr<K>,
-        RK: FnOnce(&ColumnsOf<Q::Row>) -> Expr<K>,
-    {
-        let plan = Plan::of::<P>(self.model().clone());
-        Include::new(plan.relate(related.into_plan(), key(&P::columns()).into_node(), key_of::<Q::Row, K>(related_key), false), self.source().clone())
-    }
-
-    /// Loads every entity of the query with the first entity of `related` whose `related_key`
-    /// equals its `key`, or `None`, like `Include(o => o.User)` with `AsSplitQuery()`. They come
-    /// back as `(Order, Option<User>)`. Wrap the key in `Some` when the other one is nullable,
-    /// as in `|e| e.manager_id, |m| Some(m.id)`.
+    /// The closure may filter, order and page the related rows, like a filtered include: `skip` and
+    /// `take` count those of each entity on their own. Call `then_include` for a navigation of the
+    /// related entities, and `include` again for another one of the entity itself.
     ///
     /// ```ignore
-    /// let orders: Vec<(Order, Option<User>)> = query!(db.order.include_one(&db.user, |o| o.user_id, |u| u.id)).to_list()?;
-    /// let orders: Vec<(Order, Option<User>, Vec<Line>)> =
-    ///     query!(db.order.include_one(&db.user, |o| o.user_id, |u| u.id).include_many(&db.line, |o| o.id, |l| l.order_id)).to_list()?;
+    /// let blogs = query!(db.blog.include(|b| b.posts)).to_list()?;
+    /// let blogs = query!(db.blog.include(|b| b.posts.where_(|p| p.stars > 3).order_by_descending(|p| p.stars).take(5))).to_list()?;
+    /// let posts = query!(db.post.include(|p| p.blog).include(|p| p.tags)).to_list()?;
+    /// let blogs = query!(db.blog.include(|b| b.posts).then_include(|p| p.author)).to_list()?;
     /// ```
-    pub fn include_one<Q, K, PK, RK>(&self, related: Q, key: PK, related_key: RK) -> Include<(P, Option<Q::Row>), S>
+    #[track_caller]
+    pub fn include<I, F>(&self, navigation: F) -> Include<E, I::Entity, O, S>
     where
-        Q: Related,
-        PK: FnOnce(&P::Columns) -> Expr<K>,
-        RK: FnOnce(&ColumnsOf<Q::Row>) -> Expr<K>,
+        I: IncludedNavigation,
+        F: FnOnce(&E::Columns) -> I,
     {
-        let plan = Plan::of::<P>(self.model().clone());
-        Include::new(plan.relate(related.into_plan(), key(&P::columns()).into_node(), key_of::<Q::Row, K>(related_key), true), self.source().clone())
+        Include::<E, (), O, S>::of(self.clone(), Vec::new()).include(navigation)
     }
 }
 
-impl<R, S> Include<R, S> {
-    fn new(plan: Plan, source: S) -> Self {
+impl<E, O, S> Include<E, (), O, S> {
+    fn of(query: Queryable<E, E, O, S>, steps: Vec<Step>) -> Self {
         Include {
-            plan,
-            source,
+            query,
+            steps,
+            last: 0,
             _marker: PhantomData,
         }
     }
+}
 
+impl<E, N, O, S: Clone> Clone for Include<E, N, O, S> {
+    fn clone(&self) -> Self {
+        Include {
+            query: self.query.clone(),
+            steps: self.steps.clone(),
+            last: self.last,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<E, N, O, S> fmt::Debug for Include<E, N, O, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Include").field("query", &self.query).field("steps", &self.steps).finish_non_exhaustive()
+    }
+}
+
+impl<E, N, O, S> Include<E, N, O, S> {
     /// The source the include runs on: `()` for one that is not bound to a database.
     ///
     /// ```ignore
     /// let source = include.source();
     /// ```
     pub fn source(&self) -> &S {
-        &self.source
+        self.query.source()
+    }
+}
+
+impl<E: Entity + FromRow, N, O, S: Clone> Include<E, N, O, S> {
+    /// The include with another query of the entities.
+    fn with<O2>(&self, query: Queryable<E, E, O2, S>) -> Include<E, (), O2, S> {
+        Include::of(query, self.steps.clone())
     }
 
-    /// The first query, which reads the entities and their keys, like `ToQueryString()` of a
-    /// split query. The queries of the related rows depend on the keys it returns.
+    /// Adds a navigation of the entities of the step `parent`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the navigation is there already with another condition, order or page.
+    #[track_caller]
+    fn add<T: Entity>(&self, parent: usize, related: Related) -> Include<E, T, O, S> {
+        let context = self.query.model_ref().relations.first().map(|relations| relations.filters.clone()).unwrap_or_default();
+        let of_context = |mut model: QueryModel| {
+            model.filter_as(&context);
+            context.share_with(&mut model);
+            Box::new(model)
+        };
+        let Related { navigation, rows } = related;
+        let rows = match rows {
+            Rows::Query { link, model } => Rows::Query { link, model: of_context(*model) },
+            within => within,
+        };
+
+        let mut steps = self.steps.clone();
+        let known = steps.iter().position(|step| step.parent == parent && step.navigation == navigation);
+        let last = match known {
+            Some(index) => {
+                if let (Rows::Query { model: known, .. }, Rows::Query { model, .. }) = (&mut steps[index].rows, rows) {
+                    let whole = of_context(T::query().model().clone());
+                    if *known == whole {
+                        *known = model;
+                    } else {
+                        assert!(
+                            model == whole || model == *known,
+                            "a navigation is included twice with different conditions, orders or pages: give them to one of the two, and leave the other as in `include(|b| b.posts)`"
+                        );
+                    }
+                }
+                index + 1
+            }
+            None => {
+                steps.push(Step {
+                    parent,
+                    navigation,
+                    rows,
+                    columns: T::COLUMNS,
+                });
+                steps.len()
+            }
+        };
+        Include {
+            query: self.query.clone(),
+            steps,
+            last,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Loads another navigation of every entity too, like a second `Include(b => b.Tags)`. See
+    /// [`Queryable::include`].
+    ///
+    /// The same navigation may be included again, to call `then_include` for another navigation of
+    /// the related entities. It is loaded once.
+    ///
+    /// ```ignore
+    /// let blogs = query!(db.blog.include(|b| b.posts).include(|b| b.tags)).to_list()?;
+    /// let blogs = query!(db.blog.include(|b| b.posts).then_include(|p| p.author).include(|b| b.posts).then_include(|p| p.tags)).to_list()?;
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when the same navigation is included twice with different conditions, orders or pages,
+    /// as it fails in Entity Framework.
+    #[track_caller]
+    pub fn include<I, F>(&self, navigation: F) -> Include<E, I::Entity, O, S>
+    where
+        I: IncludedNavigation,
+        F: FnOnce(&E::Columns) -> I,
+    {
+        self.add(0, navigation(&E::columns()).into_related())
+    }
+
+    /// Loads a navigation of the entities that the `include` or `then_include` before it loads, like
+    /// `ThenInclude(p => p.Author)`.
+    ///
+    /// ```ignore
+    /// let blogs = query!(db.blog.include(|b| b.posts).then_include(|p| p.comments).then_include(|c| c.author)).to_list()?;
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`include`](Self::include) does.
+    #[track_caller]
+    pub fn then_include<I, F>(&self, navigation: F) -> Include<E, I::Entity, O, S>
+    where
+        N: Entity,
+        I: IncludedNavigation,
+        F: FnOnce(&N::Columns) -> I,
+    {
+        self.add(self.last, navigation(&N::columns()).into_related())
+    }
+
+    /// Keeps the entities that satisfy `predicate`, like `Where` after `Include`. To filter the
+    /// related entities, call `where_` in the closure of `include`.
+    ///
+    /// ```ignore
+    /// let blog = query!(db.blog.include(|b| b.posts).where_(|b| b.id == 7)).first_or_default_async().await?;
+    /// ```
+    #[track_caller]
+    pub fn where_<F>(&self, predicate: F) -> Include<E, (), Unordered, S>
+    where
+        F: FnOnce(&E::Columns) -> Expr<bool>,
+    {
+        self.with(self.query.where_(predicate))
+    }
+
+    /// Sorts the entities by `key_selector`, ascending, replacing any earlier ordering.
+    ///
+    /// ```ignore
+    /// let blogs = query!(db.blog.include(|b| b.posts).order_by(|b| b.name)).to_list()?;
+    /// ```
+    #[track_caller]
+    pub fn order_by<K, F>(&self, key_selector: F) -> Include<E, (), Ordered, S>
+    where
+        F: FnOnce(&E::Columns) -> Expr<K>,
+    {
+        self.with(self.query.order_by(key_selector))
+    }
+
+    /// Sorts the entities by `key_selector`, descending, replacing any earlier ordering.
+    ///
+    /// ```ignore
+    /// let blogs = query!(db.blog.include(|b| b.posts).order_by_descending(|b| b.id)).to_list()?;
+    /// ```
+    #[track_caller]
+    pub fn order_by_descending<K, F>(&self, key_selector: F) -> Include<E, (), Ordered, S>
+    where
+        F: FnOnce(&E::Columns) -> Expr<K>,
+    {
+        self.with(self.query.order_by_descending(key_selector))
+    }
+
+    /// Skips the first `count` entities.
+    ///
+    /// ```ignore
+    /// let page = query!(db.blog.include(|b| b.posts).order_by(|b| b.id).skip(20).take(10)).to_list()?;
+    /// ```
+    pub fn skip(&self, count: u64) -> Include<E, (), Unordered, S> {
+        self.with(self.query.skip(count))
+    }
+
+    /// Returns at most `count` entities, each with all its related ones.
+    ///
+    /// ```ignore
+    /// let page = query!(db.blog.include(|b| b.posts).order_by(|b| b.id).take(10)).to_list()?;
+    /// ```
+    pub fn take(&self, count: u64) -> Include<E, (), Unordered, S> {
+        self.with(self.query.take(count))
+    }
+
+    /// Returns `selector`'s columns instead of the entities. It loads no related entities, as
+    /// `Select` ignores an `Include` in Entity Framework.
+    ///
+    /// ```ignore
+    /// let names = query!(db.blog.include(|b| b.posts).select(|b| b.name)).to_list()?;
+    /// ```
+    #[track_caller]
+    pub fn select<P, F>(&self, selector: F) -> Queryable<E, P::Output, O, S>
+    where
+        P: Projection,
+        F: FnOnce(&E::Columns) -> P,
+    {
+        self.query.select(selector)
+    }
+
+    /// The number of entities, without loading any.
+    ///
+    /// ```ignore
+    /// let blogs = query!(db.blog.include(|b| b.posts).where_(|b| b.id > 7));
+    /// let (count, page) = (blogs.count().execute()?, blogs.take(10).to_list()?);
+    /// ```
+    pub fn count(&self) -> Scalar<usize, S> {
+        self.query.count()
+    }
+
+    /// Whether there is an entity, without loading any.
+    ///
+    /// ```ignore
+    /// let found = query!(db.blog.include(|b| b.posts).where_(|b| b.id > 7)).any().execute()?;
+    /// ```
+    pub fn any(&self) -> Scalar<bool, S> {
+        self.query.any()
+    }
+
+    /// The first query, which reads the entities, like `ToQueryString()` of a split query. The
+    /// queries of the related rows depend on the keys it returns.
     ///
     /// ```ignore
     /// let sql = include.to_sql(&Sqlite);
     /// ```
     pub fn to_sql<D: Dialect + ?Sized>(&self, dialect: &D) -> SqlQuery {
-        self.plan.entities_sql(dialect)
+        self.query.to_sql(dialect)
     }
-}
 
-impl<R, S: Clone> Clone for Include<R, S> {
-    fn clone(&self) -> Self {
-        Self::new(self.plan.clone(), self.source.clone())
-    }
-}
-
-impl<R, S> fmt::Debug for Include<R, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Include").field("plan", &self.plan).finish_non_exhaustive()
-    }
-}
-
-impl<R: Included, S: Clone> Include<R, S> {
-    /// Loads one more collection for every entity, like another `Include(b => b.Tags)`: the
-    /// rows get one more element. See [`Queryable::include_many`].
+    /// The same include, with a context leaving the entities it returns and their related entities
+    /// untracked, like `AsNoTracking()`.
     ///
     /// ```ignore
-    /// let blogs: Vec<(Blog, Vec<Post>, Vec<Tag>)> =
-    ///     query!(db.blog.include_many(&db.post, |b| b.id, |p| p.blog_id).include_many(&db.tag, |b| b.id, |t| t.blog_id)).to_list()?;
-    /// ```
-    pub fn include_many<Q, K, PK, RK>(&self, related: Q, key: PK, related_key: RK) -> Include<R::Output, S>
-    where
-        Q: Related,
-        R: AndIncluded<Vec<Q::Row>>,
-        PK: FnOnce(&ColumnsOf<R>) -> Expr<K>,
-        RK: FnOnce(&ColumnsOf<Q::Row>) -> Expr<K>,
-    {
-        Include::new(self.plan.relate(related.into_plan(), key_of::<R, K>(key), key_of::<Q::Row, K>(related_key), false), self.source.clone())
-    }
-
-    /// Loads one more reference for every entity, like another `Include(p => p.Author)`: the
-    /// rows get one more element. See [`Queryable::include_one`].
-    ///
-    /// ```ignore
-    /// let posts: Vec<(Post, Option<Blog>, Option<Author>)> =
-    ///     query!(db.post.include_one(&db.blog, |p| p.blog_id, |b| b.id).include_one(&db.author, |p| p.author_id, |a| a.id)).to_list()?;
-    /// ```
-    pub fn include_one<Q, K, PK, RK>(&self, related: Q, key: PK, related_key: RK) -> Include<R::Output, S>
-    where
-        Q: Related,
-        R: AndIncluded<Option<Q::Row>>,
-        PK: FnOnce(&ColumnsOf<R>) -> Expr<K>,
-        RK: FnOnce(&ColumnsOf<Q::Row>) -> Expr<K>,
-    {
-        Include::new(self.plan.relate(related.into_plan(), key_of::<R, K>(key), key_of::<Q::Row, K>(related_key), true), self.source.clone())
-    }
-
-    /// The same include, with a context leaving the entities it returns untracked, like
-    /// `AsNoTracking()`. On one of its queries, `as_no_tracking` does the same.
-    ///
-    /// ```ignore
-    /// let users = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id)).as_no_tracking().to_list()?;
+    /// let blogs = query!(db.blog.include(|b| b.posts)).as_no_tracking().to_list()?;
     /// ```
     pub fn as_no_tracking(&self) -> Self {
-        let mut include = self.clone();
-        include.plan.steps[0].model.no_tracking = true;
-        include
+        Include {
+            query: self.query.as_no_tracking(),
+            ..self.clone()
+        }
     }
 
     /// The same include without the query filters of its tables, like `IgnoreQueryFilters()`: of the
-    /// entities and of everything that is included so far. See [`Queryable::ignore_query_filters`].
+    /// entities and of everything that it loads. See [`Queryable::ignore_query_filters`].
     ///
     /// ```ignore
-    /// let users = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id)).ignore_query_filters().to_list()?;
+    /// let blogs = query!(db.blog.include(|b| b.posts)).ignore_query_filters().to_list()?;
     /// ```
     pub fn ignore_query_filters(&self) -> Self {
         self.without_filters(&|_| true)
@@ -600,101 +473,168 @@ impl<R: Included, S: Clone> Include<R, S> {
     /// See [`Queryable::ignore_query_filters_named`].
     ///
     /// ```ignore
-    /// let users = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id));
-    /// let with_deleted = users.ignore_query_filters_named(["SoftDeletion"]).to_list()?;
+    /// let blogs = query!(db.blog.include(|b| b.posts));
+    /// let with_deleted = blogs.ignore_query_filters_named(["SoftDeletion"]).to_list()?;
     /// ```
-    pub fn ignore_query_filters_named<N: AsRef<str>>(&self, names: impl IntoIterator<Item = N>) -> Self {
+    pub fn ignore_query_filters_named<T: AsRef<str>>(&self, names: impl IntoIterator<Item = T>) -> Self {
         self.without_filters(&named(names))
     }
 
     fn without_filters(&self, is_ignored: &dyn Fn(&str) -> bool) -> Self {
         let mut include = self.clone();
-        include.plan.steps.iter_mut().for_each(|step| step.model.ignore_query_filters(is_ignored));
+        include.query.model_mut().ignore_query_filters(is_ignored);
+        for step in &mut include.steps {
+            if let Rows::Query { model, .. } = &mut step.rows {
+                model.ignore_query_filters(is_ignored);
+            }
+        }
         include
     }
 
-    /// The include with at most `count` entities, to be read as `one` says.
-    fn scalar<T>(&self, count: u64, one: fn(Vec<R>) -> Result<T, QueryError>) -> IncludeScalar<T, R, S> {
-        let mut include = self.clone();
-        let model = &mut include.plan.steps[0].model;
-        model.take = Some(model.take.map_or(count, |take| take.min(count)));
-        IncludeScalar { include, one }
+    /// The entity that `scalar` reads, with its related entities.
+    fn scalar<T>(&self, scalar: Scalar<T, S>, one: fn(Vec<E>) -> Result<T, QueryError>) -> IncludeScalar<T, E, S> {
+        let query = Queryable::from_parts(scalar.model().clone(), scalar.source().clone());
+        IncludeScalar { include: self.with(query), one }
     }
 
     /// The first entity with its related entities, like `First`. No entity is
     /// [`QueryError::NoElements`].
     ///
     /// ```ignore
-    /// let (user, orders) = query!(db.user.where_(|u| u.id == 1).include_many(&db.order, |u| u.id, |o| o.user_id)).first().execute()?;
+    /// let blog = query!(db.blog.include(|b| b.posts).where_(|b| b.id == 1)).first().execute()?;
     /// ```
-    pub fn first(&self) -> IncludeScalar<R, R, S> {
-        self.scalar(1, |rows| rows.into_iter().next().ok_or(QueryError::NoElements))
+    pub fn first(&self) -> IncludeScalar<E, E, S> {
+        self.scalar(self.query.first(), first)
     }
 
     /// The first entity with its related entities or `None`, like `FirstOrDefault`.
     ///
     /// ```ignore
-    /// let found = query!(db.user.where_(|u| u.id == 9).include_many(&db.order, |u| u.id, |o| o.user_id)).first_or_default().execute()?;
+    /// let found = query!(db.blog.include(|b| b.posts).where_(|b| b.id == 9)).first_or_default().execute()?;
     /// ```
-    pub fn first_or_default(&self) -> IncludeScalar<Option<R>, R, S> {
-        self.scalar(1, |rows| Ok(rows.into_iter().next()))
+    pub fn first_or_default(&self) -> IncludeScalar<Option<E>, E, S> {
+        self.scalar(self.query.first_or_default(), first_or_default)
     }
 
     /// The only entity with its related entities, like `Single`. No entity is
     /// [`QueryError::NoElements`] and a second one is [`QueryError::MoreThanOneElement`].
     ///
     /// ```ignore
-    /// let (user, orders) = query!(db.user.where_(|u| u.name == "Eve").include_many(&db.order, |u| u.id, |o| o.user_id)).single().execute()?;
+    /// let blog = query!(db.blog.include(|b| b.posts).where_(|b| b.name == "Rust")).single().execute()?;
     /// ```
-    pub fn single(&self) -> IncludeScalar<R, R, S> {
-        self.scalar(2, |rows| at_most_one(rows)?.ok_or(QueryError::NoElements))
+    pub fn single(&self) -> IncludeScalar<E, E, S> {
+        self.scalar(self.query.single(), |rows| at_most_one(rows)?.ok_or(QueryError::NoElements))
     }
 
     /// The only entity with its related entities or `None`, like `SingleOrDefault`. A second
     /// one is [`QueryError::MoreThanOneElement`].
     ///
     /// ```ignore
-    /// let found = query!(db.user.where_(|u| u.name == "Zoe").include_many(&db.order, |u| u.id, |o| o.user_id)).single_or_default().execute()?;
+    /// let found = query!(db.blog.include(|b| b.posts).where_(|b| b.name == "Zig")).single_or_default().execute()?;
     /// ```
-    pub fn single_or_default(&self) -> IncludeScalar<Option<R>, R, S> {
-        self.scalar(2, at_most_one)
+    pub fn single_or_default(&self) -> IncludeScalar<Option<E>, E, S> {
+        self.scalar(self.query.single_or_default(), at_most_one)
     }
 
     /// Runs the queries on `executor` and returns every entity with its related entities.
     ///
     /// ```ignore
-    /// let users = query!(User::query().include_many(Order::query(), |u| u.id, |o| o.user_id)).to_list_on(&connection)?;
+    /// let blogs = query!(Blog::query().include(|b| b.posts)).to_list_on(&connection)?;
     /// ```
-    pub fn to_list_on<X: Executor + ?Sized>(&self, executor: &X) -> Result<Vec<R>, QueryError> {
-        self.plan.load(executor)?.read_all()
+    pub fn to_list_on<X: Executor + ?Sized>(&self, executor: &X) -> Result<Vec<E>, QueryError> {
+        let mut loader = Loader::new(self.query.model_ref(), &self.steps);
+        while let Some(query) = loader.next_query(executor.dialect()) {
+            loader.receive(executor.fetch(&query)?);
+        }
+        loader.finish()
     }
 
     /// Runs the queries on `executor` asynchronously: a pool or a `SharedConnection`, since it
     /// is used several times.
     ///
     /// ```ignore
-    /// let users = query!(User::query().include_many(Order::query(), |u| u.id, |o| o.user_id)).to_list_on_async(&pool).await?;
+    /// let blogs = query!(Blog::query().include(|b| b.posts)).to_list_on_async(&pool).await?;
     /// ```
-    pub async fn to_list_on_async<X: AsyncExecutor + Copy>(&self, executor: X) -> Result<Vec<R>, QueryError> {
-        self.plan.load_async(executor).await?.read_all()
+    pub async fn to_list_on_async<X: AsyncExecutor + Copy>(&self, executor: X) -> Result<Vec<E>, QueryError> {
+        let mut loader = Loader::new(self.query.model_ref(), &self.steps);
+        while let Some(query) = loader.next_query(executor.dialect()) {
+            loader.receive(executor.fetch(query).await?);
+        }
+        loader.finish()
     }
 }
 
-fn at_most_one<R>(rows: Vec<R>) -> Result<Option<R>, QueryError> {
+impl<E: Entity + FromRow, N, S: Clone> Include<E, N, Ordered, S> {
+    /// Sorts entities with equal keys by `key_selector`, ascending.
+    ///
+    /// ```ignore
+    /// let blogs = query!(db.blog.include(|b| b.posts).order_by(|b| b.name).then_by(|b| b.id)).to_list()?;
+    /// ```
+    #[track_caller]
+    pub fn then_by<K, F>(&self, key_selector: F) -> Include<E, (), Ordered, S>
+    where
+        F: FnOnce(&E::Columns) -> Expr<K>,
+    {
+        self.with(self.query.then_by(key_selector))
+    }
+
+    /// Sorts entities with equal keys by `key_selector`, descending.
+    ///
+    /// ```ignore
+    /// let blogs = query!(db.blog.include(|b| b.posts).order_by(|b| b.name).then_by_descending(|b| b.id)).to_list()?;
+    /// ```
+    #[track_caller]
+    pub fn then_by_descending<K, F>(&self, key_selector: F) -> Include<E, (), Ordered, S>
+    where
+        F: FnOnce(&E::Columns) -> Expr<K>,
+    {
+        self.with(self.query.then_by_descending(key_selector))
+    }
+
+    /// The last entity in the order of the query with its related entities, like `Last`. No entity is
+    /// [`QueryError::NoElements`].
+    ///
+    /// ```ignore
+    /// let newest = query!(db.blog.include(|b| b.posts).order_by(|b| b.id)).last().execute()?;
+    /// ```
+    pub fn last(&self) -> IncludeScalar<E, E, S> {
+        self.scalar(self.query.last(), first)
+    }
+
+    /// The last entity in the order of the query with its related entities or `None`, like
+    /// `LastOrDefault`.
+    ///
+    /// ```ignore
+    /// let newest = query!(db.blog.include(|b| b.posts).order_by(|b| b.id)).last_or_default().execute()?;
+    /// ```
+    pub fn last_or_default(&self) -> IncludeScalar<Option<E>, E, S> {
+        self.scalar(self.query.last_or_default(), first_or_default)
+    }
+}
+
+fn first<E>(rows: Vec<E>) -> Result<E, QueryError> {
+    rows.into_iter().next().ok_or(QueryError::NoElements)
+}
+
+fn first_or_default<E>(rows: Vec<E>) -> Result<Option<E>, QueryError> {
+    Ok(rows.into_iter().next())
+}
+
+fn at_most_one<E>(rows: Vec<E>) -> Result<Option<E>, QueryError> {
     if rows.len() > 1 {
         return Err(QueryError::MoreThanOneElement);
     }
     Ok(rows.into_iter().next())
 }
 
-/// One entity with its related entities, from `first`, `single` and their `_or_default` forms
-/// on an [`Include`]. Run it with `execute`, like a [`Scalar`](super::Scalar).
-pub struct IncludeScalar<T, R, S = ()> {
-    include: Include<R, S>,
-    one: fn(Vec<R>) -> Result<T, QueryError>,
+/// One entity with its related entities, from `first`, `single`, `last` and their `_or_default` forms
+/// on an [`Include`]. Run it with `execute`, like a [`Scalar`].
+pub struct IncludeScalar<T, E, S = ()> {
+    include: Include<E, (), Unordered, S>,
+    one: fn(Vec<E>) -> Result<T, QueryError>,
 }
 
-impl<T, R, S: Clone> Clone for IncludeScalar<T, R, S> {
+impl<T, E, S: Clone> Clone for IncludeScalar<T, E, S> {
     fn clone(&self) -> Self {
         IncludeScalar {
             include: self.include.clone(),
@@ -703,17 +643,17 @@ impl<T, R, S: Clone> Clone for IncludeScalar<T, R, S> {
     }
 }
 
-impl<T, R, S> fmt::Debug for IncludeScalar<T, R, S> {
+impl<T, E, S> fmt::Debug for IncludeScalar<T, E, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IncludeScalar").field("include", &self.include).finish_non_exhaustive()
     }
 }
 
-impl<T, R: Included, S: Clone> IncludeScalar<T, R, S> {
+impl<T, E: Entity + FromRow, S: Clone> IncludeScalar<T, E, S> {
     /// Runs the queries on `executor`.
     ///
     /// ```ignore
-    /// let (user, orders) = query!(User::query().include_many(Order::query(), |u| u.id, |o| o.user_id)).first().execute_on(&connection)?;
+    /// let blog = query!(Blog::query().include(|b| b.posts)).first().execute_on(&connection)?;
     /// ```
     pub fn execute_on<X: Executor + ?Sized>(&self, executor: &X) -> Result<T, QueryError> {
         (self.one)(self.include.to_list_on(executor)?)
@@ -722,7 +662,7 @@ impl<T, R: Included, S: Clone> IncludeScalar<T, R, S> {
     /// Runs the queries on `executor` asynchronously: a pool or a `SharedConnection`.
     ///
     /// ```ignore
-    /// let (user, orders) = query!(User::query().include_many(Order::query(), |u| u.id, |o| o.user_id)).first().execute_on_async(&pool).await?;
+    /// let blog = query!(Blog::query().include(|b| b.posts)).first().execute_on_async(&pool).await?;
     /// ```
     pub async fn execute_on_async<X: AsyncExecutor + Copy>(&self, executor: X) -> Result<T, QueryError> {
         (self.one)(self.include.to_list_on_async(executor).await?)
@@ -733,22 +673,11 @@ impl<T, R: Included, S: Clone> IncludeScalar<T, R, S> {
 mod bound {
     use std::future::Future;
 
-    use super::{Include, IncludeScalar, Included, Plan};
-    use crate::query::{AsyncExecutor, DataSource, Executor, QueryError};
+    use super::{Include, IncludeScalar};
+    use crate::query::dbctx::track;
+    use crate::query::{AsyncExecutor, DataSource, Entity, Executor, FromRow, Ordered, QueryError};
 
-    /// Records the entities and their related entities with the source.
-    fn track<R: Included, S: DataSource>(plan: &Plan, source: &S, rows: &[R]) {
-        if !plan.is_tracked() {
-            return;
-        }
-        let mut snapshots = Vec::new();
-        rows.iter().for_each(|row| row.record(&mut snapshots));
-        if !snapshots.is_empty() {
-            source.track(snapshots);
-        }
-    }
-
-    impl<R: Included, S> Include<R, S>
+    impl<E: Entity + FromRow, N, O, S> Include<E, N, O, S>
     where
         S: DataSource,
         S::Target: Executor,
@@ -757,16 +686,16 @@ mod bound {
         /// like `ToList()` of an `Include`.
         ///
         /// ```ignore
-        /// let users: Vec<(User, Vec<Order>)> = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id)).to_list()?;
+        /// let blogs: Vec<Blog> = query!(db.blog.include(|b| b.posts)).to_list()?;
         /// ```
-        pub fn to_list(&self) -> Result<Vec<R>, QueryError> {
-            let rows = self.to_list_on(self.source.target())?;
-            track(&self.plan, &self.source, &rows);
+        pub fn to_list(&self) -> Result<Vec<E>, QueryError> {
+            let rows = self.to_list_on(self.source().target())?;
+            track(self.query.model_ref(), self.source(), &rows);
             Ok(rows)
         }
     }
 
-    impl<R: Included, S> Include<R, S>
+    impl<E: Entity + FromRow, N, O, S> Include<E, N, O, S>
     where
         S: DataSource,
         for<'a> &'a S::Target: AsyncExecutor,
@@ -775,13 +704,13 @@ mod bound {
         /// `Include`.
         ///
         /// ```ignore
-        /// let users: Vec<(User, Vec<Order>)> = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id)).to_list_async().await?;
+        /// let blogs: Vec<Blog> = query!(db.blog.include(|b| b.posts)).to_list_async().await?;
         /// ```
-        pub fn to_list_async(&self) -> impl Future<Output = Result<Vec<R>, QueryError>> + use<R, S> {
+        pub fn to_list_async(&self) -> impl Future<Output = Result<Vec<E>, QueryError>> + use<E, N, O, S> {
             let include = self.clone();
             async move {
-                let rows = include.to_list_on_async(include.source.target()).await?;
-                track(&include.plan, &include.source, &rows);
+                let rows = include.to_list_on_async(include.source().target()).await?;
+                track(include.query.model_ref(), include.source(), &rows);
                 Ok(rows)
             }
         }
@@ -789,41 +718,84 @@ mod bound {
         /// The first entity with its related entities, like `FirstAsync`.
         ///
         /// ```ignore
-        /// let (user, orders) = query!(db.user.where_(|u| u.id == 1).include_many(&db.order, |u| u.id, |o| o.user_id)).first_async().await?;
+        /// let blog = query!(db.blog.include(|b| b.posts).where_(|b| b.id == 1)).first_async().await?;
         /// ```
-        pub fn first_async(&self) -> impl Future<Output = Result<R, QueryError>> + use<R, S> {
+        pub fn first_async(&self) -> impl Future<Output = Result<E, QueryError>> + use<E, N, O, S> {
             self.first().execute_async()
         }
 
         /// The first entity with its related entities or `None`, like `FirstOrDefaultAsync`.
         ///
         /// ```ignore
-        /// let found = query!(db.user.where_(|u| u.id == 9).include_many(&db.order, |u| u.id, |o| o.user_id)).first_or_default_async().await?;
+        /// let found = query!(db.blog.include(|b| b.posts).where_(|b| b.id == 9)).first_or_default_async().await?;
         /// ```
-        pub fn first_or_default_async(&self) -> impl Future<Output = Result<Option<R>, QueryError>> + use<R, S> {
+        pub fn first_or_default_async(&self) -> impl Future<Output = Result<Option<E>, QueryError>> + use<E, N, O, S> {
             self.first_or_default().execute_async()
         }
 
         /// The only entity with its related entities, like `SingleAsync`.
         ///
         /// ```ignore
-        /// let (user, orders) = query!(db.user.where_(|u| u.name == "Eve").include_many(&db.order, |u| u.id, |o| o.user_id)).single_async().await?;
+        /// let blog = query!(db.blog.include(|b| b.posts).where_(|b| b.name == "Rust")).single_async().await?;
         /// ```
-        pub fn single_async(&self) -> impl Future<Output = Result<R, QueryError>> + use<R, S> {
+        pub fn single_async(&self) -> impl Future<Output = Result<E, QueryError>> + use<E, N, O, S> {
             self.single().execute_async()
         }
 
         /// The only entity with its related entities or `None`, like `SingleOrDefaultAsync`.
         ///
         /// ```ignore
-        /// let found = query!(db.user.where_(|u| u.name == "Zoe").include_many(&db.order, |u| u.id, |o| o.user_id)).single_or_default_async().await?;
+        /// let found = query!(db.blog.include(|b| b.posts).where_(|b| b.name == "Zig")).single_or_default_async().await?;
         /// ```
-        pub fn single_or_default_async(&self) -> impl Future<Output = Result<Option<R>, QueryError>> + use<R, S> {
+        pub fn single_or_default_async(&self) -> impl Future<Output = Result<Option<E>, QueryError>> + use<E, N, O, S> {
             self.single_or_default().execute_async()
+        }
+
+        /// The number of entities, without loading any, like `CountAsync`.
+        ///
+        /// ```ignore
+        /// let count = query!(db.blog.include(|b| b.posts)).count_async().await?;
+        /// ```
+        pub fn count_async(&self) -> impl Future<Output = Result<usize, QueryError>> + use<E, N, O, S> {
+            self.count().execute_async()
+        }
+
+        /// Whether there is an entity, without loading any, like `AnyAsync`.
+        ///
+        /// ```ignore
+        /// let found = query!(db.blog.include(|b| b.posts)).any_async().await?;
+        /// ```
+        pub fn any_async(&self) -> impl Future<Output = Result<bool, QueryError>> + use<E, N, O, S> {
+            self.any().execute_async()
         }
     }
 
-    impl<T, R: Included, S> IncludeScalar<T, R, S>
+    impl<E: Entity + FromRow, N, S> Include<E, N, Ordered, S>
+    where
+        S: DataSource,
+        for<'a> &'a S::Target: AsyncExecutor,
+    {
+        /// The last entity in the order of the query with its related entities, like `LastAsync`.
+        ///
+        /// ```ignore
+        /// let newest = query!(db.blog.include(|b| b.posts).order_by(|b| b.id)).last_async().await?;
+        /// ```
+        pub fn last_async(&self) -> impl Future<Output = Result<E, QueryError>> + use<E, N, S> {
+            self.last().execute_async()
+        }
+
+        /// The last entity in the order of the query with its related entities or `None`, like
+        /// `LastOrDefaultAsync`.
+        ///
+        /// ```ignore
+        /// let newest = query!(db.blog.include(|b| b.posts).order_by(|b| b.id)).last_or_default_async().await?;
+        /// ```
+        pub fn last_or_default_async(&self) -> impl Future<Output = Result<Option<E>, QueryError>> + use<E, N, S> {
+            self.last_or_default().execute_async()
+        }
+    }
+
+    impl<T, E: Entity + FromRow, S> IncludeScalar<T, E, S>
     where
         S: DataSource,
         S::Target: Executor,
@@ -831,14 +803,14 @@ mod bound {
         /// Runs the queries on the source.
         ///
         /// ```ignore
-        /// let (user, orders) = query!(db.user.where_(|u| u.id == 1).include_many(&db.order, |u| u.id, |o| o.user_id)).first().execute()?;
+        /// let blog = query!(db.blog.include(|b| b.posts).where_(|b| b.id == 1)).first().execute()?;
         /// ```
         pub fn execute(&self) -> Result<T, QueryError> {
             (self.one)(self.include.to_list()?)
         }
     }
 
-    impl<T, R: Included, S> IncludeScalar<T, R, S>
+    impl<T, E: Entity + FromRow, S> IncludeScalar<T, E, S>
     where
         S: DataSource,
         for<'a> &'a S::Target: AsyncExecutor,
@@ -846,9 +818,9 @@ mod bound {
         /// Runs the queries on the source asynchronously.
         ///
         /// ```ignore
-        /// let (user, orders) = query!(db.user.where_(|u| u.id == 1).include_many(&db.order, |u| u.id, |o| o.user_id)).first().execute_async().await?;
+        /// let blog = query!(db.blog.include(|b| b.posts).where_(|b| b.id == 1)).first().execute_async().await?;
         /// ```
-        pub fn execute_async(&self) -> impl Future<Output = Result<T, QueryError>> + use<T, R, S> {
+        pub fn execute_async(&self) -> impl Future<Output = Result<T, QueryError>> + use<T, E, S> {
             let rows = self.include.to_list_async();
             let one = self.one;
             async move { one(rows.await?) }

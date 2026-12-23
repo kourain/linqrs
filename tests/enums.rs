@@ -45,6 +45,24 @@ struct Rule {
     state: Status,
 }
 
+/// The rules with the tickets that they are for, by an enum as the key.
+#[derive(Entity)]
+#[entity(table = "rules")]
+struct RuleOfTickets {
+    #[entity(key)]
+    priority: Priority,
+    hours: i64,
+    tickets: Vec<RuledTicket>,
+}
+
+#[derive(Entity)]
+#[entity(table = "tickets")]
+struct RuledTicket {
+    id: i64,
+    #[entity(foreign_key = RuleOfTickets)]
+    priority: Priority,
+}
+
 #[derive(DbContext)]
 struct Db {
     ticket: Table<Ticket, SharedConnection<rusqlite::Connection>>,
@@ -233,8 +251,9 @@ fn queries_sort_group_join_include_and_select_an_enum() {
 
     let hours = query!(db.ticket.join(&db.rule, |t| t.priority, |r| r.priority).order_by(|(t, _)| t.id).select(|(t, r)| (t.status, r.hours))).to_list().unwrap();
     assert_eq!(hours, [(Status::Open, 72), (Status::Assigned, 4), (Status::Closed, 24), (Status::Rejected, 4)]);
-    let rules = query!(db.rule.order_by(|r| r.hours).include_many(&db.ticket, |r| r.priority, |t| t.priority)).to_list().unwrap();
-    let rules: Vec<_> = rules.iter().map(|(rule, tickets)| (rule.hours, tickets.iter().map(|ticket| ticket.id).collect::<Vec<_>>())).collect();
+    let rules: Table<RuleOfTickets, _> = Table::from_source(db.source().clone());
+    let rules = query!(rules.order_by(|r| r.hours).include(|r| r.tickets)).to_list().unwrap();
+    let rules: Vec<_> = rules.iter().map(|rule| (rule.hours, rule.tickets.iter().map(|ticket| ticket.id).collect::<Vec<_>>())).collect();
     assert_eq!(rules, [(4, vec![2, 4]), (24, vec![3]), (72, vec![1])]);
     let shown = query!(db.ticket.order_by(|t| t.id).select(|t| if t.status == Status::Rejected { Priority::Low } else { t.priority })).to_list().unwrap();
     assert_eq!(shown, [Priority::Low, Priority::High, Priority::Normal, Priority::Low]);

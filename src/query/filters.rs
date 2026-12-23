@@ -1,6 +1,8 @@
 //! Filters that a table gives to each of its queries, like the global query filters of Entity
 //! Framework.
 
+use std::sync::Arc;
+
 use super::queryable::{and, join_operand};
 use super::{Entity, Expr, Node, QueryModel, Queryable, Source, Unordered, semantics};
 
@@ -14,7 +16,100 @@ pub(crate) struct QueryFilters {
     own: Vec<Node>,
 }
 
+/// The query filters of the tables of a context, which every table of it has: a query starts from one
+/// of them, and its navigations read others.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ContextFilters(Option<Arc<Vec<TableFilters>>>);
+
+/// The query filters of one table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableFilters {
+    table: &'static str,
+    named: Vec<(&'static str, Node)>,
+}
+
+#[cfg(feature = "dbctx")]
+impl ContextFilters {
+    /// The filters of all `tables`. When a context has two tables of one entity, the rows of an
+    /// include have the filters of both.
+    pub fn of(tables: impl IntoIterator<Item = TableFilters>) -> Self {
+        let mut filters: Vec<TableFilters> = Vec::new();
+        for TableFilters { table, named } in tables.into_iter().filter(|table| !table.named.is_empty()) {
+            match filters.iter_mut().find(|other| other.table == table) {
+                Some(other) => named.into_iter().for_each(|(name, condition)| {
+                    if other.named.iter().all(|(known, _)| *known != name) {
+                        other.named.push((name, condition));
+                    }
+                }),
+                None => filters.push(TableFilters { table, named }),
+            }
+        }
+        ContextFilters((!filters.is_empty()).then(|| Arc::new(filters)))
+    }
+
+    /// Gives them to a table of the context.
+    pub fn share<E, R, O, S>(&self, table: &mut Queryable<E, R, O, S>) {
+        self.share_with(table.model_mut());
+    }
+}
+
+#[cfg(feature = "dbctx")]
+impl TableFilters {
+    /// The filters that `table` has.
+    pub fn of<E: Entity, R, O, S>(table: &Queryable<E, R, O, S>) -> Self {
+        TableFilters {
+            table: E::TABLE,
+            named: table.model_ref().query_filters.named.clone(),
+        }
+    }
+}
+
+impl ContextFilters {
+    /// Gives them to the query of a table of the context.
+    #[cfg(feature = "sql")]
+    pub(crate) fn share_with(&self, table: &mut QueryModel) {
+        table.relations.iter_mut().for_each(|relations| relations.filters = self.clone());
+    }
+
+    fn ignore(&mut self, is_ignored: &dyn Fn(&str) -> bool) {
+        let Some(tables) = &mut self.0 else {
+            return;
+        };
+        let tables = Arc::make_mut(tables);
+        for table in &mut *tables {
+            table.named.retain(|(name, _)| !is_ignored(name));
+            for (_, condition) in &mut table.named {
+                condition.subqueries_mut(&mut |query| query.ignore_query_filters(is_ignored));
+            }
+        }
+        tables.retain(|table| !table.named.is_empty());
+        if tables.is_empty() {
+            self.0 = None;
+        }
+    }
+}
+
 impl QueryModel {
+    /// Gives the query of one table, which a navigation reads, the filters that its table has in the
+    /// context.
+    pub(crate) fn filter_as(&mut self, context: &ContextFilters) {
+        match &mut self.source {
+            Source::Table { name, .. } => {
+                let tables = context.0.iter().flat_map(|tables| tables.iter());
+                let Some(filters) = tables.into_iter().find(|filters| filters.table == *name) else {
+                    return;
+                };
+                if self.query_filters.named.is_empty() {
+                    self.query_filters.own = self.filter.take().into_iter().collect();
+                }
+                self.query_filters.named = filters.named.clone();
+                self.combine_query_filters();
+            }
+            Source::Subquery { query, .. } => query.filter_as(context),
+            _ => {}
+        }
+    }
+
     /// Adds `condition` to the `WHERE` condition.
     pub(crate) fn restrict(&mut self, condition: Node) {
         if !self.query_filters.named.is_empty() {
@@ -58,6 +153,7 @@ impl QueryModel {
         let values = self.group_by.iter_mut().chain(&mut self.having).chain(self.projection.iter_mut().flatten());
         values.chain(self.ordering.iter_mut().map(|(key, _)| key)).for_each(&mut ignore);
         self.source.ignore_query_filters(is_ignored);
+        self.relations.iter_mut().for_each(|relations| relations.filters.ignore(is_ignored));
     }
 
     /// Whether the query is a table with nothing but its query filters.
@@ -118,6 +214,10 @@ impl<E: Entity, S> Queryable<E, E, Unordered, S> {
     /// A filter reaches another table with a subquery, where Entity Framework uses a navigation. The
     /// subquery has the filters of the other table that are declared before.
     ///
+    /// The rows of an `include` have the filters that `on_model_creating` gave the tables of a context
+    /// with `#[derive(DbContext)]`. One that a table gets elsewhere is only for queries that start from
+    /// that table.
+    ///
     /// # Panics
     ///
     /// Panics when it is called on a query, after an operator such as `where_` or `take`.
@@ -164,8 +264,8 @@ impl<E, R, O, S: Clone> Queryable<E, R, O, S> {
     ///
     /// It is about every table that the query reads so far, on both sides of a join, in a union and in a
     /// subquery.
-    /// A table that is joined or included later keeps its filters, so call it last, or on that table.
-    /// In Entity Framework, it is always about the whole query.
+    /// A table that is joined later keeps its filters, so call it last, or on that table. What an
+    /// `include` adds has none either, also when it comes later, as in Entity Framework.
     ///
     /// ```no_run
     /// # use linqrs::query;

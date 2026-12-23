@@ -57,7 +57,7 @@ pub trait DataSource: Clone {
 }
 
 /// Records the entities of `rows` with `source`, unless the query is `as_no_tracking`.
-fn track<'a, R: FromRow + 'a, S: DataSource>(model: &QueryModel, source: &S, rows: impl IntoIterator<Item = &'a R>) {
+pub(crate) fn track<'a, R: FromRow + 'a, S: DataSource>(model: &QueryModel, source: &S, rows: impl IntoIterator<Item = &'a R>) {
     if model.no_tracking {
         return;
     }

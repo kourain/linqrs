@@ -23,22 +23,27 @@ struct Blog {
     tenant_id: i64,
     name: String,
     is_deleted: bool,
+    posts: Vec<Post>,
 }
 
 #[derive(Entity, Debug, Clone, PartialEq)]
 #[entity(table = "posts")]
 struct Post {
     id: i64,
+    #[entity(foreign_key = Blog)]
     blog_id: i64,
     title: String,
     stars: Option<i64>,
     is_deleted: bool,
+    blog: Option<Blog>,
+    tags: Vec<Tag>,
 }
 
 #[derive(Entity, Debug, Clone, PartialEq)]
 #[entity(table = "tags")]
 struct Tag {
     id: i64,
+    #[entity(foreign_key = Post)]
     post_id: i64,
     name: String,
 }
@@ -262,28 +267,28 @@ fn each_side_of_a_join_has_its_filters() {
 #[test]
 fn included_rows_are_filtered() {
     let db = open();
-    let titles = |rows: Vec<(Blog, Vec<Post>)>| rows.into_iter().map(|(blog, posts)| (blog.name, posts.into_iter().map(|post| post.title).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>();
+    let titles = |blogs: Vec<Blog>| blogs.into_iter().map(|blog| (blog.name, blog.posts.into_iter().map(|post| post.title).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>();
     let rows = |rows: &[(&str, &str)]| rows.iter().map(|(blog, posts)| (blog.to_string(), posts.to_string())).collect::<Vec<_>>();
-    let blogs = query!(db.blog.order_by(|b| b.id).include_many(query!(db.post.order_by(|p| p.id)), |b| b.id, |p| p.blog_id));
+    let blogs = query!(db.blog.order_by(|b| b.id).include(|b| b.posts.order_by(|p| p.id)));
     assert_eq!(titles(blogs.to_list().unwrap()), rows(&[("Rust", "Traits Macros"), ("SQL", "")]));
     // Every query of the include, whether its rows are the first or the related ones.
     assert_eq!(titles(blogs.ignore_query_filters().to_list().unwrap()), rows(&[("Rust", "Traits Draft Macros"), ("Old", "Lost"), ("Go", "Channels"), ("SQL", "")]));
     assert_eq!(titles(blogs.ignore_query_filters_named(["Tenant"]).to_list().unwrap()), rows(&[("Rust", "Traits Macros"), ("Go", "Channels"), ("SQL", "")]));
-    let page = query!(db.blog.order_by(|b| b.id).include_many(query!(db.post.order_by(|p| p.id).skip(1).take(1)), |b| b.id, |p| p.blog_id));
+    let page = query!(db.blog.order_by(|b| b.id).include(|b| b.posts.order_by(|p| p.id).skip(1).take(1)));
     assert_eq!(titles(page.to_list().unwrap()), rows(&[("Rust", "Macros"), ("SQL", "")]));
     assert_eq!(titles(page.ignore_query_filters().first().execute().map(|row| vec![row]).unwrap()), rows(&[("Rust", "Draft")]));
 
     // A parent that is filtered out is missing, and does not take the post with it.
-    let posts = query!(db.post.order_by(|p| p.id).include_one(&db.blog, |p| p.blog_id, |b| b.id)).to_list().unwrap();
-    assert_eq!(posts.iter().map(|(post, blog)| (post.id, blog.is_some())).collect::<Vec<_>>(), [(1, true), (3, false), (4, false), (5, true)]);
-    // Inside another include.
-    let nested = query!(db.blog.order_by(|b| b.id).include_many(db.post.include_many(&db.tag, |p| p.id, |t| t.post_id), |b| b.id, |p| p.blog_id));
-    let tags = |(_, posts): (Blog, Vec<(Post, Vec<Tag>)>)| posts.into_iter().map(|(post, tags)| (post.id, tags.len())).collect::<Vec<_>>();
+    let posts = query!(db.post.order_by(|p| p.id).include(|p| p.blog)).to_list().unwrap();
+    assert_eq!(posts.iter().map(|post| (post.id, post.blog.is_some())).collect::<Vec<_>>(), [(1, true), (3, false), (4, false), (5, true)]);
+    // On the next level.
+    let nested = query!(db.blog.order_by(|b| b.id).include(|b| b.posts).then_include(|p| p.tags));
+    let tags = |blog: Blog| blog.posts.into_iter().map(|post| (post.id, post.tags.len())).collect::<Vec<_>>();
     assert_eq!(tags(nested.first().execute().unwrap()), [(1, 1), (5, 1)]);
     assert_eq!(tags(nested.ignore_query_filters().first().execute().unwrap()), [(1, 1), (2, 1), (5, 1)]);
-    // What is included later keeps its filters.
-    let later = query!(db.blog.order_by(|b| b.id).include_many(&db.tag, |b| b.id, |t| t.post_id).ignore_query_filters().include_many(&db.post, |b| b.id, |p| p.blog_id));
-    assert_eq!(later.to_list().unwrap().into_iter().map(|(blog, _, posts)| (blog.id, posts.len())).collect::<Vec<_>>(), [(1, 2), (2, 1), (3, 1), (4, 0)]);
+    // What is included later has no filters either.
+    let later = query!(db.blog.order_by(|b| b.id).ignore_query_filters().include(|b| b.posts));
+    assert_eq!(later.to_list().unwrap().into_iter().map(|blog| (blog.id, blog.posts.len())).collect::<Vec<_>>(), [(1, 3), (2, 1), (3, 1), (4, 0)]);
 }
 
 // Changes and SQL written by hand
@@ -367,9 +372,9 @@ async fn filters_on_an_async_context() {
     assert_eq!((db.blog.count_async().await.unwrap(), db.blog.ignore_query_filters().count_async().await.unwrap()), (2, 4));
     assert!(db.blog.find_async(3).await.unwrap().is_none());
     assert_eq!(query!(db.post.order_by(|p| p.id)).as_stream().map(|post| post.unwrap().id).collect::<Vec<_>>().await, [1, 3, 4, 5]);
-    let blogs = query!(db.blog.order_by(|b| b.id).include_many(&db.post, |b| b.id, |p| p.blog_id));
-    assert_eq!(blogs.first_async().await.unwrap().1.len(), 2);
-    assert_eq!(blogs.ignore_query_filters().first_async().await.unwrap().1.len(), 3);
+    let blogs = query!(db.blog.order_by(|b| b.id).include(|b| b.posts));
+    assert_eq!(blogs.first_async().await.unwrap().posts.len(), 2);
+    assert_eq!(blogs.ignore_query_filters().first_async().await.unwrap().posts.len(), 3);
     assert_eq!(db.source().batch_async((&db.blog, db.post.count())).await.unwrap().1, 4);
     assert_eq!(query!(db.blog.execute_update_async(|b| b.is_deleted.set(true))).await.unwrap(), 2);
     assert!(!db.blog.any_async().await.unwrap());

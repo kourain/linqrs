@@ -331,6 +331,13 @@ pub trait FromRow: Sized {
     /// ```
     fn from_row(row: &mut RowReader) -> Result<Self, QueryError>;
 
+    /// Whether `row`, which starts with the columns of the value, has none: a row of an outer join
+    /// without a match.
+    #[doc(hidden)]
+    fn is_missing(row: &[Value]) -> bool {
+        row.get(..Self::WIDTH).is_some_and(|columns| columns.iter().all(|value| *value == Value::Null))
+    }
+
     /// The value of an `_or_default` operator that found no row: `Some(None)` for an
     /// `Option`, otherwise `None`.
     #[doc(hidden)]
@@ -377,8 +384,7 @@ impl<T: FromRow> FromRow for Option<T> {
     const NULLABLE: bool = true;
 
     fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
-        let columns = row.remaining();
-        if columns.len() >= T::WIDTH && columns[..T::WIDTH].iter().all(|value| *value == Value::Null) {
+        if T::is_missing(row.remaining()) {
             row.skip(T::WIDTH);
             Ok(None)
         } else {

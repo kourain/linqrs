@@ -4,9 +4,11 @@ use std::marker::PhantomData;
 
 use super::entity::HISTORY_TABLE;
 use super::expr::{BinaryOp, Function, LikeKind, Node};
-use super::{Column, Expr, FromRow, FromValue, IntoExpr, Number, NumberType, QueryModel, Queryable, RawSql, RowReader, Scalar, SqlValue, Value};
+use super::{Column, Entity, Expr, FromRow, FromValue, IntoExpr, Number, NumberType, QueryModel, Queryable, RawSql, RowReader, Scalar, SqlValue, Value};
 
 pub use super::entity::first_temporary_key;
+#[cfg(feature = "dbctx")]
+pub use super::filters::{ContextFilters, TableFilters};
 #[cfg(feature = "dbctx")]
 pub use super::schema::context_tables;
 
@@ -574,7 +576,12 @@ pub fn is_in<T, M, C: Candidates<T, M>>(target: Expr<T>, candidates: C) -> Expr<
     Expr::new(candidates.among(target.into_node()))
 }
 
-/// Calls `on_model_creating` of a new context that implements it: a method of the type itself comes
+/// Whether `row`, of an outer join, has no `E`, or not every entity that an `E` needs.
+pub fn is_missing<E: Entity>(row: &[Value]) -> bool {
+    super::required::is_missing(row, E::COLUMNS.len(), E::REQUIRED)
+}
+
+/// Calls `on_model_creating` of a context that implements it: a method of the type itself comes
 /// before the one of `NoModel`, which does nothing, but only where its bound holds.
 #[cfg(feature = "dbctx")]
 pub struct Model<'c, C>(pub &'c mut C);

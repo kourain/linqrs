@@ -5,6 +5,7 @@ use super::expr::{AggregateFunction, BinaryOp, Function, Node};
 #[cfg(feature = "sql")]
 use super::{Dialect, FromRow, QueryError, RowReader, SqlQuery};
 use super::entity::assert_key;
+use super::required::Relations;
 use super::{
     Direction, Entity, EntityValues, Expr, GroupedQueryable, JoinKind, KeyValue, Projection, QueryModel, QuerySource, SetOperator, Source, SqlValue,
     Statement, Translator, Value, semantics,
@@ -72,11 +73,13 @@ impl<E: Entity> Default for Queryable<E> {
 }
 
 fn table<E: Entity>() -> QueryModel {
-    QueryModel::new(Source::Table {
+    let mut model = QueryModel::new(Source::Table {
         name: E::TABLE,
         columns: E::COLUMNS,
         alias: None,
-    })
+    });
+    model.relations = vec![Relations::new(E::REQUIRED)];
+    model
 }
 
 #[cfg(feature = "dbctx")]
@@ -250,7 +253,7 @@ fn nested<E: QuerySource>(mut state: QueryModel, nest: bool) -> QueryModel {
         return state;
     }
     assert!(E::TABLES == 1, "{JOINED}");
-    let no_tracking = state.no_tracking;
+    let (no_tracking, relations) = (state.no_tracking, state.relations_of_rows());
     // The projection moves out, so that what follows can use every column of the entity. It
     // stays where `DISTINCT` and `GROUP BY` depend on it.
     let projection = if state.distinct || !state.group_by.is_empty() { None } else { state.projection.take() };
@@ -265,6 +268,7 @@ fn nested<E: QuerySource>(mut state: QueryModel, nest: bool) -> QueryModel {
     }
     outer.projection = projection;
     outer.no_tracking = no_tracking;
+    outer.relations = relations;
     outer
 }
 
@@ -519,12 +523,14 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
 
     fn compound(&self, operator: SetOperator, other: QueryModel) -> Queryable<E, R, Unordered, S> {
         let no_tracking = self.state.no_tracking || other.no_tracking;
+        let relations = self.state.relations_of_rows();
         let mut state = QueryModel::new(Source::Compound {
             operator,
             left: Box::new(self.state.clone()),
             right: Box::new(other),
         });
         state.no_tracking = no_tracking;
+        state.relations = relations;
         self.with_state(state)
     }
 
@@ -623,6 +629,9 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
             (state.source, state.filter, state.ordering)
         };
         let no_tracking = self.state.no_tracking || inner.no_tracking;
+        let mut relations = self.state.relations_of_rows();
+        relations.resize(usize::from(E::TABLES), Relations::default());
+        relations.push(inner.relations_of_rows().pop().unwrap_or_default());
         let right = join_operand(inner, E::TABLES);
         // A right join keeps every inner row, so a filter on the outer rows moves into the
         // join condition instead of the `WHERE` clause.
@@ -644,6 +653,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
         state.filter = filter;
         state.ordering = ordering;
         state.no_tracking = no_tracking;
+        state.relations = relations;
         Queryable::from_parts(state, self.source.clone())
     }
 
@@ -1287,7 +1297,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// assert_eq!(sql.sql, r#"SELECT "id", "name", "age", "email" FROM "users" LIMIT 1"#);
     /// ```
     pub fn translate<T: Translator + ?Sized>(&self, translator: &T) -> T::Output {
-        translator.translate(Statement::Select(&self.state))
+        translator.translate(Statement::Select(&self.state.with_required()))
     }
 
     /// Renders the query as SQL for `dialect` with the built-in translator.
@@ -1668,7 +1678,10 @@ impl<T, S> Scalar<T, S> {
     /// assert_eq!(sql.sql, r#"SELECT COUNT(*) FROM "users""#);
     /// ```
     pub fn translate<U: Translator + ?Sized>(&self, translator: &U) -> U::Output {
-        translator.translate(self.statement())
+        match self.statement() {
+            Statement::Select(model) => translator.translate(Statement::Select(&model.with_required())),
+            statement => translator.translate(statement),
+        }
     }
 
     /// Renders the query as SQL for `dialect` with the built-in translator.

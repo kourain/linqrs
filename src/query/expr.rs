@@ -10,7 +10,9 @@ pub enum Node {
     /// A column, by its SQL name. Rendered as a quoted identifier.
     Column {
         /// The position of the column's table in a join, rendered as the alias `j0`, `j1`
-        /// and so on. `None` outside joins, where the column is not qualified.
+        /// and so on. `None` for the only table of a query, where the column is not qualified, or for
+        /// the first table of a query whose entities have navigations without `Option`, which are joined
+        /// to it when it is translated.
         table: Option<u8>,
         /// The column's name in SQL.
         name: &'static str,

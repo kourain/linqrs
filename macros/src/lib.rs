@@ -4,6 +4,7 @@ mod constraint;
 mod db_enum;
 mod dbctx;
 mod entity;
+mod navigation;
 mod sql;
 mod translate;
 
@@ -90,6 +91,51 @@ use syn::{DeriveInput, ExprClosure, parse_macro_input};
 ///     tag: String,
 /// }
 /// ```
+///
+/// A field with related entities is no column but a navigation, like a navigation property of Entity
+/// Framework, for which a foreign key relates the two entities. `include` and `then_include` fill a
+/// `Vec` or an `Option`. One without `Option` is joined by every query that returns the entity, like a
+/// navigation with `AutoInclude()`: the derive gives a warning about it, and `#[entity(auto_include)]`
+/// says that this is what you want.
+///
+/// A `Vec` of entities is a navigation, and so is an `Option<Box<T>>` and a `T` or `Option<T>` that a
+/// foreign key of the same struct refers to. `#[entity(navigation)]` marks another one, and
+/// `#[entity(navigation = author_id)]` names a field of its foreign key, when several relate the two
+/// entities.
+///
+/// ```no_run
+/// use linqrs::query;
+/// use linqrs::query::Entity;
+///
+/// #[derive(Entity)]
+/// #[entity(table = "people")]
+/// struct Person {
+///     id: i64,
+///     name: String,
+///     #[entity(navigation = author_id)]
+///     written: Vec<Article>,
+///     #[entity(navigation = editor_id)]
+///     edited: Vec<Article>,
+/// }
+///
+/// #[derive(Entity)]
+/// #[entity(table = "articles")]
+/// struct Article {
+///     id: i64,
+///     #[entity(foreign_key = Person)]
+///     author_id: i64,
+///     #[entity(foreign_key = Person)]
+///     editor_id: Option<i64>,
+///     /// Every query of articles reads it.
+///     #[entity(auto_include, navigation = author_id)]
+///     author: Person,
+///     #[entity(navigation = editor_id)]
+///     editor: Option<Person>,
+/// }
+///
+/// let articles = query!(Article::query().include(|a| a.editor).where_(|a| a.id > 7));
+/// let people = query!(Person::query().include(|p| p.written.order_by(|a| a.id).take(3)).then_include(|a| a.editor));
+/// ```
 #[proc_macro_derive(Entity, attributes(entity))]
 pub fn derive_entity(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -143,8 +189,10 @@ pub fn derive_db_enum(input: TokenStream) -> TokenStream {
 /// Implements `DbContext` for a struct of `Table<E, S>` fields on one source `S`, like an
 /// Entity Framework `DbContext` with its `DbSet` properties, and adds `new(source)`, which binds
 /// every table to the source. A field of type `S` receives the source too, and any other field
-/// starts from its default. `new` then calls `on_model_creating` of a context that implements
-/// `OnModelCreating`, which gives its tables their query filters.
+/// starts from its default. `new` then calls `on_model_creating`, which the derive generates too: it
+/// runs the one of a context that implements `OnModelCreating`, which gives its tables their query
+/// filters, and lets the related entities that an include loads have them as well. Call it again after
+/// a value that the filters use has changed.
 ///
 /// ```ignore
 /// use linqrs::query::{DbContext, SharedConnection, Table};

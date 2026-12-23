@@ -5,7 +5,8 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use super::expr::{Column, IntoExpr, Node};
-use super::{Entity, FromRow, FromValue, JoinOperand, QueryModel, QuerySource, Queryable, Source, Unordered, Value};
+use super::required::Relations;
+use super::{Entity, FromRow, FromValue, JoinOperand, QueryModel, QuerySource, Queryable, Required, Source, Unordered, Value};
 #[cfg(feature = "sql")]
 use super::{AsyncExecutor, Dialect, Executor, QueryError, SqlQuery};
 
@@ -130,6 +131,7 @@ impl RawSql {
         model.projection = projection;
         // A struct may have the name and the key of a table, but its rows are not those of one.
         model.no_tracking = named;
+        model.relations = vec![Relations::new(T::REQUIRED)];
         model
     }
 
@@ -244,7 +246,7 @@ impl RawSql {
 impl<E: Entity, S: Clone> Queryable<E, E, Unordered, S> {
     /// Reads the entities that `sql` returns instead of the whole table, like `FromSql`. The SQL
     /// returns every column of the entity by its name, in any order. The entities are tracked as
-    /// those of the table are, and every operator applies to them, also `include_many` and
+    /// those of the table are, and every operator applies to them, also `include` and
     /// `execute_update`, as do the query filters of the table.
     ///
     /// The SQL is a subquery, so it must be a `SELECT`. Its `ORDER BY` says which rows a `LIMIT` in
@@ -286,6 +288,7 @@ impl<E: Entity, S: Clone> Queryable<E, E, Unordered, S> {
         model.no_tracking = table.no_tracking;
         model.filter = table.filter.clone();
         model.query_filters = table.query_filters.clone();
+        model.relations = table.relations.clone();
         Queryable::from_parts(model, self.source().clone())
     }
 }
@@ -323,6 +326,10 @@ pub trait SqlRow: FromRow {
 
     /// The names that a query uses for the columns.
     const COLUMN_NAMES: &'static [&'static str];
+
+    /// The entities in the struct that its rows are joined with.
+    #[doc(hidden)]
+    const REQUIRED: &'static [Required] = &[];
 
     /// The columns, of the rows at position `table` of a join, or unqualified for `None`.
     fn row_columns(table: Option<u8>) -> Self::Columns;

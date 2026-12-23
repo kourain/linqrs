@@ -159,12 +159,9 @@ fn every_way_of_loading_tracks_its_entities() {
     db.source().discard_changes();
     assert_eq!(db.source().tracked_count(), 0, "discard_changes clears the tracker, like ChangeTracker.Clear()");
 
-    // Both entities of a join, and the parents and related rows of an include.
+    // Both entities of a join. `include.rs` has those of an include.
     query!(db.user.join(&db.order, |u| u.id, |o| o.user_id)).to_list().unwrap();
     assert_eq!(db.source().tracked_count(), 3 + 4);
-    db.source().discard_changes();
-    query!(db.user.where_(|u| u.id == 1).include_many(&db.order, |u| u.id, |o| o.user_id)).to_list().unwrap();
-    assert_eq!(db.source().tracked_count(), 1 + 2);
     db.source().discard_changes();
     let mut seen = 0;
     query!(db.user.where_(|u| u.age > 30)).for_each(|_| seen += 1).unwrap();
@@ -190,7 +187,6 @@ fn as_no_tracking_on_one_side_holds_for_the_whole_query() {
     let db = open();
     let orders = db.order.as_no_tracking();
     query!(db.user.join(&orders, |u| u.id, |o| o.user_id)).to_list().unwrap();
-    query!(db.user.include_many(&orders, |u| u.id, |o| o.user_id)).to_list().unwrap();
     db.user.concat(db.user.as_no_tracking()).to_list().unwrap();
     assert_eq!(db.source().tracked_count(), 0);
 }

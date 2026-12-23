@@ -1,4 +1,6 @@
 use super::expr::{AggregateFunction, Assignment, BinaryOp, Function, LikeKind, Node};
+use super::queryable::and;
+use super::required::columns_of;
 use super::scope::Scopes;
 use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, ValueKind, semantics};
 
@@ -45,35 +47,34 @@ pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
     writer.finish()
 }
 
-/// The rows of `model` whose `key` is one of `keys`, read as `projection`, for an include. The
-/// paging of `model` counts the rows of each key on their own, as `Skip` and `Take` in a filtered
-/// include do: the rows are numbered by key, as Entity Framework numbers them.
-pub(crate) fn rows_of_keys<D: Dialect + ?Sized>(dialect: &D, model: &QueryModel, projection: &[Node], key: &Node, keys: &[Value]) -> SqlQuery {
-    let mut model = model.clone();
+/// The rows of `model`, a query of the table with `columns`, whose values at the positions `key` are
+/// one of `keys`, for an include. The paging of `model` counts the rows of each key on their own, as
+/// `Skip` and `Take` in a filtered include do: the rows are numbered by key, as Entity Framework
+/// numbers them.
+pub(crate) fn rows_of_keys<D: Dialect + ?Sized>(dialect: &D, model: &QueryModel, columns: &'static [&'static str], key: &[usize], keys: &[Vec<Value>]) -> SqlQuery {
+    let projection = columns_of(columns, model.relations.first().map_or(&[], |relations| relations.required));
+    let mut model = model.with_required().into_owned();
     let is_paged = model.is_paged();
     let (skip, take) = (model.skip.take(), model.take.take());
-    if is_paged && model.distinct {
-        // `DISTINCT` applies after the rows are numbered, so it goes into a subquery.
-        let ordering = std::mem::take(&mut model.ordering);
-        model = QueryModel::new(Source::Subquery {
-            query: Box::new(model),
-            alias: None,
-        });
-        model.ordering = ordering;
-    }
-    let has_key = Node::In {
-        target: Box::new(key.clone()),
-        values: keys.to_vec(),
+    let key: Vec<Node> = key.iter().map(|&position| projection[position].clone()).collect();
+    let has_key = match key.as_slice() {
+        [key] => Node::In {
+            target: Box::new(key.clone()),
+            values: keys.iter().flatten().cloned().collect(),
+        },
+        // Not every database compares several columns with `IN`.
+        key => {
+            let is_equal = |(column, value): (&Node, &Value)| Node::Binary(BinaryOp::Eq, Box::new(column.clone()), Box::new(Node::Value(value.clone())));
+            let is_key = |values: &Vec<Value>| key.iter().zip(values).map(is_equal).map(Some).reduce(and).flatten();
+            let any = keys.iter().filter_map(is_key).reduce(|left, right| Node::Binary(BinaryOp::Or, Box::new(left), Box::new(right)));
+            any.expect("an include looks up at least one key")
+        }
     };
-    model.filter = Some(match model.filter.take() {
-        Some(filter) => Node::Binary(BinaryOp::And, Box::new(filter), Box::new(has_key)),
-        None => has_key,
-    });
+    model.filter = and(model.filter.take(), Some(has_key));
     let mut writer = Writer::new(dialect);
     if is_paged {
-        writer.numbered(&model, projection, key, skip.unwrap_or(0), take);
+        writer.numbered(&model, &projection, &key, skip.unwrap_or(0), take);
     } else {
-        model.projection = Some(projection.to_vec());
         writer.select(&model);
     }
     writer.finish()
@@ -400,7 +401,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
 
     /// The rows of `model` read as `projection`, from the one at `skip` and at most `take` for
     /// each value of `key`, in the order of `model`.
-    fn numbered(&mut self, model: &QueryModel, projection: &[Node], key: &Node, skip: u64, take: Option<u64>) {
+    fn numbered(&mut self, model: &QueryModel, projection: &[Node], key: &[Node], skip: u64, take: Option<u64>) {
         let around = self.scopes.enter(&model.source, false);
         // The subquery names its columns by position, so that none has the name of the number.
         let column = |index: usize| format!("c{index}");
@@ -419,7 +420,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             self.sql.push_str(", ");
         }
         self.sql.push_str("ROW_NUMBER() OVER (PARTITION BY ");
-        self.collated(key);
+        self.list(key, |writer, column| writer.collated(column));
         self.ordering(&model.ordering);
         self.sql.push_str(") AS ");
         self.identifier("row");

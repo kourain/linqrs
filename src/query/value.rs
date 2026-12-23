@@ -38,6 +38,7 @@ pub enum ValueKind {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a value for a column of type `{T}`",
     note = "an enum is one with `#[derive(DbEnum)]`, and a type of your own when it implements `SqlValue`",
+    note = "a field of an entity that holds a related entity is no column: mark it with `#[entity(navigation)]`",
     note = "a set of flags is compared with a set: `BitFlags::from(flag)`"
 )]
 pub trait SqlValue<T> {
@@ -140,11 +141,9 @@ impl<T, V: SqlValue<T> + ?Sized> SqlValue<T> for &V {
 
 /// A value that keys a map: equal and hashed as it reads, with floats compared by their bits so
 /// that every value hashes.
-#[cfg(feature = "sql")]
 #[derive(Debug, Clone)]
 pub(crate) struct ValueKey(pub(crate) Value);
 
-#[cfg(feature = "sql")]
 impl PartialEq for ValueKey {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
@@ -154,10 +153,8 @@ impl PartialEq for ValueKey {
     }
 }
 
-#[cfg(feature = "sql")]
 impl Eq for ValueKey {}
 
-#[cfg(feature = "sql")]
 impl std::hash::Hash for ValueKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match &self.0 {

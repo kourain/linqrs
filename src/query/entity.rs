@@ -1,4 +1,6 @@
-use super::{ForeignKey, Index, Queryable};
+use super::navigation::RelatedRows;
+use super::required::Required;
+use super::{ForeignKey, Index, QueryError, Queryable};
 
 /// The table that records the applied migrations, like `__EFMigrationsHistory`. Databases hold
 /// it under this name, so it must never change: `migrate` would find no history in them and run
@@ -12,6 +14,10 @@ pub trait Entity: Sized {
 
     const TABLE: &'static str;
     const COLUMNS: &'static [&'static str];
+
+    /// The related entities that every entity has in a field without `Option`, which its queries join.
+    #[doc(hidden)]
+    const REQUIRED: &'static [Required] = &[];
 
     /// The column handles, qualified with the table's position in a join, or unqualified
     /// for `None`.
@@ -64,6 +70,20 @@ pub trait Entity: Sized {
     /// ```
     fn query() -> Queryable<Self> {
         Queryable::new()
+    }
+
+    /// Puts the entities that an include read into the navigation at `position`.
+    #[doc(hidden)]
+    fn set_related(&mut self, position: usize, rows: RelatedRows<'_>) -> Result<(), QueryError> {
+        let _ = (position, rows);
+        Ok(())
+    }
+
+    /// Takes the related entities out of the navigations of `other`, a copy of the same entity from
+    /// before, where they are still the ones that it refers to.
+    #[doc(hidden)]
+    fn take_related(&mut self, other: &mut Self) {
+        let _ = other;
     }
 }
 
@@ -166,6 +186,11 @@ pub trait EntityValues: Entity {
     /// The foreign keys of the table, for `ensure_created`, like `[ForeignKey]`: those of
     /// `#[entity(foreign_key = ...)]`. `save_changes` writes a row after the one it refers to.
     const FOREIGN_KEYS: &'static [ForeignKey] = &[];
+
+    /// The names of the fields in the order of [`COLUMNS`](Entity::COLUMNS), where a column has
+    /// another name than its field.
+    #[doc(hidden)]
+    const FIELDS: &'static [&'static str] = Self::COLUMNS;
 
     /// The value of every column, in the order of [`COLUMNS`](Entity::COLUMNS).
     ///
