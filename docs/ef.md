@@ -1,0 +1,335 @@
+# Entity Framework style data access
+
+`linqrs` gives Rust the data layer that an ASP.NET Core developer knows: a `DbContext` with its tables, LINQ queries, change tracking, `SaveChanges`, `Include` and migrations. It follows Entity Framework Core 10, and every operation that reaches the database has a blocking and an async form. This page sets each part of Entity Framework beside its Rust form, and says where the two differ and why.
+
+Queries run on SQLite. For PostgreSQL and MySQL, the crate writes the SQL and you run it. The [README](../README.md#running-queries) explains each feature at length, and [LINQ on iterators](linq_iterator.md) covers LINQ on lists in memory.
+
+| Part | What it covers |
+| --- | --- |
+| [Context and connection](#context-and-connection) | `DbContext`, `DbSet<T>`, one connection or a pool |
+| [Queries](#queries) | The operators of `IQueryable<T>`, streams, subqueries, and what a closure can contain |
+| [Related entities](#related-entities) | `Include`, `ThenInclude`, filtered includes, `AutoInclude` |
+| [Saving](#saving) | Change tracking, `SaveChanges`, generated keys, concurrency tokens |
+| [Transactions and batches](#transactions-and-batches) | `BeginTransaction`, several queries on one state of the database |
+| [Bulk updates and deletes](#bulk-updates-and-deletes) | `ExecuteUpdate`, `ExecuteDelete` |
+| [Query filters](#query-filters) | `HasQueryFilter`, for soft deletion and tenants |
+| [SQL by hand](#sql-by-hand) | `FromSql`, `SqlQuery<T>`, `ExecuteSql` |
+| [Tables and migrations](#tables-and-migrations) | `EnsureCreated`, `Migrate`, indexes, foreign keys |
+| [Column types](#column-types) | Dates, GUIDs, decimals, enums, flags |
+| [Errors](#errors) | What an exception becomes |
+| [What is missing](#what-is-missing) | Parts of Entity Framework that are not there, and what to use instead |
+
+## Start
+
+No Cargo feature is on by default. Choose the blocking driver, the async one or both, and `dbctx` for the context:
+
+```toml
+[dependencies]
+linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite-async"] }    # async, with sqlx and Tokio
+# linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite"] }        # blocking, with rusqlite
+```
+
+```rust
+use linqrs::query;
+use linqrs::query::sqlx::SqliteConnection;
+use linqrs::query::{DbContext, Entity, SharedConnection, Table};
+
+#[derive(Entity)]
+#[entity(table = "users")]
+struct User {
+    id: i64,
+    name: String,
+    age: i32,
+    email: Option<String>,
+}
+
+#[derive(DbContext)]
+struct AppDb {
+    user: Table<User, SharedConnection<SqliteConnection>>,
+}
+
+let db = AppDb::new(SharedConnection::connect("sqlite:app.db").await?);
+db.ensure_created_async().await?;
+
+db.user.add(&User { id: 0, name: "Eve".into(), age: 29, email: None });
+db.save_changes_async().await?;
+
+let mut eve = query!(db.user.where_(|u| u.name == "Eve")).first_async().await?;
+eve.age += 1;
+db.user.update(&eve);
+db.save_changes_async().await?;    // UPDATE "users" SET "age" = ? WHERE "id" = ?
+```
+
+## What is different everywhere
+
+| Entity Framework | linqrs | Reason |
+| --- | --- | --- |
+| The compiler hands a query its lambdas as expression trees. | `query!(...)` around the chain does it. | Rust cannot look into a closure when the program runs, so the macro reads it when the program is compiled. An expression without a translation is a compile error, not an exception. |
+| `ToList()` and `ToListAsync()` | `to_list()` and `to_list_async()`. | The same for all operations. |
+| `First()`, `Count()` and `Sum()` run at once. | `first()`, `count()` and `sum(...)` build a query. Run it with `execute()`, or use `first_async()` and the like. | So they can also be a subquery or a part of a batch. |
+| `SaveChanges` finds out what changed. | Call `update(&entity)` first. | Your code owns the entity, and Rust lets nothing else look into it. |
+| A context returns the same object for the same row. | Each query returns entities of its own. | Two owners of one object would need a lock or a counter around every entity. |
+| Failures are exceptions. | Every operation returns a `Result` with a `QueryError`. | Rust has no exceptions. See [Errors](#errors). |
+| `null` | `None`. A field that is no `Option` is `NOT NULL`. | Rust has no `null`. |
+| An anonymous type | A tuple of up to eight values. | Rust has no anonymous types. |
+| A table is named after its `DbSet` property. | It is named after the struct, `user` for `User`, unless `#[entity(table = "users")]` says otherwise. | The entity knows its table, also without a context. |
+
+In the tables below, the C# column leaves out `await`, and the Rust column leaves out `query!(...)`, `.await` and `?`. Put `query!(...)` around every chain that contains a closure.
+
+## Context and connection
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `class AppDb : DbContext`, `DbSet<User> Users` | `#[derive(DbContext)] struct AppDb`, `user: Table<User, S>` | `S` is the source: the type says whether the context is blocking or async. |
+| `UseSqlite("Data Source=app.db")` | `SharedConnection::open("app.db")` or `SharedConnection::connect("sqlite:app.db")` | The first is blocking, the second async. Both create the file if it is missing. |
+| `AddDbContextPool<AppDb>(...)`, a context for each request | `AppDb::new(SharedConnection::acquire(&pool))` | There is no dependency injection: create the context where the request starts. The connection returns to the pool when the context is dropped. |
+| `db.ChangeTracker.QueryTrackingBehavior = QueryTrackingBehavior.NoTracking` | `AppDb::new(pool)`, with `Table<User, SqlitePool>` | For contexts that mostly read: their queries run at the same time, each on a connection of the pool. They have no tracking, no `save_changes` and no transactions. |
+| A constructor parameter, such as a tenant | `#[db_context(parameter)]` on a field | `new` takes the value after the source. |
+| Two operations at once on one context throw | They wait for each other | A `SharedConnection` runs one operation at a time. |
+
+## Queries
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Users.Where(u => u.Age >= 18)` | `db.user.where_(\|u\| u.age >= 18)` | `where` is a keyword in Rust. |
+| `db.Users.Select(u => new { u.Id, u.Name })` | `db.user.select(\|u\| (u.id, u.name))` | A tuple instead of an anonymous type. |
+| `db.Users.OrderBy(u => u.Age).ThenByDescending(u => u.Name)` | `db.user.order_by(\|u\| u.age).then_by_descending(\|u\| u.name)` | The same. |
+| `db.Users.OrderBy(u => u.Id).Skip(10).Take(5)` | `db.user.order_by(\|u\| u.id).skip(10).take(5)` | The same. |
+| `db.Users.Select(u => u.Age).Distinct()` | `db.user.select(\|u\| u.age).distinct()` | The same. |
+| `a.Union(b)`, `Concat`, `Intersect`, `Except` | `a.union(&b)`, `concat`, `intersect`, `except` | The same. |
+| `db.Users.Join(db.Orders, u => u.Id, o => o.UserId, (u, o) => new { u.Name, o.Total })` | `db.user.join(&db.order, \|u\| u.id, \|o\| o.user_id).select(\|(u, o)\| (u.name, o.total))` | The closures after a join get both tables as a tuple. The key is one value: for several, use `select_many` and `where_`. |
+| `LeftJoin`, `RightJoin` (.NET 10) | `db.user.left_join(&db.order, \|u\| u.id, \|o\| o.user_id)`, `right_join` | The side that may be missing is an `Option`. |
+| `db.Users.SelectMany(u => db.Orders, (u, o) => new { u, o })` | `db.user.select_many(&db.order)` | A `CROSS JOIN`. |
+| `db.Users.GroupBy(u => u.Age).Where(g => g.Count() > 1).Select(g => new { g.Key, Last = g.Max(u => u.Name) })` | `db.user.group_by(\|u\| u.age).where_(\|g\| g.count() > 1).select(\|g\| (g.key(), g.max(\|u\| u.name)))` | A group has its key and aggregates, not its rows, since SQL returns one row for each group. |
+| `db.Users.Find(1)` | `db.user.find(1).execute()`, `db.user.find_async(1)` | It always asks the database. Entity Framework returns an entity that it tracks without asking. |
+| `First`, `Single`, `ElementAt` and their `OrDefault` forms | `db.user.first().execute()`, `db.user.first_or_default_async()` | The `or_default` forms return an `Option`, also for a number, where C# returns 0. |
+| `db.Users.OrderBy(u => u.Age).Last()` | `db.user.order_by(\|u\| u.age).last().execute()` | Without `order_by`, `last` does not compile. In Entity Framework, it throws. |
+| `db.Users.Count()`, `db.Users.Any(u => u.Age > 60)`, `db.Users.All(u => u.Age > 17)` | `db.user.count_async()`, `db.user.where_(\|u\| u.age > 60).any_async()`, `db.user.all_async(\|u\| u.age > 17)` | `where_` takes the condition of `Any` and `Count`. |
+| `db.Orders.Sum(o => o.Total)`, `Min`, `Max`, `Average` | `db.order.sum_async(\|o\| o.total)`, `db.order.max_async(\|o\| o.total)` | `min`, `max` and `average` of no rows are `None`, where C# throws. An average is an `f64`. |
+| `await foreach (var u in db.Users.AsAsyncEnumerable())` | `db.user.as_stream()` | A `Stream`, read with `StreamExt` of the crate `futures`. The connection is busy until it ends. |
+| `foreach (var u in db.Users)` | `db.user.for_each(\|user\| println!("{}", user.name))` | A closure instead of a loop, so that the connection is free again after it. |
+| `db.Users.ToQueryString()` | `db.user.to_sql(&Sqlite)` | The text and its parameters, also for `Postgres` and `MySql`. |
+
+A query also runs without a context: `User::query()` starts it, and `to_list_on(&connection)` or `to_list_on_async(&pool)` runs it on a connection that you pass.
+
+### In a closure
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `u.Email == null`, `u.Email != "a"` | `u.email == None`, `u.email != Some("a")` | The result is that of C#: users without an email are different from `"a"`. SQL alone would leave them out, so the crate adds the check for `NULL`, as Entity Framework does. |
+| `u.Email ?? "none"` | `u.email.unwrap_or("none")` | The Rust name. |
+| `ids.Contains(u.Id)` | `ids.contains(&u.id)` | The same. |
+| `u.Name.StartsWith("E")`, `EndsWith` | `u.name.starts_with("E")`, `ends_with` | On SQLite, they ignore the case of the letters A to Z, as in Entity Framework. |
+| `u.Name.Contains("eve")` | `u.name.contains("eve")` | It ignores the case of the letters A to Z, and Entity Framework does not. Here it is `LIKE`, there `instr`. |
+| `u.Name.ToLower()`, `Trim()`, `Replace("a", "b")`, `Length` | `u.name.to_lowercase()`, `trim()`, `replace("a", "b")`, `len()` | The Rust names. `len()` counts characters here, and bytes elsewhere in Rust. |
+| `EF.Functions.Like(u.Name, "E%")`, `u.Name.Substring(0, 3)` | `functions::like(u.name, "E%")`, `functions::substring(u.name, 0, 3)` | Functions of `linqrs::query::functions`, as Rust has no such methods. |
+| `u.Age >= 18 ? "adult" : "child"` | `if u.age >= 18 { "adult" } else { "child" }` | The same, as `CASE`. |
+| `(double)u.Age`, `Math.Abs(u.Age)` | `u.age as f64`, `u.age.abs()` | Also `round`, `floor`, `ceil`, `sqrt`, `powi` and `powf`. |
+
+**Do not join texts with `+`** in a closure: use `||` in [SQL by hand](#sql-by-hand). `u.name + "!"` compiles, but SQLite adds the two as numbers, so `execute_update(|u| u.name.set(u.name + "!"))` replaces a name by `0`.
+
+### Subqueries
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Users.Where(u => db.Orders.Any(o => o.UserId == u.Id))` | `db.user.where_(\|u\| db.order.where_(\|o\| o.user_id == u.id).any())` | The same, as `EXISTS`. |
+| `db.Users.Select(u => new { u.Name, Orders = db.Orders.Count(o => o.UserId == u.Id) })` | `db.user.select(\|u\| (u.name, db.order.where_(\|o\| o.user_id == u.id).count()))` | The same. |
+| `db.Users.Where(u => db.Orders.Select(o => o.UserId).Contains(u.Id))` | `db.user.where_(\|u\| db.order.select(\|o\| o.user_id).contains(&u.id))` | The same, as `IN`. |
+
+A subquery returns one value. For a list of rows, load [related entities](#related-entities).
+
+## Related entities
+
+```rust
+#[derive(Entity)]
+#[entity(table = "authors")]
+struct Author {
+    id: i64,
+    name: String,
+}
+
+#[derive(Entity)]
+#[entity(table = "blogs")]
+struct Blog {
+    id: i64,
+    name: String,
+    #[entity(foreign_key = Author)]
+    owner_id: i64,
+    #[entity(auto_include)]
+    owner: Author,             // always loaded
+    posts: Vec<Post>,          // loaded by include(|b| b.posts)
+}
+
+#[derive(Entity)]
+#[entity(table = "posts")]
+struct Post {
+    id: i64,
+    title: String,
+    stars: i32,
+    #[entity(foreign_key = Blog)]
+    blog_id: i64,
+    #[entity(foreign_key = Author)]
+    author_id: Option<i64>,
+    author: Option<Author>,    // loaded by include(|p| p.author)
+}
+```
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Blogs.Include(b => b.Posts)` | `db.blog.include(\|b\| b.posts)` | The foreign key must be declared, on either of the two entities. Without one, use a join. |
+| `db.Blogs.Include(b => b.Posts).ThenInclude(p => p.Author)` | `db.blog.include(\|b\| b.posts).then_include(\|p\| p.author)` | The same. |
+| `db.Blogs.Include(b => b.Posts.Where(p => p.Stars > 3).OrderBy(p => p.Id).Take(5))` | `db.blog.include(\|b\| b.posts.where_(\|p\| p.stars > 3).order_by(\|p\| p.id).take(5))` | The same: five posts of each blog. |
+| `Author? Author` | `author: Option<Author>` | `None` without `include`. |
+| `Navigation(b => b.Owner).AutoInclude()` | `#[entity(auto_include)] owner: Author` | A field that is no `Option` always needs a value, so every query that returns the entity joins it. Without `#[entity(auto_include)]`, the derive warns about that. |
+| `[ForeignKey("AuthorId")]`, `[InverseProperty("Author")]` | `#[entity(navigation = author_id)]` | Needed only when several foreign keys lead to the same entity. |
+| One SQL query, or `AsSplitQuery()` | Always one query for each navigation | No row is sent twice. In a transaction, all of them see the same state of the database. |
+
+Without `include`, a `Vec` is empty, as in Entity Framework. It does not tell whether there are posts.
+
+## Saving
+
+A context on a `SharedConnection` tracks the entities that its queries return.
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Users.Add(user)`, `AddRange` | `db.user.add(&user)`, `add_range` | The change waits for `save_changes`, as in Entity Framework. Related entities are not added with it. |
+| `user.Id` after `SaveChanges` | `added.key()` or `added.assign_key(&mut user)`, where `let added = db.user.add(&user)` | `add` only borrows the entity, so the key does not appear in it by itself. |
+| `user.Age++` | `user.age += 1; db.user.update(&user)` | `update` compares the entity with the values that were loaded. Only the changed columns are written, as in Entity Framework. |
+| `db.Users.Update(user)` for an entity that is not tracked | `db.user.update(&user)` | The same: all columns are written. |
+| `db.Users.Remove(user)` | `db.user.remove(&user)` | The same. |
+| `db.SaveChanges()` | `db.save_changes()`, `db.save_changes_async()` | All changes or none. Rows are written in the order that foreign keys and unique indexes need, as in Entity Framework. |
+| `blog.Posts.Add(post)` for a new blog | `db.blog.add(&blog).temporary_key()` as the `blog_id` of the post | A save does not look at navigations. The temporary key becomes the real one when both rows are written. |
+| `db.Users.AsNoTracking()` | `db.user.as_no_tracking()` | The same. |
+| `db.Entry(user).Reload()` | `db.user.reload(&mut user)`, `db.user.reload_async(&mut user)` | It returns `false` when the row is gone. |
+| `db.Entry(user).State = EntityState.Detached` | `db.user.detach(&user)` | The same. |
+| `db.ChangeTracker.Clear()`, `HasChanges()` | `db.source().discard_changes()`, `db.source().has_changes()` | They belong to the connection, which all tables share. |
+| `[ConcurrencyCheck]`, `[Timestamp]` | `#[entity(concurrency_token)]`, `#[entity(row_version)]` | A row version is an integer that each update raises by one, since SQLite has no type for it. |
+| `DbUpdateConcurrencyException` | `QueryError::RowNotFound` | Nothing is written. `reload` the entity, change it again and save. |
+
+The database generates a key that is a single integer, when it is `0`. `[Key]` is `#[entity(key)]`, and without it the key is the field `id`, or `user_id` for a `User`. Entity Framework also generates `Guid` keys: here, set one yourself, with `Uuid::new_v4()`.
+
+## Transactions and batches
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `using var tx = db.Database.BeginTransaction()` | `let tx = db.begin_transaction()`, `db.begin_transaction_async()` | It covers all tables of the context. |
+| `tx.Commit()`, `tx.Rollback()` | `tx.commit()`, `tx.rollback()`, `commit_async()`, `rollback_async()` | A transaction that is dropped without a commit is rolled back, as a disposed one is. |
+| `BeginTransaction(deferred: true)` of `SqliteConnection` | `db.source().begin_deferred_transaction()` | It takes the write lock only when it first writes. |
+| `CancellationToken` | Drop the future, for example with a timeout | What the operation had begun is rolled back on the next use of the connection. Its changes stay queued. |
+| Several queries in a transaction, to read one state of the database | `db.source().batch((db.user.count(), db.order.count()))`, `batch_async` | One call for a tuple of up to eight queries, or a `Vec`. It adds consistency, not speed: SQLite runs inside your program, so there are no round trips to save. |
+
+## Bulk updates and deletes
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Users.Where(u => u.Age < 18).ExecuteDelete()` | `db.user.where_(\|u\| u.age < 18).execute_delete()` | The same: it runs at once and returns the number of rows. |
+| `ExecuteUpdate(s => s.SetProperty(u => u.Age, u => u.Age + 1))` | `db.user.execute_update(\|u\| u.age.set(u.age + 1))` | `set` belongs to the column. |
+| `ExecuteUpdate(s => s.SetProperty(...).SetProperty(...))` | `db.user.execute_update(\|u\| (u.age.set(0), u.email.set(None)))` | A tuple of up to eight, or a `vec!`. |
+| `ExecuteUpdate(s => { if (reset) s.SetProperty(u => u.Email, (string?)null); })` (EF Core 10) | `db.user.execute_update(\|u, s\| { if reset { s.set(u.email, None); } })` | When nothing is set, the result is `QueryError::NothingToUpdate`, and no SQL runs. |
+
+All of them have an `_async` form. The context does not see such a change: `reload` the entities that it loaded before.
+
+## Query filters
+
+A context declares its filters in `on_model_creating`, which `new` calls:
+
+```rust
+use linqrs::query::OnModelCreating;
+
+impl OnModelCreating for AppDb {
+    fn on_model_creating(&mut self) {
+        query!(self.post.has_query_filter("SoftDeletion", |p| !p.is_deleted));
+    }
+}
+```
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `HasQueryFilter("SoftDeletion", p => !p.IsDeleted)` (EF Core 10) | `self.post.has_query_filter("SoftDeletion", \|p\| !p.is_deleted)` | A filter always has a name, so that a query can leave out one of several. |
+| A filter that reads `this.tenantId` for each query | A filter keeps the value that it was given with | The closure becomes SQL when the filter is declared. Call `db.on_model_creating()` after the value has changed. |
+| `db.Posts.IgnoreQueryFilters()` | `db.post.ignore_query_filters()` | It is about the tables that the query reads so far, so a table that is joined later keeps its filters. |
+| `db.Posts.IgnoreQueryFilters(["SoftDeletion"])` (EF Core 10) | `db.post.ignore_query_filters_named(["SoftDeletion"])` | A name of its own, as Rust has no overloads. |
+
+The filters also apply to subqueries, joins, includes and bulk changes. A filter belongs to the table of the context, so `Post::query()` has none.
+
+## SQL by hand
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Users.FromSql($"SELECT * FROM users WHERE name = {name}")` | `db.user.from_sql(sql!("SELECT * FROM users WHERE name = {name}"))` | The same: `{name}` becomes a parameter, never text of the SQL. Entities are tracked, and operators can follow. |
+| `db.Database.SqlQuery<int>($"SELECT age FROM users")` | `db.sql_query::<i32>(sql!("SELECT age FROM users"))` | Also for tuples and structs with `#[derive(Entity)]`. |
+| `db.Database.ExecuteSql($"DELETE FROM users WHERE age > {limit}")` | `db.execute_sql(sql!("DELETE FROM users WHERE age > {limit}"))`, `execute_sql_async` | The same. |
+| `FromSqlRaw(text)` | `db.user.from_sql(RawSql::trusted(text))` | The name says what the text has to be: never put what a user typed into it. |
+
+## Tables and migrations
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Database.EnsureCreated()` | `db.ensure_created()`, `db.ensure_created_async()` | It creates each table that is missing. Entity Framework does nothing when the database has any table. |
+| `db.Database.EnsureDeleted()` | `db.ensure_deleted()`, `db.ensure_deleted_async()` | It drops all tables and views. Entity Framework deletes the file, which an open connection does not allow here. |
+| `db.Database.Migrate()` | `db.migrate(MIGRATIONS)`, `db.migrate_async(MIGRATIONS)` | You write the migrations, as SQL. Entity Framework generates them with a tool that compares two versions of the model. |
+| `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. |
+| `[Index(nameof(Name))]`, `HasIndex(...).IsUnique()` | `#[entity(index)]`, `#[entity(unique)]` | On a field, or on the struct for several fields: `#[entity(index(blog_id, descending(stars)))]`. |
+| `HasOne<Blog>().WithMany().HasForeignKey(p => p.BlogId)` | `#[entity(foreign_key = Blog)]` | On the field. The type is checked when the program is compiled. |
+| `OnDelete(DeleteBehavior.SetNull)` | `on_delete = SetNull` beside `foreign_key` | Also `Cascade`, `Restrict` and `NoAction`, with the defaults of Entity Framework. There is no `ClientSetNull`, since a delete does not change the entities that you hold. |
+
+```rust
+use linqrs::query::Migration;
+
+const MIGRATIONS: &[Migration] = &[
+    Migration::new("20240301_create_users", "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"),
+    Migration::new("20240302_add_email", "ALTER TABLE users ADD COLUMN email TEXT"),
+];
+
+let applied = db.migrate_async(MIGRATIONS).await?;    // only those that the database does not have yet
+```
+
+Each migration runs in a transaction of its own. The names of keys, indexes and foreign keys are those of Entity Framework, such as `IX_posts_blog_id`. In a database without tables, `ensure_created` and `migrate` turn on write-ahead logging, as Entity Framework does.
+
+## Column types
+
+Values are stored as Entity Framework stores them on SQLite, so an ASP.NET Core application and a Rust one can use the same database.
+
+| .NET | Rust | Difference and reason |
+| --- | --- | --- |
+| `int`, `long`, `double`, `bool`, `string`, `byte[]` | `i32`, `i64`, `f64`, `bool`, `String`, `Vec<u8>` | The same. |
+| `string?`, `int?` | `Option<String>`, `Option<i32>` | The same. |
+| `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly` | `NaiveDateTime`, `DateTime<FixedOffset>`, `NaiveDate`, `NaiveTime` | Feature `chrono`, since the standard library has no dates. |
+| `Guid` | `Uuid` | Feature `uuid`. |
+| `decimal` | `Decimal` | Feature `rust_decimal`. Sums and comparisons are exact, also inside SQLite. |
+| `enum`, stored as a number | `#[derive(DbEnum)]` on the enum | A number without a variant is an error, since a Rust enum cannot hold one. |
+| `HasConversion<string>()` | `#[db_enum(text)]` on the enum | It applies to the enum in every column, not to one property. |
+| `[Flags] enum`, `HasFlag` | `BitFlags<T>`, `contains` | Feature `enumflags2`, a crate for sets of flags, which Rust enums are not. |
+| `HasConversion(...)` with your own functions | `FromValue` and `SqlValue` for a type of your own | The conversion belongs to the type, not to one property. |
+| `[Column("full_name", TypeName = "TEXT")]` | `#[entity(column = "full_name", sql_type = "TEXT")]` | The type is only used to create the column. |
+
+## Errors
+
+| Entity Framework | `QueryError` |
+| --- | --- |
+| `InvalidOperationException` of `First`, `Single`, `Last` or `ElementAt` without a row | `NoElements` |
+| `InvalidOperationException` of `Single` with a second row | `MoreThanOneElement` |
+| `DbUpdateConcurrencyException` | `RowNotFound` |
+| A value that the property cannot hold, such as `NULL` in an `int` | `Conversion`, with the column, the type and the value |
+| A temporary key that cannot be replaced | `TemporaryKey` |
+| `ExecuteUpdate` that sets nothing | `NothingToUpdate` |
+| A migration that fails | `Migration`, with its id and the cause |
+| `SqliteException`, `DbUpdateException` | `Database`, with the error of the driver |
+
+After a save fails, its changes stay queued. Correct the entity and pass it to `update` again, or drop its changes with `detach`.
+
+## What is missing
+
+| Entity Framework | Instead |
+| --- | --- |
+| Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
+| Navigations in `Where` and `Select`, such as `p.Blog.Name` | A join or a [subquery](#subqueries). |
+| `Add` of an entity together with its related entities | `add` for each of them, with `temporary_key()`. |
+| Many-to-many relations without an entity for the table between | An entity for that table, then `include` and `then_include`. |
+| Lazy loading, `Entry(blog).Collection(b => b.Posts).Load()` | `include`, or a query on the other table. |
+| Migrations generated from the model, `dotnet ef` | SQL by hand. `TableSchema::of::<Post>()` shows the SQL of a table and its indexes. |
+| Texts joined with `+`, parts of a date such as `p.CreatedAt.Year` | [SQL by hand](#sql-by-hand), or do it in Rust after the query. |
+| Owned and complex types, table inheritance, shadow properties | Fields of the entity itself. |
+| `HasDefaultValue`, `HasComputedColumnSql` | Set the value in Rust before `add`. |
+| `CreateSavepoint()` in a transaction | `save_changes` has a savepoint of its own. For others, use `execute_sql`. |
+| Compiled queries, interceptors, retries on failure | Nothing yet. |
