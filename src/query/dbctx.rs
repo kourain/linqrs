@@ -905,8 +905,9 @@ pub trait DbContext {
 
     /// A query of the rows that SQL written by hand returns, like `Database.SqlQuery<T>`, for what a
     /// query closure cannot express. `T` is a value such as `i64` or `Option<String>`, a tuple of
-    /// values, or a struct with `#[derive(Entity)]`: see [`RawSql::query`]. The rows are not tracked;
-    /// for those of a table that are, call [`from_sql`](Queryable::from_sql) on it.
+    /// values, or a struct with `#[derive(Entity)]`: see [`RawSql::query`]. The rows are not tracked,
+    /// nor are entities that are joined with a struct; for the rows of a table, which are, call
+    /// [`from_sql`](Queryable::from_sql) on it.
     ///
     /// ```ignore
     /// let ages: Vec<i32> = db.sql_query(sql!("SELECT age FROM users WHERE id > {}", 7)).to_list()?;

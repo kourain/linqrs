@@ -47,7 +47,7 @@ pub(crate) fn check(source: &Source, node: &Node) {
         }
     });
     if let Some(name) = missing {
-        panic!("the query has no column `{name}` here: after `distinct`, a group or a set operation, only the columns that `select` chose before it are left");
+        panic!("the query has no column `{name}` here: after `distinct`, a group, a set operation or a join, only the columns that `select` chose before it are left");
     }
 }
 

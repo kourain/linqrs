@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use super::expr::{Column, IntoExpr, Node};
-use super::{Entity, FromRow, FromValue, QueryModel, QuerySource, Queryable, Source, Unordered, Value};
+use super::{Entity, FromRow, FromValue, JoinOperand, QueryModel, QuerySource, Queryable, Source, Unordered, Value};
 #[cfg(feature = "sql")]
 use super::{AsyncExecutor, Dialect, Executor, QueryError, SqlQuery};
 
@@ -301,6 +301,12 @@ impl<T: SqlRow> QuerySource for SqlRows<T> {
         T::row_columns(first)
     }
 }
+
+#[diagnostic::do_not_recommend]
+impl<T: SqlRow, O, S> JoinOperand<SqlRows<T>, T> for Queryable<SqlRows<T>, T, O, S> {}
+
+#[diagnostic::do_not_recommend]
+impl<T: SqlRow, O, S> JoinOperand<SqlRows<T>, T> for &Queryable<SqlRows<T>, T, O, S> {}
 
 /// What a row of SQL written by hand is read as: a value of one column, such as `i64` or
 /// `Option<String>`, a tuple of up to eight of them, or a struct, for which `#[derive(Entity)]`

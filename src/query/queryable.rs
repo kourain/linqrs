@@ -214,6 +214,21 @@ impl<E, R, O, S> QueryOperand<E, R> for &Queryable<E, R, O, S> {
     }
 }
 
+/// A query that can be the inner side of [`Queryable::join`] and the other joins: one of an entity, or
+/// one of the rows of SQL written by hand, by value or by reference.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be the inner side of a join",
+    note = "a join reads the whole rows of one table or of `sql_query`: call `select` after `join`, and to join a third table, call `join` on the joined query"
+)]
+pub trait JoinOperand<E, R>: QueryOperand<E, R> {}
+
+// `do_not_recommend` lets the error for another query say the above, not what these need.
+#[diagnostic::do_not_recommend]
+impl<E: Entity, O, S> JoinOperand<E, E> for Queryable<E, E, O, S> {}
+
+#[diagnostic::do_not_recommend]
+impl<E: Entity, O, S> JoinOperand<E, E> for &Queryable<E, E, O, S> {}
+
 /// Wraps `state` in a subquery when `nest` is set.
 ///
 /// # Panics
@@ -625,12 +640,12 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
 
     fn join_condition<I, K, OK, IK>(outer_key: OK, inner_key: IK) -> Node
     where
-        I: Entity,
+        I: QuerySource,
         OK: FnOnce(&E::Columns) -> Expr<K>,
         IK: FnOnce(&I::Columns) -> Expr<K>,
     {
         let outer = outer_key(&E::columns_at(Some(0))).into_node();
-        let inner = inner_key(&I::columns_in(Some(E::TABLES))).into_node();
+        let inner = inner_key(&I::columns_at(Some(E::TABLES))).into_node();
         Node::Binary(BinaryOp::Eq, Box::new(outer), Box::new(inner))
     }
 
@@ -662,10 +677,10 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// );
     /// ```
     #[track_caller]
-    pub fn join<I, K, Q, OK, IK>(&self, inner: Q, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, I), Unordered, S>
+    pub fn join<I, RI, K, Q, OK, IK>(&self, inner: Q, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, RI), Unordered, S>
     where
-        I: Entity,
-        Q: QueryOperand<I, I>,
+        I: QuerySource,
+        Q: JoinOperand<I, RI>,
         OK: FnOnce(&E::Columns) -> Expr<K>,
         IK: FnOnce(&I::Columns) -> Expr<K>,
     {
@@ -700,10 +715,10 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// );
     /// ```
     #[track_caller]
-    pub fn left_join<I, K, Q, OK, IK>(&self, inner: Q, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, Option<I>), Unordered, S>
+    pub fn left_join<I, RI, K, Q, OK, IK>(&self, inner: Q, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (R, Option<RI>), Unordered, S>
     where
-        I: Entity,
-        Q: QueryOperand<I, I>,
+        I: QuerySource,
+        Q: JoinOperand<I, RI>,
         OK: FnOnce(&E::Columns) -> Expr<K>,
         IK: FnOnce(&I::Columns) -> Expr<K>,
     {
@@ -737,10 +752,10 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// );
     /// ```
     #[track_caller]
-    pub fn right_join<I, K, Q, OK, IK>(&self, inner: Q, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (Option<R>, I), Unordered, S>
+    pub fn right_join<I, RI, K, Q, OK, IK>(&self, inner: Q, outer_key: OK, inner_key: IK) -> Queryable<(E, I), (Option<R>, RI), Unordered, S>
     where
-        I: Entity,
-        Q: QueryOperand<I, I>,
+        I: QuerySource,
+        Q: JoinOperand<I, RI>,
         OK: FnOnce(&E::Columns) -> Expr<K>,
         IK: FnOnce(&I::Columns) -> Expr<K>,
     {
@@ -775,10 +790,10 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// );
     /// ```
     #[track_caller]
-    pub fn select_many<I, Q>(&self, inner: Q) -> Queryable<(E, I), (R, I), Unordered, S>
+    pub fn select_many<I, RI, Q>(&self, inner: Q) -> Queryable<(E, I), (R, RI), Unordered, S>
     where
-        I: Entity,
-        Q: QueryOperand<I, I>,
+        I: QuerySource,
+        Q: JoinOperand<I, RI>,
     {
         self.joined(JoinKind::Cross, inner.into_model(), None)
     }

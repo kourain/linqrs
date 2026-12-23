@@ -2,7 +2,7 @@
 //! The seeds are fixed, so a failure repeats.
 
 use linqrs::query::macro_support as sql;
-use linqrs::query::{Entity, Expr, IntoExpr, Queryable, SeaQuery, Sqlite, Unordered};
+use linqrs::query::{Entity, Expr, FromRow, IntoExpr, JoinOperand, QuerySource, Queryable, SeaQuery, SqlRows, Sqlite, Unordered};
 use linqrs::sql;
 use rusqlite::Connection;
 
@@ -371,5 +371,217 @@ fn chains_of_operators_return_the_same_rows() {
             let expected = expected.iter().any(|found| found.as_deref() == name);
             assert_eq!(contains.execute_on(&connection).unwrap(), expected, "{}.contains({name:?})\n{}", chain.log, contains.to_sql(&Sqlite).sql);
         }
+    }
+}
+
+/// A row that random joins read, from a table or from SQL that returns values.
+trait Row: FromRow + Clone + PartialEq + std::fmt::Debug {
+    type Source: QuerySource;
+
+    fn numbers(&self) -> [Option<i64>; 2];
+
+    /// The same two numbers, the id and the size, as expressions.
+    fn columns(columns: &<Self::Source as QuerySource>::Columns) -> [Expr<Option<i64>>; 2];
+}
+
+impl Row for Item {
+    type Source = Item;
+
+    fn numbers(&self) -> [Option<i64>; 2] {
+        [Some(self.id), self.size]
+    }
+
+    fn columns(i: &Columns) -> [Expr<Option<i64>>; 2] {
+        [sql::some(i.id.into_expr()), i.size.into_expr()]
+    }
+}
+
+type Numbers = (i64, Option<i64>);
+
+impl Row for Numbers {
+    type Source = SqlRows<Numbers>;
+
+    fn numbers(&self) -> [Option<i64>; 2] {
+        [Some(self.0), self.1]
+    }
+
+    fn columns((id, size): &<SqlRows<Numbers> as QuerySource>::Columns) -> [Expr<Option<i64>>; 2] {
+        [sql::some(id.into_expr()), size.into_expr()]
+    }
+}
+
+/// A side of a join: a query, the rows it stands for, and how it was built.
+struct Side<R: Row> {
+    query: Queryable<R::Source, R>,
+    rows: Vec<R>,
+    log: String,
+}
+
+impl Side<Item> {
+    fn items(random: &mut Random, items: &[Item]) -> Self {
+        let Chain { query, rows, log, .. } = Chain::random(random, items, true);
+        Side { query, rows, log }
+    }
+}
+
+impl Side<Numbers> {
+    fn numbers(random: &mut Random, items: &[Item]) -> Self {
+        let least = random.below(8) as i64;
+        let mut query = sql!("SELECT id, size FROM items WHERE id > {least}").query::<Numbers>();
+        let mut rows: Vec<Numbers> = items.iter().filter(|item| item.id > least).map(|item| (item.id, item.size)).collect();
+        let mut log = format!("sql_query(id > {least})");
+        for _ in 0..random.below(3) {
+            match random.below(3) {
+                0 => {
+                    let size = random.below(3) as i64;
+                    query = query.where_(|(_, found)| sql::ne(found.into_expr(), sql::value(&Some(size))));
+                    rows.retain(|(_, found)| *found != Some(size));
+                    log += &format!(".where_(size != {size})");
+                }
+                1 => {
+                    let (skip, take) = (random.below(6), random.below(12));
+                    query = query.order_by(|(id, _)| id.into_expr()).skip(skip).take(take).where_(|_| sql::value(&true));
+                    rows.sort();
+                    rows = rows.into_iter().skip(skip as usize).take(take as usize).collect();
+                    log += &format!(".order_by(id).skip({skip}).take({take})");
+                }
+                _ => {
+                    query = query.concat(&query);
+                    rows.extend(rows.clone());
+                    log += ".concat(itself)";
+                }
+            }
+        }
+        Side { query, rows, log }
+    }
+}
+
+/// A comparison of two numbers of a joined row, each from one of its sides or a literal.
+#[derive(Debug)]
+struct Comparison {
+    operator: u64,
+    operands: [Result<(usize, usize), Option<i64>>; 2],
+    is_negated: bool,
+}
+
+impl Comparison {
+    fn random(random: &mut Random) -> Self {
+        let mut operand = || match random.below(6) {
+            0 => Err(None),
+            1 => Err(Some(random.below(3) as i64)),
+            _ => Ok((random.below(2) as usize, random.below(2) as usize)),
+        };
+        let operands = [operand(), operand()];
+        Self { operator: random.below(6), operands, is_negated: random.flip() }
+    }
+
+    fn sql(&self, sides: &[[Expr<Option<i64>>; 2]; 2]) -> Expr<bool> {
+        let [left, right] = self.operands.map(|operand| match operand {
+            Ok((side, column)) => sides[side][column].clone(),
+            Err(None) => sql::null(),
+            Err(number) => sql::value(&number),
+        });
+        let compared = match self.operator {
+            0 => sql::eq(left, right),
+            1 => sql::ne(left, right),
+            2 => sql::lt(left, right),
+            3 => sql::le(left, right),
+            4 => sql::gt(left, right),
+            _ => sql::ge(left, right),
+        };
+        if self.is_negated { sql::not(compared) } else { compared }
+    }
+
+    /// Both numbers of a side that has no row are `None`.
+    fn holds(&self, sides: &[[Option<i64>; 2]; 2]) -> bool {
+        let [left, right] = self.operands.map(|operand| operand.map_or_else(|number| number, |(side, column)| sides[side][column]));
+        let compared = match (self.operator, left.zip(right)) {
+            (0, _) => left == right,
+            (1, _) => left != right,
+            (2, Some((left, right))) => left < right,
+            (3, Some((left, right))) => left <= right,
+            (4, Some((left, right))) => left > right,
+            (5, Some((left, right))) => left >= right,
+            _ => false,
+        };
+        compared != self.is_negated
+    }
+}
+
+/// The rows of a join, where `None` stands for a side without a match.
+type Pairs<A, B> = Vec<(Option<A>, Option<B>)>;
+
+fn check_join<A: Row, B: Row>(connection: &Connection, random: &mut Random, left: Side<A>, right: Side<B>)
+where
+    for<'a> &'a Queryable<B::Source, B>: JoinOperand<B::Source, B>,
+{
+    let (kind, key) = (random.below(4), random.below(2) as usize);
+    let (first, second, is_and) = (Comparison::random(random), Comparison::random(random), random.flip());
+    let name = ["join", "left_join", "right_join", "select_many"][kind as usize];
+    let log = format!("{}.{name}({}) on {}, {first:?} {} {second:?}", left.log, right.log, ["id", "size"][key], if is_and { "&&" } else { "||" });
+
+    let numbers = |pair: &(Option<A>, Option<B>)| [pair.0.as_ref().map_or([None; 2], A::numbers), pair.1.as_ref().map_or([None; 2], B::numbers)];
+    // A key that is missing matches nothing, as in Entity Framework.
+    let matches = |a: &A, b: &B| kind == 3 || (a.numbers()[key].is_some() && a.numbers()[key] == b.numbers()[key]);
+    let mut expected: Pairs<A, B> = Vec::new();
+    for a in &left.rows {
+        let before = expected.len();
+        expected.extend(right.rows.iter().filter(|b| matches(a, b)).map(|b| (Some(a.clone()), Some(b.clone()))));
+        if kind == 1 && expected.len() == before {
+            expected.push((Some(a.clone()), None));
+        }
+    }
+    if kind == 2 {
+        expected.extend(right.rows.iter().filter(|b| !left.rows.iter().any(|a| matches(a, b))).map(|b| (None, Some(b.clone()))));
+    }
+    expected.retain(|pair| {
+        let sides = numbers(pair);
+        if is_and { first.holds(&sides) && second.holds(&sides) } else { first.holds(&sides) || second.holds(&sides) }
+    });
+    expected.sort_by_key(numbers);
+
+    let (outer_key, inner_key) = (|a: &<A::Source as QuerySource>::Columns| A::columns(a)[key].clone(), |b: &<B::Source as QuerySource>::Columns| B::columns(b)[key].clone());
+    macro_rules! check {
+        ($joined:expr, $sides:expr) => {{
+            let joined = $joined.where_(|(a, b)| {
+                let sides = [A::columns(a), B::columns(b)];
+                if is_and { sql::and(first.sql(&sides), second.sql(&sides)) } else { sql::or(first.sql(&sides), second.sql(&sides)) }
+            });
+            let text = format!("{log}\n{}", joined.to_sql(&Sqlite).sql);
+            let mut found: Pairs<A, B> = joined.to_list_on(connection).unwrap_or_else(|error| panic!("{error}\n{text}")).into_iter().map($sides).collect();
+            found.sort_by_key(numbers);
+            assert_eq!(found, expected, "{text}");
+            assert_eq!(joined.count().execute_on(connection).unwrap(), expected.len(), "{text}");
+
+            let text = joined.translate(&SeaQuery).to_string(sea_query::SqliteQueryBuilder);
+            let mut statement = connection.prepare(&text).unwrap_or_else(|error| panic!("{error}\n{log}\n{text}"));
+            // The columns of the inner side follow those of the outer one, each with its two numbers first.
+            let sides = statement.query_map([], |row| Ok([[row.get(0)?, row.get(1)?], [row.get(A::WIDTH)?, row.get(A::WIDTH + 1)?]]));
+            let mut found: Vec<[[Option<i64>; 2]; 2]> = sides.unwrap().map(Result::unwrap).collect();
+            found.sort();
+            assert_eq!(found, expected.iter().map(numbers).collect::<Vec<_>>(), "{log}\n{text}");
+        }};
+    }
+    match kind {
+        0 => check!(left.query.join(&right.query, outer_key, inner_key), |(a, b)| (Some(a), Some(b))),
+        1 => check!(left.query.left_join(&right.query, outer_key, inner_key), |(a, b)| (Some(a), b)),
+        2 => check!(left.query.right_join(&right.query, outer_key, inner_key), |(a, b)| (a, Some(b))),
+        _ => check!(left.query.select_many(&right.query), |(a, b)| (Some(a), Some(b))),
+    }
+}
+
+#[test]
+fn joins_return_the_same_pairs() {
+    let (connection, items) = items();
+    let mut random = Random(0xD1B5_4A32_D192_ED03);
+    for _ in 0..500 {
+        let (left, right) = (Side::items(&mut random, &items), Side::items(&mut random, &items));
+        check_join(&connection, &mut random, left, right);
+        let (left, right) = (Side::items(&mut random, &items), Side::numbers(&mut random, &items));
+        check_join(&connection, &mut random, left, right);
+        let (left, right) = (Side::numbers(&mut random, &items), Side::items(&mut random, &items));
+        check_join(&connection, &mut random, left, right);
+        let (left, right) = (Side::numbers(&mut random, &items), Side::numbers(&mut random, &items));
+        check_join(&connection, &mut random, left, right);
     }
 }

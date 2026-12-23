@@ -334,6 +334,9 @@ fn operators_apply_to_values() {
     );
     assert_eq!(query!(ages.where_(|age| age > 17).order_by_descending(|age| age)).to_list().unwrap(), [65, 34, 25, 25]);
     assert_eq!(query!(ages.distinct().order_by(|age| age).select(|age| age * 2)).to_list().unwrap(), [34, 50, 68, 130]);
+    let mut doubled = query!(ages.select(|age| age * 2)).to_list().unwrap();
+    doubled.sort();
+    assert_eq!(doubled, [34, 50, 50, 68, 130]);
     assert_eq!(query!(ages.order_by(|age| age).skip(1).take(2).where_(|age| [25, 65].contains(&age))).to_list().unwrap(), [25, 25]);
     assert_eq!(query!(ages.where_(|age| [17, 65].contains(age)).sum(|age| age)).execute().unwrap(), 82);
     assert_eq!(query!(ages.group_by(|age| age).where_(|g| g.count() > 1).select(|g| g.key())).to_list().unwrap(), [25]);
@@ -346,6 +349,35 @@ fn operators_apply_to_values() {
     assert_eq!(query!(counts.where_(|(_, count)| count == 1).order_by_descending(|(user, _)| user).select(|(user, count)| (user, count + 1))).to_list().unwrap(), [(4, 2), (3, 2)]);
     let joined = query!(counts.join(&db.user, |(user, _)| user, |u| u.id).order_by(|(_, u)| u.name).select(|((_, count), u)| (u.name, count)));
     assert_eq!(joined.to_list().unwrap(), [("Alice".to_owned(), 1), ("Anna".to_owned(), 2), ("Chris".to_owned(), 1)]);
+
+    // On the inner side of a join.
+    let names = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let joined = query!(db.user.join(&counts, |u| u.id, |(user, _)| user).where_(|(u, (_, count))| u.age > 17 || count > 1).order_by(|(u, _)| u.id));
+    assert_eq!(
+        joined.to_sql(&Sqlite).sql,
+        r#"SELECT "j0"."id", "j0"."name", "j0"."age", "j0"."email", "j1"."c0", "j1"."c1" FROM "users" AS "j0" INNER JOIN (WITH j1(c0, c1) AS (SELECT user_id, count(*) FROM orders GROUP BY user_id) SELECT * FROM j1) AS "j1" ON "j0"."id" = "j1"."c0" WHERE "j0"."age" > ? OR "j1"."c1" > ? ORDER BY "j0"."id""#
+    );
+    assert_eq!(joined.to_list().unwrap().into_iter().map(|(user, count)| (user.name, count)).collect::<Vec<_>>(), [("Anna".to_owned(), (1, 2)), ("Alice".to_owned(), (3, 1)), ("Chris".to_owned(), (4, 1))]);
+    let ids = db.sql_query::<i64>(sql!("SELECT id FROM users WHERE age < {}", 30));
+    let without = query!(db.order.left_join(&ids, |o| o.user_id, |id| id).order_by(|(o, _)| o.id));
+    assert_eq!(without.to_list().unwrap().into_iter().map(|(order, id)| (order.id, id)).collect::<Vec<_>>(), [(1, Some(1)), (2, Some(1)), (3, None), (4, None)]);
+    assert_eq!(query!(without.where_(|(_, id)| id != 1).select(|(o, _)| o.id)).to_list().unwrap(), [3, 4]);
+    let young = query!(ids.where_(|id| id > 1));
+    let unsold = query!(db.order.right_join(&young, |o| o.user_id, |id| id).order_by(|(_, id)| id)).to_list().unwrap();
+    assert_eq!(unsold.into_iter().map(|(order, id)| (order.is_none(), id)).collect::<Vec<_>>(), [(true, 2), (true, 5)]);
+    let pairs = query!(db.user.where_(|u| u.id == 1).select_many(ages.where_(|age| age > 30)).order_by(|(_, age)| age).select(|(u, age)| (u.name, age)));
+    assert_eq!(pairs.to_list().unwrap(), [("Anna".to_owned(), 34), ("Anna".to_owned(), 65)]);
+    let three = query!(db.user.join(&db.order, |u| u.id, |o| o.user_id).join(&counts, |(u, _)| u.id, |(user, _)| user).where_(|(_, (_, count))| count > 1).select(|((u, o), (_, count))| (u.name, o.id, count)).order_by(|((_, o), _)| o.id));
+    assert_eq!(three.to_list().unwrap(), [("Anna".to_owned(), 1, 2), ("Anna".to_owned(), 2, 2)]);
+    // A `select` before the join chooses what is read, and the closures still take the columns of the SQL.
+    let swapped = query!(db.sql_query::<(i64, i64)>(sql!("SELECT user_id, count(*) FROM orders GROUP BY user_id")).select(|(user, count)| (count, user)));
+    let swapped = query!(db.user.join(swapped, |u| u.id, |(user, _)| user).order_by(|(u, _)| u.id)).to_list().unwrap();
+    assert_eq!(swapped.into_iter().map(|(user, row)| (user.id, row)).collect::<Vec<_>>(), [(1, (2, 1)), (3, (1, 3)), (4, (1, 4))]);
+    let missing = panic_of(|| query!(db.user.join(ages.select(|age| age + 1), |u| u.age, |age| age)));
+    assert!(missing.contains("no column `value`") && missing.contains("or a join, only the columns that `select` chose"), "{missing}");
+    let spending = db.sql_query::<Spending>(RawSql::trusted(SPENDING));
+    let spenders = query!(db.user.join(&spending, |u| u.name, |s| s.name).where_(|(_, s)| s.total > Some(9.0)).order_by(|(u, _)| u.name).select(|(u, _)| u.name));
+    assert_eq!(spenders.to_list().unwrap(), names("Alice Anna"));
 
     // The methods of a value.
     let emails = db.sql_query::<Option<String>>(sql!("SELECT email FROM users"));
@@ -389,7 +421,11 @@ fn a_struct_is_read_by_the_names_of_its_columns() {
 
     // The rows are no rows of a table, so nothing is tracked.
     assert_eq!(names(db.sql_query::<User>(sql!("SELECT * FROM users WHERE id = 1")).to_list().unwrap()), ["Anna"]);
+    assert_eq!(query!(db.user.join(&spending, |u| u.name, |s| s.name)).to_list().unwrap().len(), 5);
     assert_eq!(db.source().tracked_count(), 0);
+    let ids = db.sql_query::<i64>(sql!("SELECT id FROM users WHERE id < {}", 3));
+    assert_eq!(query!(db.user.join(&ids, |u| u.id, |id| id)).to_list().unwrap().len(), 2);
+    assert_eq!(db.source().tracked_count(), 2);
 }
 
 #[test]
@@ -546,6 +582,8 @@ fn raw_sql_from_sea_query_runs() {
         ages.clone();
         query!(pairs.join(&users, |(user, _)| user, |u| u.id).order_by(|(_, u)| u.id).select(|((_, count), u)| (u.name, count)));
         query!(db.order.left_join(&users, |o| o.user_id, |u| u.id).where_(|(_, u)| u.name != "Alice").order_by(|(o, _)| o.id).select(|(o, _)| o.id));
+        query!(db.user.join(&pairs, |u| u.id, |(user, _)| user).order_by(|(u, _)| u.id).select(|(u, (_, count))| (u.name, count)));
+        query!(db.user.select_many(query!(ages.where_(|age| age < 30))).order_by(|(u, _)| u.id).select(|(u, age)| (u.id, age)));
         query!(users.select(|u| u.age).union(&ages).order_by(|u| u.age));
         query!(users.group_by(|u| u.age).order_by(|g| g.key()).select(|g| (g.key(), g.count())));
     }

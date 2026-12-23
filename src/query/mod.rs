@@ -100,7 +100,7 @@ pub use linqrs_macros::{DbEnum, Entity};
 pub use linqrs_macros::DbContext;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};
 pub use projection::Projection;
-pub use queryable::{Ordered, QueryOperand, Queryable, Scalar, Unordered};
+pub use queryable::{JoinOperand, Ordered, QueryOperand, Queryable, Scalar, Unordered};
 pub use raw::{RawSql, SqlPart, SqlRow, SqlRows};
 pub use row::{FromRow, FromValue, QueryError, RowReader};
 #[cfg(feature = "sea-query")]
