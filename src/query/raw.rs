@@ -245,7 +245,7 @@ impl<E: Entity, S: Clone> Queryable<E, E, Unordered, S> {
     /// Reads the entities that `sql` returns instead of the whole table, like `FromSql`. The SQL
     /// returns every column of the entity by its name, in any order. The entities are tracked as
     /// those of the table are, and every operator applies to them, also `include_many` and
-    /// `execute_update`.
+    /// `execute_update`, as do the query filters of the table.
     ///
     /// The SQL is a subquery, so it must be a `SELECT`. Its `ORDER BY` says which rows a `LIMIT` in
     /// it keeps; for the order of the result, call `order_by`.
@@ -274,7 +274,7 @@ impl<E: Entity, S: Clone> Queryable<E, E, Unordered, S> {
     pub fn from_sql(&self, sql: RawSql) -> Self {
         let table = self.model();
         assert!(
-            matches!(table.source, Source::Table { .. }) && table.is_bare(),
+            table.is_table(),
             "`from_sql` starts a query: call it on the table, before `where_`, `take` and the other operators"
         );
         let mut model = QueryModel::new(Source::Sql {
@@ -284,6 +284,8 @@ impl<E: Entity, S: Clone> Queryable<E, E, Unordered, S> {
             alias: None,
         });
         model.no_tracking = table.no_tracking;
+        model.filter = table.filter.clone();
+        model.query_filters = table.query_filters.clone();
         Queryable::from_parts(model, self.source().clone())
     }
 }

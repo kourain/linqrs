@@ -89,7 +89,8 @@ pub fn derive_db_enum(input: TokenStream) -> TokenStream {
 /// Implements `DbContext` for a struct of `Table<E, S>` fields on one source `S`, like an
 /// Entity Framework `DbContext` with its `DbSet` properties, and adds `new(source)`, which binds
 /// every table to the source. A field of type `S` receives the source too, and any other field
-/// starts from its default.
+/// starts from its default. `new` then calls `on_model_creating` of a context that implements
+/// `OnModelCreating`, which gives its tables their query filters.
 ///
 /// ```ignore
 /// use linqrs::query::{DbContext, SharedConnection, Table};

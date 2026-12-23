@@ -715,6 +715,42 @@ where
 
 // Contexts
 
+/// What a context sets up when it is made, like the `OnModelCreating` that an Entity Framework
+/// `DbContext` overrides: the query filters of its tables. The `new` of `#[derive(DbContext)]`
+/// calls it for a context that implements it.
+///
+/// The filters keep the values they were given with, such as the tenant. Call it again after a value
+/// changed: a filter takes the place of the one with its name.
+///
+/// A context with a type parameter implements it for every type, as in
+/// `impl<S: DataSource> OnModelCreating for AppDb<S>`. Its `new` is the same for all of them, so it
+/// does not call an implementation for one type only.
+///
+/// ```ignore
+/// use linqrs::query::{DbContext, OnModelCreating, Table};
+///
+/// #[derive(DbContext)]
+/// struct AppDb {
+///     post: Table<Post, SqlitePool>,
+///     comment: Table<Comment, SqlitePool>,
+/// }
+///
+/// impl OnModelCreating for AppDb {
+///     fn on_model_creating(&mut self) {
+///         query!(self.post.has_query_filter("SoftDeletion", |p| !p.is_deleted));
+///         query!(self.comment.has_query_filter("SoftDeletion", |c| !c.is_deleted));
+///     }
+/// }
+///
+/// let db = AppDb::new(pool);
+/// let posts = db.post.to_list_async().await?;                             // WHERE NOT "is_deleted"
+/// let all = db.post.ignore_query_filters().to_list_async().await?;
+/// ```
+pub trait OnModelCreating {
+    /// Sets up the tables of the context.
+    fn on_model_creating(&mut self);
+}
+
 /// A database context: a struct of [`Table`]s on one source, like an Entity Framework
 /// `DbContext` with its `DbSet` properties. `#[derive(DbContext)]` implements it, with a
 /// `new(source)` that binds every table to the source.

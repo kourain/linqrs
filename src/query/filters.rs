@@ -1,0 +1,189 @@
+//! Filters that a table gives to each of its queries, like the global query filters of Entity
+//! Framework.
+
+use super::queryable::{and, join_operand};
+use super::{Entity, Expr, Node, QueryModel, Queryable, Source, Unordered, semantics};
+
+/// The query filters that a query applies. They are a part of its `WHERE` condition, so that nothing
+/// that reads the model can miss them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct QueryFilters {
+    /// The name and the condition of each filter.
+    named: Vec<(&'static str, Node)>,
+    /// The other parts of the `WHERE` condition, which stay when the filters go.
+    own: Vec<Node>,
+}
+
+impl QueryModel {
+    /// Adds `condition` to the `WHERE` condition.
+    pub(crate) fn restrict(&mut self, condition: Node) {
+        if !self.query_filters.named.is_empty() {
+            self.query_filters.own.push(condition.clone());
+        }
+        self.filter = and(self.filter.take(), Some(condition));
+    }
+
+    /// Gives a table the filter `name`, in the place of the one it has by that name.
+    fn set_query_filter(&mut self, name: &'static str, condition: Node) {
+        let named = &mut self.query_filters.named;
+        match named.iter_mut().find(|(other, _)| *other == name) {
+            Some((_, other)) => *other = condition,
+            None => named.push((name, condition)),
+        }
+        self.combine_query_filters();
+    }
+
+    /// Writes the `WHERE` condition again, after a change of the filters.
+    fn combine_query_filters(&mut self) {
+        let QueryFilters { named, own } = &self.query_filters;
+        let conditions = named.iter().map(|(_, condition)| condition).chain(own);
+        self.filter = conditions.cloned().map(Some).reduce(and).flatten();
+    }
+
+    /// Takes the filters whose name `is_ignored` accepts from every table of the query. What is left
+    /// is the query as it would be if the tables did not have them.
+    pub(crate) fn ignore_query_filters(&mut self, is_ignored: &dyn Fn(&str) -> bool) {
+        if !self.query_filters.named.is_empty() {
+            self.query_filters.named.retain(|(name, _)| !is_ignored(name));
+            self.combine_query_filters();
+            if self.query_filters.named.is_empty() {
+                self.query_filters.own.clear();
+            }
+        }
+        self.source.ignore_query_filters(is_ignored);
+    }
+
+    /// Whether the query is a table with nothing but its query filters.
+    pub(crate) fn is_table(&self) -> bool {
+        let mut model = self.clone();
+        model.ignore_query_filters(&|_| true);
+        matches!(model.source, Source::Table { .. }) && model.is_bare()
+    }
+}
+
+impl Source {
+    fn ignore_query_filters(&mut self, is_ignored: &dyn Fn(&str) -> bool) {
+        match self {
+            Source::Table { .. } | Source::Sql { .. } => {}
+            Source::Subquery { query, alias } => {
+                query.ignore_query_filters(is_ignored);
+                if let Some(position) = *alias {
+                    // Without its filters, the side of a join may be the table itself again.
+                    *self = join_operand((**query).clone(), position);
+                }
+            }
+            Source::Join { left, right, .. } => {
+                left.ignore_query_filters(is_ignored);
+                right.ignore_query_filters(is_ignored);
+            }
+            Source::Compound { left, right, .. } => {
+                left.ignore_query_filters(is_ignored);
+                right.ignore_query_filters(is_ignored);
+            }
+        }
+    }
+}
+
+/// Whether one of `names` is the name of a filter.
+pub(crate) fn named<N: AsRef<str>>(names: impl IntoIterator<Item = N>) -> impl Fn(&str) -> bool {
+    let names: Vec<N> = names.into_iter().collect();
+    move |name| names.iter().any(|ignored| ignored.as_ref() == name)
+}
+
+impl<E: Entity, S> Queryable<E, E, Unordered, S> {
+    /// Gives the table a filter that all its queries apply, like `HasQueryFilter` of Entity
+    /// Framework: to show no rows that are marked as deleted, or only those of one tenant. A context
+    /// declares its filters in `OnModelCreating`.
+    ///
+    /// Every query that starts from the table has the filter: those that count, find by key, join,
+    /// include or combine rows, `from_sql`, `execute_update` and `execute_delete`. `reload`,
+    /// `save_changes` and SQL that names the table itself do not. A query leaves the filters out with
+    /// [`ignore_query_filters`](Queryable::ignore_query_filters).
+    ///
+    /// A table can have several filters. The `name` tells them apart: a second filter of the same
+    /// name takes the place of the first. The values that the closure uses are those of now, so give
+    /// the filter again when they change. To take one away, assign the table without it:
+    /// `self.post = self.post.ignore_query_filters_named(["Tenant"])`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when it is called on a query, after an operator such as `where_` or `take`.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Value};
+    /// #[derive(Entity)]
+    /// #[entity(table = "posts")]
+    /// struct Post { id: i64, tenant_id: i64, is_deleted: bool }
+    ///
+    /// let tenant = 7;
+    /// let mut posts = Post::query();
+    /// query!(posts.has_query_filter("SoftDeletion", |p| !p.is_deleted).has_query_filter("Tenant", |p| p.tenant_id == tenant));
+    ///
+    /// let sql = query!(posts.where_(|p| p.id > 100).select(|p| p.id)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "id" FROM "posts" WHERE NOT "is_deleted" AND "tenant_id" = $1 AND "id" > $2"#);
+    /// assert_eq!(sql.params, [Value::Int(7), Value::Int(100)]);
+    /// ```
+    #[track_caller]
+    pub fn has_query_filter<F>(&mut self, name: &'static str, predicate: F) -> &mut Self
+    where
+        F: FnOnce(&E::Columns) -> Expr<bool>,
+    {
+        let model = self.model_mut();
+        assert!(model.is_table(), "`has_query_filter` is for a table: call it on the field of the context, not on a query that `where_`, `take` or another operator returned");
+        let condition = semantics::condition(&model.source, predicate(&E::columns()).into_node());
+        model.set_query_filter(name, condition);
+        self
+    }
+}
+
+impl<E, R, O, S: Clone> Queryable<E, R, O, S> {
+    /// The same query without the query filters of its tables, like `IgnoreQueryFilters()`: see
+    /// [`has_query_filter`](Queryable::has_query_filter).
+    ///
+    /// It is about every table that the query reads so far, on both sides of a join and in a union.
+    /// A table that is joined or included later keeps its filters, so call it last, or on that table.
+    /// In Entity Framework, it is always about the whole query.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres};
+    /// #[derive(Entity)]
+    /// #[entity(table = "posts")]
+    /// struct Post { id: i64, is_deleted: bool }
+    ///
+    /// let mut posts = Post::query();
+    /// query!(posts.has_query_filter("SoftDeletion", |p| !p.is_deleted));
+    /// let all = query!(posts.where_(|p| p.id > 100)).ignore_query_filters();
+    /// assert_eq!(all.to_sql(&Postgres).sql, r#"SELECT "id", "is_deleted" FROM "posts" WHERE "id" > $1"#);
+    /// ```
+    pub fn ignore_query_filters(&self) -> Self {
+        self.without_filters(&|_| true)
+    }
+
+    /// The same query without the query filters of these names, like `IgnoreQueryFilters(["..."])` of
+    /// Entity Framework 10. The other filters stay. A name that no filter has is not an error, as
+    /// there. It is about the same tables as [`ignore_query_filters`](Self::ignore_query_filters).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres};
+    /// #[derive(Entity)]
+    /// #[entity(table = "posts")]
+    /// struct Post { id: i64, tenant_id: i64, is_deleted: bool }
+    ///
+    /// let mut posts = Post::query();
+    /// query!(posts.has_query_filter("SoftDeletion", |p| !p.is_deleted).has_query_filter("Tenant", |p| p.tenant_id == 7));
+    /// let with_deleted = query!(posts.ignore_query_filters_named(["SoftDeletion"]).select(|p| p.id));
+    /// assert_eq!(with_deleted.to_sql(&Postgres).sql, r#"SELECT "id" FROM "posts" WHERE "tenant_id" = $1"#);
+    /// ```
+    pub fn ignore_query_filters_named<N: AsRef<str>>(&self, names: impl IntoIterator<Item = N>) -> Self {
+        self.without_filters(&named(names))
+    }
+
+    fn without_filters(&self, is_ignored: &dyn Fn(&str) -> bool) -> Self {
+        let mut query = self.clone();
+        query.model_mut().ignore_query_filters(is_ignored);
+        query
+    }
+}

@@ -166,6 +166,10 @@ impl<E, R, O, S> Queryable<E, R, O, S> {
         Queryable::from_parts(state, self.source.clone())
     }
 
+    pub(crate) fn model_mut(&mut self) -> &mut QueryModel {
+        &mut self.state
+    }
+
     fn retype<R2, O2>(self) -> Queryable<E, R2, O2, S> {
         Queryable::from_parts(self.state, self.source)
     }
@@ -259,7 +263,7 @@ fn nested<E: QuerySource>(mut state: QueryModel, nest: bool) -> QueryModel {
     outer
 }
 
-fn and(left: Option<Node>, right: Option<Node>) -> Option<Node> {
+pub(crate) fn and(left: Option<Node>, right: Option<Node>) -> Option<Node> {
     match (left, right) {
         (Some(left), Some(right)) => Some(Node::Binary(BinaryOp::And, Box::new(left), Box::new(right))),
         (left, right) => left.or(right),
@@ -268,7 +272,7 @@ fn and(left: Option<Node>, right: Option<Node>) -> Option<Node> {
 
 /// One side of a join: the table or the SQL written by hand when the query adds nothing to it,
 /// otherwise the query as a subquery. Either way it takes the alias of `position`.
-fn join_operand(mut state: QueryModel, position: u8) -> Source {
+pub(crate) fn join_operand(mut state: QueryModel, position: u8) -> Source {
     let is_bare = state.is_bare();
     match &mut state.source {
         Source::Table { alias, .. } | Source::Sql { alias, .. } if is_bare => {
@@ -301,7 +305,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
         let nest = self.state.is_paged() || self.is_grouped();
         let mut state = self.nested_state(nest);
         let condition = semantics::condition(&state.source, condition);
-        state.filter = and(state.filter.take(), Some(condition));
+        state.restrict(condition);
         self.with_state(state)
     }
 

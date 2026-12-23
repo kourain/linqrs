@@ -232,7 +232,7 @@ let pairs = query!(db.user.join(&db.order, |u| u.id, |o| o.user_id).select(|(u, 
 | `ToList()` | `to_list()` |
 | `First()`, `Count()`, `Sum()` | `first().execute()`, `count().execute()`, `sum(...).execute()` |
 
-`#[derive(DbContext)]` adds `new(source)`, which binds every `Table` field to the source, and implements `DbContext`, whose `source()` returns it. A field of the source's type receives the source too, and any other field starts from its default. All tables of a context run on one source.
+`#[derive(DbContext)]` adds `new(source)`, which binds every `Table` field to the source, and implements `DbContext`, whose `source()` returns it. A field of the source's type receives the source too, and any other field starts from its default. `new` then calls the `on_model_creating` of a context that implements `OnModelCreating`, which declares the [query filters](#query-filters) of its tables. All tables of a context run on one source.
 
 Operators take `&self` and return a new query, as LINQ operators do, so `db.user` stays usable after a query and can be queried through `&AppDb`. The futures borrow nothing, so `tokio::spawn(db.user.count_async())` works.
 
@@ -436,6 +436,49 @@ let changed = query!(db.user.where_(|u| u.id == 1).execute_update_async(|u, s| {
 | `ToQueryString()` | `to_delete_sql(&dialect)`, `to_update_sql(&dialect, setters)` |
 
 A query that only filters uses its `WHERE` clause. A query with `skip`, `take`, `distinct` or `from_sql` finds its rows by key, `WHERE "id" IN (SELECT "id" ...)`, and panics for an entity without a key.
+
+### Query filters
+
+A query filter is a condition that every query of a table applies, like `HasQueryFilter` of Entity Framework: to leave out the rows that are marked as deleted, or to show only those of one tenant. A context declares its filters in `OnModelCreating`, which `new` calls:
+
+```rust
+use linqrs::query::{DbContext, OnModelCreating, Table};
+
+#[derive(DbContext)]
+struct AppDb {
+    blog: Table<Blog, SqlitePool>,
+    post: Table<Post, SqlitePool>,
+}
+
+impl OnModelCreating for AppDb {
+    fn on_model_creating(&mut self) {
+        query!(self.blog.has_query_filter("SoftDeletion", |b| !b.is_deleted));
+        query!(self.post.has_query_filter("SoftDeletion", |p| !p.is_deleted).has_query_filter("Published", |p| p.published_at != None));
+    }
+}
+
+let db = AppDb::new(pool);
+let recent = query!(db.blog.where_(|b| b.id > 100)).to_list_async().await?;    // WHERE NOT "is_deleted" AND "id" > ?
+let all = db.blog.ignore_query_filters().to_list_async().await?;               // no WHERE
+let drafts = db.post.ignore_query_filters_named(["Published"]).to_list_async().await?;    // WHERE NOT "is_deleted"
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `OnModelCreating(ModelBuilder modelBuilder)` | `impl OnModelCreating for AppDb`, which `new` calls |
+| `HasQueryFilter("SoftDeletion", b => !b.IsDeleted)` (EF 10) | `has_query_filter("SoftDeletion", \|b\| !b.is_deleted)` |
+| `HasQueryFilter(b => !b.IsDeleted)` | the same: a filter always has a name |
+| `IgnoreQueryFilters()` | `ignore_query_filters()` |
+| `IgnoreQueryFilters(["SoftDeletion"])` (EF 10) | `ignore_query_filters_named(["SoftDeletion"])` |
+
+- Every query that starts from the table has its filters: `count`, `find`, `group_by`, both sides of a join, a union, the rows of an include, `from_sql`, `execute_update` and `execute_delete`. As in Entity Framework, `reload`, `save_changes`, `sql_query` and `execute_sql` have none.
+- `find` reads the database each time, so it never returns a row that the filters hide. `Find` returns one that the context tracks.
+- A filter belongs to the field of the context, not to the entity: a second table of the same entity has its own, and `User::query()` has none.
+- `ignore_query_filters` is about the tables that a query reads so far, on both sides of a join and in an include, and one that is joined or included later keeps its filters. So one table alone can go without them, as in `db.blog.join(db.post.ignore_query_filters(), ...)`. In Entity Framework, it is always about the whole query.
+- `include_one` returns `None` for a row that is filtered out, and the entity itself stays. Entity Framework drops an entity whose required navigation is filtered out.
+- A filter keeps the values it was given with. After one changed, call `on_model_creating()` again: a filter takes the place of the one with its name. `db.blog = db.blog.ignore_query_filters_named(["SoftDeletion"])` takes one away.
+- `remove` deletes the row, as `Remove` does. To mark it as deleted instead, set the field and `update` the entity, or use `execute_update(|b| b.is_deleted.set(true))`.
+- A filter compares the columns of its own table. One that needs another table, which `HasQueryFilter` reaches through a navigation, goes into a `where_` after the join.
 
 ### SQL by hand
 

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 
+use super::filters::named;
 use super::value::ValueKey;
 use super::{AsyncExecutor, Dialect, Entity, Executor, Expr, FromRow, Node, QueryError, QueryModel, QueryOperand, Queryable, RowReader, Snapshot, SqlQuery, Statement, Translator, Value, sql};
 
@@ -582,6 +583,33 @@ impl<R: Included, S: Clone> Include<R, S> {
     pub fn as_no_tracking(&self) -> Self {
         let mut include = self.clone();
         include.plan.steps[0].model.no_tracking = true;
+        include
+    }
+
+    /// The same include without the query filters of its tables, like `IgnoreQueryFilters()`: of the
+    /// entities and of everything that is included so far. See [`Queryable::ignore_query_filters`].
+    ///
+    /// ```ignore
+    /// let users = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id)).ignore_query_filters().to_list()?;
+    /// ```
+    pub fn ignore_query_filters(&self) -> Self {
+        self.without_filters(&|_| true)
+    }
+
+    /// The same include without the query filters of these names, like `IgnoreQueryFilters(["..."])`.
+    /// See [`Queryable::ignore_query_filters_named`].
+    ///
+    /// ```ignore
+    /// let users = query!(db.user.include_many(&db.order, |u| u.id, |o| o.user_id));
+    /// let with_deleted = users.ignore_query_filters_named(["SoftDeletion"]).to_list()?;
+    /// ```
+    pub fn ignore_query_filters_named<N: AsRef<str>>(&self, names: impl IntoIterator<Item = N>) -> Self {
+        self.without_filters(&named(names))
+    }
+
+    fn without_filters(&self, is_ignored: &dyn Fn(&str) -> bool) -> Self {
+        let mut include = self.clone();
+        include.plan.steps.iter_mut().for_each(|step| step.model.ignore_query_filters(is_ignored));
         include
     }
 

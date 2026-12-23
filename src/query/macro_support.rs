@@ -419,3 +419,23 @@ where
         values: values.into_iter().map(SqlValue::to_value).collect(),
     })
 }
+
+/// Calls `on_model_creating` of a new context that implements it: a method of the type itself comes
+/// before the one of `NoModel`, which does nothing, but only where its bound holds.
+#[cfg(feature = "dbctx")]
+pub struct Model<'c, C>(pub &'c mut C);
+
+#[cfg(feature = "dbctx")]
+impl<C: super::OnModelCreating> Model<'_, C> {
+    pub fn create(self) {
+        self.0.on_model_creating();
+    }
+}
+
+#[cfg(feature = "dbctx")]
+pub trait NoModel: Sized {
+    fn create(self) {}
+}
+
+#[cfg(feature = "dbctx")]
+impl<C> NoModel for Model<'_, C> {}

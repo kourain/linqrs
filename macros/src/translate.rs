@@ -33,6 +33,7 @@ const QUERY_METHODS: &[&str] = &[
     "max_by_async",
     "include_many",
     "include_one",
+    "has_query_filter",
     "execute_update",
     "to_update_sql",
     "execute_update_on",

@@ -2,7 +2,7 @@
 //! The seeds are fixed, so a failure repeats.
 
 use linqrs::query::macro_support as sql;
-use linqrs::query::{Entity, Expr, FromRow, IntoExpr, JoinOperand, QuerySource, Queryable, SeaQuery, SqlRows, Sqlite, Unordered};
+use linqrs::query::{Entity, Expr, FromRow, IntoExpr, JoinOperand, QuerySource, Queryable, SeaQuery, SqlRows, Sqlite};
 use linqrs::sql;
 use rusqlite::Connection;
 
@@ -39,12 +39,35 @@ fn items() -> (Connection, Vec<Item>) {
     (connection, items)
 }
 
-/// The items, from their table or from SQL written by hand, and which of them it is.
-fn source(random: &mut Random) -> (Queryable<Item, Item>, &'static str) {
-    match random.flip() {
-        true => (Item::query(), "items"),
-        false => (Item::query().from_sql(sql!("SELECT name, id, count, size FROM items WHERE id > {}", 0)), "items.from_sql(...)"),
-    }
+/// One query with its query filters, without the filter "Size", and without any, which is what
+/// `ignore_query_filters` has to make of the first.
+type Queries<E, R> = [Queryable<E, R>; 3];
+
+fn assert_filters_are_ignored<E: QuerySource, R>([query, without_size, without_any]: &Queries<E, R>, text: &str) {
+    assert_eq!(query.ignore_query_filters_named(["Size"]).model(), without_size.model(), "{text}");
+    assert_eq!(query.ignore_query_filters().model(), without_any.model(), "{text}");
+    assert_eq!(without_any.ignore_query_filters().model(), without_any.model(), "{text}");
+}
+
+/// The items, from their table or from SQL written by hand, which of them the query filters show, and
+/// how the query was built.
+fn source(random: &mut Random, items: &[Item]) -> (Queries<Item, Item>, Vec<Item>, String) {
+    let (size, has_count, is_table) = (random.flip().then(|| random.below(3) as i64), random.flip(), random.flip());
+    let build = |with_size: bool, with_count: bool| {
+        let mut table = Item::query();
+        if let Some(size) = size
+            && with_size
+        {
+            table.has_query_filter("Size", |i| sql::ne(i.size.into_expr(), sql::value(&Some(size))));
+        }
+        if has_count && with_count {
+            table.has_query_filter("Count", |i| sql::eq(i.count.into_expr(), sql::value(&1i64)));
+        }
+        if is_table { table } else { table.from_sql(sql!("SELECT name, id, count, size FROM items WHERE id > {}", 0)) }
+    };
+    let is_shown = |item: &&Item| size.is_none_or(|size| item.size != Some(size)) && (!has_count || item.count == 1);
+    let log = format!("items(size != {size:?}, count == 1: {has_count}){}", if is_table { "" } else { ".from_sql(...)" });
+    ([build(true, true), build(false, true), build(false, false)], items.iter().filter(is_shown).cloned().collect(), log)
 }
 
 /// A xorshift generator.
@@ -203,7 +226,7 @@ fn conditions_hold_for_the_same_rows() {
     for _ in 0..1500 {
         let depth = 1 + random.below(3) as u32;
         let condition = Condition::random(&mut random, depth);
-        let (query, _) = source(&mut random);
+        let ([query, ..], items, _) = source(&mut random, &items);
         let holds: Vec<bool> = items.iter().map(|item| condition.holds(item)).collect();
         let ids: Vec<i64> = items.iter().filter(|item| condition.holds(item)).map(|item| item.id).collect();
 
@@ -222,7 +245,7 @@ fn conditions_hold_for_the_same_rows() {
 
 /// A query, the rows it stands for, whether their order is known, and how it was built.
 struct Chain<R> {
-    query: Queryable<Item, R, Unordered>,
+    queries: Queries<Item, R>,
     rows: Vec<Item>,
     is_ordered: bool,
     log: String,
@@ -236,37 +259,38 @@ impl<R> Chain<R> {
             0 | 1 => {
                 let size = random.below(3) as i64;
                 self.log += &format!(".where_(size != {size})");
-                self.query = self.query.where_(|i| sql::ne(i.size.into_expr(), sql::value(&Some(size))));
+                self.queries = self.queries.map(|query| query.where_(|i| sql::ne(i.size.into_expr(), sql::value(&Some(size)))));
                 self.rows.retain(|item| item.size != Some(size));
             }
             2 | 3 => {
                 let (by_size, reverse) = (random.flip(), random.flip());
                 self.log += &format!(".order_by({}){}", if by_size { "size" } else { "name" }, if reverse { ".reverse()" } else { "" });
-                let sorted = if by_size {
+                if by_size {
                     self.rows.sort_by_key(|item| (item.size, item.id));
-                    self.query.order_by(|i| i.size.into_expr()).then_by(|i| i.id.into_expr())
                 } else {
                     self.rows.sort_by_key(|item| (item.name.clone(), item.id));
-                    self.query.order_by(|i| i.name.into_expr()).then_by(|i| i.id.into_expr())
-                };
-                let sorted = if reverse { sorted.reverse() } else { sorted };
+                }
                 if reverse {
                     self.rows.reverse();
                 }
-                // A filter keeps the order and gives the type of an unordered query back.
-                self.query = sorted.where_(|_| sql::value(&true));
+                self.queries = self.queries.map(|query| {
+                    let sorted = if by_size { query.order_by(|i| i.size.into_expr()) } else { query.order_by(|i| i.name.into_expr()) }.then_by(|i| i.id.into_expr());
+                    let sorted = if reverse { sorted.reverse() } else { sorted };
+                    // A filter keeps the order and gives the type of an unordered query back.
+                    sorted.where_(|_| sql::value(&true))
+                });
                 self.is_ordered = true;
             }
             4 if self.is_ordered => {
                 let count = random.below(6);
                 self.log += &format!(".skip({count})");
-                self.query = self.query.skip(count);
+                self.queries = self.queries.map(|query| query.skip(count));
                 self.rows.drain(..self.rows.len().min(count as usize));
             }
             5 if self.is_ordered => {
                 let count = random.below(24);
                 self.log += &format!(".take({count})");
-                self.query = self.query.take(count);
+                self.queries = self.queries.map(|query| query.take(count));
                 self.rows.truncate(count as usize);
             }
             _ => {}
@@ -279,18 +303,20 @@ impl<R> Chain<R> {
     where
         R: linqrs::query::FromRow + Into<T>,
     {
-        let text = format!("{}\n{}", self.log, self.query.to_sql(&Sqlite).sql);
-        let mut found: Vec<T> = self.query.to_list_on(connection).unwrap_or_else(|error| panic!("{error}\n{text}")).into_iter().map(Into::into).collect();
+        let query = &self.queries[0];
+        let text = format!("{}\n{}", self.log, query.to_sql(&Sqlite).sql);
+        let mut found: Vec<T> = query.to_list_on(connection).unwrap_or_else(|error| panic!("{error}\n{text}")).into_iter().map(Into::into).collect();
         let mut expected: Vec<T> = self.rows.iter().map(project).collect();
         if !self.is_ordered {
             found.sort();
             expected.sort();
         }
         assert_eq!(found, expected, "{text}");
-        assert_eq!(self.query.count().execute_on(connection).unwrap(), self.rows.len(), "{text}");
-        assert_eq!(self.query.any().execute_on(connection).unwrap(), !self.rows.is_empty(), "{text}");
-        assert_eq!(self.query.sum(|i| i.count.into_expr()).execute_on(connection).unwrap(), self.rows.iter().map(|item| item.count).sum::<i64>(), "{text}");
-        assert_eq!(self.query.max(|i| i.size.into_expr()).execute_on(connection).unwrap().flatten(), self.rows.iter().filter_map(|item| item.size).max(), "{text}");
+        assert_eq!(query.count().execute_on(connection).unwrap(), self.rows.len(), "{text}");
+        assert_eq!(query.any().execute_on(connection).unwrap(), !self.rows.is_empty(), "{text}");
+        assert_eq!(query.sum(|i| i.count.into_expr()).execute_on(connection).unwrap(), self.rows.iter().map(|item| item.count).sum::<i64>(), "{text}");
+        assert_eq!(query.max(|i| i.size.into_expr()).execute_on(connection).unwrap().flatten(), self.rows.iter().filter_map(|item| item.size).max(), "{text}");
+        assert_filters_are_ignored(&self.queries, &text);
     }
 }
 
@@ -302,19 +328,14 @@ fn distinct(mut items: Vec<Item>) -> Vec<Item> {
 
 impl Chain<Item> {
     fn random(random: &mut Random, items: &[Item], may_nest: bool) -> Self {
-        let (query, log) = source(random);
-        let mut chain = Chain {
-            query,
-            rows: items.to_vec(),
-            is_ordered: false,
-            log: log.to_owned(),
-        };
+        let (queries, rows, log) = source(random, items);
+        let mut chain = Chain { queries, rows, is_ordered: false, log };
         for _ in 0..random.below(6) {
             chain = match random.below(8) {
                 0 => {
                     chain.log += ".distinct()";
                     Chain {
-                        query: chain.query.distinct(),
+                        queries: chain.queries.map(|query| query.distinct()),
                         rows: distinct(chain.rows),
                         is_ordered: false,
                         log: chain.log,
@@ -323,14 +344,25 @@ impl Chain<Item> {
                 1 if may_nest => {
                     let other = Chain::random(random, items, false);
                     let (left, right) = (distinct(chain.rows.clone()), &other.rows);
-                    let (name, query, rows) = match random.below(4) {
-                        0 => ("union", chain.query.union(&other.query), distinct([&left[..], right].concat())),
-                        1 => ("concat", chain.query.concat(&other.query), [&chain.rows[..], right].concat()),
-                        2 => ("intersect", chain.query.intersect(&other.query), left.into_iter().filter(|item| right.contains(item)).collect()),
-                        _ => ("except", chain.query.except(&other.query), left.into_iter().filter(|item| !right.contains(item)).collect()),
+                    let operator = random.below(4) as usize;
+                    let rows = match operator {
+                        0 => distinct([&left[..], right].concat()),
+                        1 => [&chain.rows[..], right].concat(),
+                        2 => left.into_iter().filter(|item| right.contains(item)).collect(),
+                        _ => left.into_iter().filter(|item| !right.contains(item)).collect(),
                     };
+                    let name = ["union", "concat", "intersect", "except"][operator];
+                    let queries = std::array::from_fn(|index| {
+                        let (query, other) = (&chain.queries[index], &other.queries[index]);
+                        match operator {
+                            0 => query.union(other),
+                            1 => query.concat(other),
+                            2 => query.intersect(other),
+                            _ => query.except(other),
+                        }
+                    });
                     let log = format!("{}.{name}({})", chain.log, other.log);
-                    Chain { query, rows, is_ordered: false, log }
+                    Chain { queries, rows, is_ordered: false, log }
                 }
                 _ => chain.step(random),
             };
@@ -349,7 +381,7 @@ fn chains_of_operators_return_the_same_rows() {
 
         // A projection in the middle of the chain changes what is read, not which rows.
         let mut chain = Chain {
-            query: chain.query.select(|i| (i.name.into_expr(), i.id.into_expr())),
+            queries: chain.queries.map(|query| query.select(|i| (i.name.into_expr(), i.id.into_expr()))),
             rows: chain.rows,
             is_ordered: chain.is_ordered,
             log: chain.log + ".select((name, id))",
@@ -359,7 +391,7 @@ fn chains_of_operators_return_the_same_rows() {
         }
         chain.check(&connection, |item| (item.name.clone(), item.id));
 
-        let names = chain.query.select(|i| i.name.into_expr()).distinct();
+        let names = chain.queries[0].select(|i| i.name.into_expr()).distinct();
         let mut found = names.to_list_on(&connection).unwrap();
         let mut expected: Vec<_> = chain.rows.iter().map(|item| item.name.clone()).collect();
         found.sort();
@@ -412,15 +444,15 @@ impl Row for Numbers {
 
 /// A side of a join: a query, the rows it stands for, and how it was built.
 struct Side<R: Row> {
-    query: Queryable<R::Source, R>,
+    queries: Queries<R::Source, R>,
     rows: Vec<R>,
     log: String,
 }
 
 impl Side<Item> {
     fn items(random: &mut Random, items: &[Item]) -> Self {
-        let Chain { query, rows, log, .. } = Chain::random(random, items, true);
-        Side { query, rows, log }
+        let Chain { queries, rows, log, .. } = Chain::random(random, items, true);
+        Side { queries, rows, log }
     }
 }
 
@@ -452,7 +484,8 @@ impl Side<Numbers> {
                 }
             }
         }
-        Side { query, rows, log }
+        // SQL that returns values has no table whose filters it could apply.
+        Side { queries: std::array::from_fn(|_| query.clone()), rows, log }
     }
 }
 
@@ -542,16 +575,21 @@ where
 
     let (outer_key, inner_key) = (|a: &<A::Source as QuerySource>::Columns| A::columns(a)[key].clone(), |b: &<B::Source as QuerySource>::Columns| B::columns(b)[key].clone());
     macro_rules! check {
-        ($joined:expr, $sides:expr) => {{
-            let joined = $joined.where_(|(a, b)| {
-                let sides = [A::columns(a), B::columns(b)];
-                if is_and { sql::and(first.sql(&sides), second.sql(&sides)) } else { sql::or(first.sql(&sides), second.sql(&sides)) }
+        (|$left:ident, $right:ident| $joined:expr, $sides:expr) => {{
+            let queries: Queries<_, _> = std::array::from_fn(|index| {
+                let ($left, $right) = (&left.queries[index], &right.queries[index]);
+                $joined.where_(|(a, b)| {
+                    let sides = [A::columns(a), B::columns(b)];
+                    if is_and { sql::and(first.sql(&sides), second.sql(&sides)) } else { sql::or(first.sql(&sides), second.sql(&sides)) }
+                })
             });
+            let joined = &queries[0];
             let text = format!("{log}\n{}", joined.to_sql(&Sqlite).sql);
             let mut found: Pairs<A, B> = joined.to_list_on(connection).unwrap_or_else(|error| panic!("{error}\n{text}")).into_iter().map($sides).collect();
             found.sort_by_key(numbers);
             assert_eq!(found, expected, "{text}");
             assert_eq!(joined.count().execute_on(connection).unwrap(), expected.len(), "{text}");
+            assert_filters_are_ignored(&queries, &text);
 
             let text = joined.translate(&SeaQuery).to_string(sea_query::SqliteQueryBuilder);
             let mut statement = connection.prepare(&text).unwrap_or_else(|error| panic!("{error}\n{log}\n{text}"));
@@ -563,10 +601,10 @@ where
         }};
     }
     match kind {
-        0 => check!(left.query.join(&right.query, outer_key, inner_key), |(a, b)| (Some(a), Some(b))),
-        1 => check!(left.query.left_join(&right.query, outer_key, inner_key), |(a, b)| (Some(a), b)),
-        2 => check!(left.query.right_join(&right.query, outer_key, inner_key), |(a, b)| (a, Some(b))),
-        _ => check!(left.query.select_many(&right.query), |(a, b)| (Some(a), Some(b))),
+        0 => check!(|outer, inner| outer.join(inner, outer_key, inner_key), |(a, b)| (Some(a), Some(b))),
+        1 => check!(|outer, inner| outer.left_join(inner, outer_key, inner_key), |(a, b)| (Some(a), b)),
+        2 => check!(|outer, inner| outer.right_join(inner, outer_key, inner_key), |(a, b)| (a, Some(b))),
+        _ => check!(|outer, inner| outer.select_many(inner), |(a, b)| (Some(a), Some(b))),
     }
 }
 

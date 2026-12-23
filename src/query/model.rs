@@ -1,6 +1,7 @@
 #[cfg(any(feature = "sql", feature = "sea-query"))]
 use std::borrow::Cow;
 
+use super::filters::QueryFilters;
 use super::{Node, RawSql, Value};
 
 /// The translator-independent form of a query: the intermediate representation that
@@ -9,7 +10,8 @@ use super::{Node, RawSql, Value};
 #[non_exhaustive]
 pub struct QueryModel {
     pub source: Source,
-    /// The `WHERE` condition. Repeated `where_` calls are already combined with `AND`.
+    /// The `WHERE` condition. Repeated `where_` calls and the query filters of the table are already
+    /// combined with `AND`.
     pub filter: Option<Node>,
     /// The `GROUP BY` keys, empty when the query is not grouped.
     pub group_by: Vec<Node>,
@@ -24,6 +26,8 @@ pub struct QueryModel {
     /// Whether a context leaves the entities the query returns untracked, set by
     /// `as_no_tracking`. Translators ignore it.
     pub no_tracking: bool,
+    /// The parts of `filter` that `ignore_query_filters` tells apart.
+    pub(crate) query_filters: QueryFilters,
 }
 
 impl QueryModel {
@@ -39,6 +43,7 @@ impl QueryModel {
             skip: None,
             take: None,
             no_tracking: false,
+            query_filters: QueryFilters::default(),
         }
     }
 

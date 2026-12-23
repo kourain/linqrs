@@ -33,7 +33,8 @@ fn table_types(ty: &Type) -> Option<(&Type, &Type)> {
 }
 
 /// Implements `DbContext` for a struct of tables on one source, and adds `new(source)`, which
-/// binds every table to the source, like constructing a `DbContext` with its options.
+/// binds every table to the source, like constructing a `DbContext` with its options, and then sets
+/// up a context that implements `OnModelCreating`.
 pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let ident = &input.ident;
     let fields = match &input.data {
@@ -94,14 +95,18 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let vis = &input.vis;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let doc = format!("Creates the context with every table on `source`, which a field of type `{source_text}` also receives.");
+    let doc = format!("Creates the context with every table on `source`, which a field of type `{source_text}` also receives, and calls its `on_model_creating`, if it has one.");
     Ok(quote! {
         impl #impl_generics #ident #ty_generics #where_clause {
             #[doc = #doc]
             #vis fn new(source: #source) -> Self {
-                Self {
+                #[allow(unused_imports)]
+                use ::linqrs::query::macro_support::NoModel as _;
+                let mut context = Self {
                     #(#inits,)*
-                }
+                };
+                ::linqrs::query::macro_support::Model(&mut context).create();
+                context
             }
         }
 
