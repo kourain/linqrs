@@ -48,6 +48,8 @@ mod group;
 #[doc(hidden)]
 pub mod macro_support;
 mod model;
+#[cfg(feature = "dbctx")]
+mod order;
 mod projection;
 #[cfg(feature = "sql")]
 mod batch;

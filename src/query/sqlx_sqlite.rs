@@ -381,11 +381,15 @@ mod shared {
             Ok(transaction)
         }
 
-        /// Writes the pending changes in their order, all or none, and returns the number of
-        /// rows they changed, like `SaveChangesAsync`. When one fails, the changes written
-        /// before it are rolled back and every change stays pending. When the save is cancelled,
-        /// they stay pending too, unless the next use of the connection finds that the database
-        /// had committed them.
+        /// Writes the pending changes, all or none, and returns the number of rows they changed,
+        /// like `SaveChangesAsync`. When one fails, the changes written before it are rolled back
+        /// and every change stays pending. When the save is cancelled, they stay pending too,
+        /// unless the next use of the connection finds that the database had committed them.
+        ///
+        /// The changes are written in the order in which they were queued, except where the foreign
+        /// keys and unique indexes of the entities need another one, as in Entity Framework: a row
+        /// comes after those that it refers to and goes before them, and it takes a unique value
+        /// after another row gave it up.
         ///
         /// ```ignore
         /// db.user.add(&user);

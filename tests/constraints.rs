@@ -1,5 +1,6 @@
 //! Indexes and foreign keys that entities declare, like `HasIndex` and `HasForeignKey`: how
-//! `ensure_created` creates them, and what the database enforces.
+//! `ensure_created` creates them, what the database enforces, and the order in which
+//! `save_changes` writes rows that refer to each other.
 
 mod db_common;
 
@@ -296,8 +297,8 @@ fn tables_that_refer_to_each_other_are_created() {
     assert_eq!(names(&Sports::tables()), ["players", "teams"]);
     assert!(db.ensure_created().unwrap());
     // The two rows refer to each other, so one of them is written twice.
-    db.team.add(&Team { id: 1, captain_id: None });
     db.player.add(&Player { id: 7, team_id: 1 });
+    db.team.add(&Team { id: 1, captain_id: None });
     db.team.update(&Team { id: 1, captain_id: Some(7) });
     assert_eq!(db.save_changes().unwrap(), 3);
     assert_eq!(db.team_id.count().execute().unwrap(), 1);
@@ -716,4 +717,858 @@ fn queries_use_the_indexes() {
     assert_eq!(plan(newest.to_sql(&linqrs::query::Sqlite)), "SEARCH posts USING INDEX IX_posts_blog_id_year (blog_id=?)");
     let found = query!(db.author.where_(|a| a.name == "author2").select(|a| a.id));
     assert_eq!(plan(found.to_sql(&linqrs::query::Sqlite)), "SEARCH authors USING COVERING INDEX IX_authors_name (name=?)");
+}
+
+// The order of a save
+
+/// Saves what `queue` queues in the database of `filled`.
+fn saved(queue: impl Fn(&Db)) -> (Db, usize) {
+    let db = filled();
+    queue(&db);
+    let written = db.save_changes().unwrap();
+    assert!(!db.source().has_changes());
+    (db, written)
+}
+
+/// The tables of the changes that wait, in the order of the queue.
+fn pending(db: &Db) -> Vec<&'static str> {
+    db.source().pending_changes().iter().map(Change::table).collect()
+}
+
+/// Only the save has another order: the queue is as the calls made it, also after a save failed.
+#[test]
+fn the_queue_keeps_the_order_of_the_calls() {
+    let db = filled();
+    db.like.add(&Like { post_id: 10, author_id: 3 });
+    db.post.add(&post(10, 12, None));
+    db.blog.add(&Blog { id: 12, url: "blog2".into() });
+    assert_eq!(pending(&db), ["likes", "posts", "blogs"]);
+    assert!(violates(db.save_changes(), "UNIQUE"));
+    assert_eq!(pending(&db), ["likes", "posts", "blogs"]);
+    db.blog.remove(&blog(2));
+    db.post.remove(&post(3, 2, Some(2)));
+    assert_eq!(db.save_changes().unwrap(), 5);
+    assert_eq!((pending(&db).len(), counts(&db)), (0, [3, 2, 1, 1]));
+}
+
+#[test]
+fn a_row_is_inserted_after_the_one_it_refers_to() {
+    let (db, written) = saved(|db| {
+        db.like.add(&Like { post_id: 10, author_id: 11 });
+        db.post.add(&post(10, 12, Some(11)));
+        // The database generates the key of this one.
+        db.post.add(&post(0, 12, Some(13)));
+        db.author.add(&author(11, Some(13)));
+        db.blog.add(&blog(12));
+        // This one refers to itself.
+        db.author.add(&author(13, Some(13)));
+    });
+    assert_eq!((written, counts(&db)), (6, [5, 2, 1, 1]));
+}
+
+#[test]
+fn a_row_is_deleted_before_the_one_it_refers_to() {
+    // With `Cascade`, the database would delete the posts first, and their deletes find no row.
+    let (db, written) = saved(|db| {
+        db.blog.remove(&blog(1));
+        db.author.remove(&author(1, None));
+        db.author.remove(&author(3, Some(1)));
+        db.author.remove(&author(2, Some(1)));
+        db.post.remove(&post(1, 1, Some(1)));
+        db.post.remove(&post(2, 1, Some(2)));
+        db.like.remove(&Like { post_id: 1, author_id: 3 });
+        db.report.remove(&Report { id: 1, post: Some(1), reader: Some(3) });
+    });
+    assert_eq!((written, counts(&db)), (8, [1, 0, 0, 0]));
+}
+
+#[test]
+fn a_row_moves_from_a_deleted_one_to_an_inserted_one() {
+    let (db, written) = saved(|db| {
+        let mut posts = query!(db.post.where_(|p| p.blog_id == 1)).to_list().unwrap();
+        db.blog.remove(&blog(1));
+        posts.iter_mut().for_each(|post| post.blog_id = 5);
+        db.post.update_range(&posts);
+        db.blog.add(&blog(5));
+    });
+    assert_eq!((written, counts(&db)), (4, [3, 1, 1, 1]));
+    let mut moved = query!(db.post.where_(|p| p.blog_id == 5).select(|p| p.id)).to_list().unwrap();
+    moved.sort_unstable();
+    assert_eq!(moved, [1, 2]);
+}
+
+/// The post would go with the blog if it came before the delete, and the mistake would go unseen.
+#[test]
+fn a_row_cannot_refer_to_a_deleted_one() {
+    let db = filled();
+    let mut second = db.post.find(2).execute().unwrap().unwrap();
+    db.blog.remove(&blog(2));
+    second.blog_id = 2;
+    db.post.update(&second);
+    assert!(violates(db.save_changes(), "FOREIGN KEY"));
+}
+
+/// Nothing tells the context to which blog a row belonged that it did not read, so the order of the
+/// calls is the one that counts.
+#[test]
+fn a_row_that_is_not_tracked_moves_in_the_order_of_the_calls() {
+    let (db, written) = saved(|db| {
+        db.post.update_range(&[post(1, 2, Some(1)), post(2, 2, Some(2))]);
+        db.blog.remove(&blog(1));
+    });
+    assert_eq!((written, counts(&db)), (3, [3, 1, 1, 1]));
+
+    let db = filled();
+    db.blog.remove(&blog(1));
+    db.post.update(&post(2, 2, Some(2)));
+    assert!(violates(db.save_changes(), "FOREIGN KEY"));
+
+    // The first change takes the post along that has the slug which the last one takes. The update
+    // does not say that the first post was in the second blog before, so nothing waits for it.
+    let (db, written) = saved(|db| {
+        db.blog.remove(&blog(2));
+        db.blog.add(&blog(2));
+        db.post.update(&post(1, 2, Some(1)));
+        db.post.add(&Post { slug: "post3".into(), ..post(4, 1, None) });
+    });
+    assert_eq!((written, counts(&db)), (4, [3, 1, 1, 1]));
+
+    // The post may have had its slug before, beside the archived one that is removed later. If it
+    // waited for that, it would be gone with its blog.
+    for gives_it_up in [false, true] {
+        let db = filled();
+        db.post.add(&Post { slug: "post3".into(), archived: true, ..post(4, 1, None) });
+        db.save_changes().unwrap();
+        db.source().discard_changes();
+        db.post.update(&post(3, 1, Some(2)));
+        db.blog.remove(&blog(2));
+        db.post.remove(&Post { slug: "post3".into(), archived: true, ..post(4, 1, None) });
+        if gives_it_up {
+            db.post.update(&Post { slug: "other".into(), ..post(3, 1, Some(2)) });
+        }
+        assert_eq!((db.save_changes().unwrap(), counts(&db)), (3 + usize::from(gives_it_up), [3, 1, 1, 1]));
+    }
+
+    // But it did not have the slug before the new one, for which nothing says so.
+    let db = filled();
+    log_writes(&db);
+    let second = Post { slug: "new".into(), ..post(2, 1, Some(2)) };
+    db.post.add(&Post { slug: "new".into(), ..post(4, 1, None) });
+    db.post.update(&post(4, 1, None));
+    db.post.update(&second);
+    db.post.remove(&second);
+    assert_eq!(db.save_changes().unwrap(), 4);
+    assert_eq!(logged(&db), ["INSERT posts 4", "UPDATE posts 4", "UPDATE posts 2", "DELETE posts 2"]);
+}
+
+/// The database deletes the post with its blog, but not before the update finds it.
+#[test]
+fn a_row_is_updated_before_the_one_it_refers_to_is_deleted() {
+    let (db, written) = saved(|db| {
+        let mut third = db.post.find(3).execute().unwrap().unwrap();
+        db.blog.remove(&blog(2));
+        third.year = 2000;
+        db.post.update(&third);
+    });
+    assert_eq!((written, counts(&db)), (2, [2, 1, 1, 1]));
+}
+
+/// The context does not know what a delete does to the rows that refer to the deleted one, so it
+/// moves nothing that need not move: here the delete makes room for the new badge.
+#[test]
+fn a_row_that_stays_without_the_one_it_refers_to_moves_nothing() {
+    #[derive(Entity, Debug, Clone)]
+    #[entity(table = "teams")]
+    struct Team {
+        id: i64,
+    }
+
+    #[derive(Entity, Debug, Clone)]
+    #[entity(table = "badges")]
+    struct Badge {
+        id: i64,
+        #[entity(foreign_key = Team)]
+        team_id: i64,
+        #[entity(unique)]
+        code: String,
+    }
+
+    #[derive(Entity, Debug, Clone, PartialEq)]
+    #[entity(table = "members")]
+    struct Member {
+        id: i64,
+        #[entity(foreign_key = Team, on_delete = SetNull)]
+        team_id: Option<i64>,
+        name: String,
+    }
+
+    #[derive(DbContext)]
+    struct TeamDb {
+        team: Table<Team, Connection>,
+        badge: Table<Badge, Connection>,
+        member: Table<Member, Connection>,
+    }
+
+    let db = TeamDb::new(open());
+    db.ensure_created().unwrap();
+    db.team.add_range(&[Team { id: 1 }, Team { id: 2 }]);
+    db.badge.add(&Badge { id: 1, team_id: 1, code: "red".into() });
+    let member = Member { id: 1, team_id: Some(1), name: "Ann".into() };
+    db.member.add(&member);
+    db.save_changes().unwrap();
+
+    db.team.remove(&Team { id: 1 });
+    db.badge.add(&Badge { id: 2, team_id: 2, code: "red".into() });
+    let member = Member { team_id: None, name: "Bea".into(), ..member };
+    db.member.update(&member);
+    assert_eq!(db.save_changes().unwrap(), 3);
+    assert_eq!(db.member.to_list().unwrap(), [member]);
+    assert_eq!(query!(db.badge.select(|b| b.id)).to_list().unwrap(), [2]);
+}
+
+#[test]
+fn a_unique_value_is_given_up_before_another_row_takes_it() {
+    let (db, written) = saved(|db| {
+        db.blog.add(&Blog { id: 0, url: "blog2".into() });
+        let mut second = db.blog.find(2).execute().unwrap().unwrap();
+        second.url = "blog1".into();
+        db.blog.update(&second);
+        let mut first = db.blog.find(1).execute().unwrap().unwrap();
+        first.url = "first".into();
+        db.blog.update(&first);
+        // The posts of the filter, and one that is not among them.
+        db.post.add(&Post { slug: "post3".into(), ..post(0, 1, None) });
+        db.post.remove(&post(3, 2, Some(2)));
+    });
+    assert_eq!(written, 5);
+    let mut urls = query!(db.blog.select(|b| b.url)).to_list().unwrap();
+    urls.sort_unstable();
+    assert_eq!(urls, ["blog1", "blog2", "first"]);
+
+    // The second and the third blog have it for a while only.
+    let (db, written) = saved(|db| {
+        let mut blogs = query!(db.blog.order_by(|b| b.id)).to_list().unwrap();
+        let mut rename = |index: usize, url: &str| {
+            blogs[index].url = url.into();
+            db.blog.update(&blogs[index]);
+        };
+        rename(0, "first");
+        rename(1, "blog1");
+        db.blog.add(&Blog { id: 3, url: "blog1".into() });
+        rename(1, "second");
+        db.blog.add(&Blog { id: 4, url: "blog1".into() });
+        db.blog.update(&Blog { id: 3, url: "third".into() });
+    });
+    assert_eq!(written, 6);
+    assert_eq!(query!(db.blog.order_by(|b| b.id).select(|b| b.url)).to_list().unwrap(), ["first", "second", "third", "blog1"]);
+
+    // A change that the caller makes says nothing about the row before, so the same one can be there
+    // twice.
+    let (_, written) = saved(|db| {
+        let mut second = db.blog.find(2).execute().unwrap().unwrap();
+        for _ in 0..2 {
+            db.source().queue(Change::update(&Blog { id: 1, url: "blog2".into() }));
+        }
+        second.url = "second".into();
+        db.blog.update(&second);
+    });
+    assert_eq!(written, 3);
+}
+
+/// A filter may leave a row out of an index, so what the index needs gives way to what is certain.
+#[test]
+fn a_filter_gives_way_to_what_is_certain() {
+    #[derive(Entity, Debug, Clone)]
+    #[entity(table = "pages")]
+    #[entity(unique(slug, filter = "draft = 0"))]
+    struct Page {
+        id: i64,
+        #[entity(unique)]
+        url: String,
+        slug: String,
+        draft: bool,
+        #[entity(foreign_key = Page)]
+        next_id: Option<i64>,
+    }
+
+    #[derive(DbContext)]
+    struct PageDb {
+        page: Table<Page, Connection>,
+    }
+
+    let page = |id: i64, slug: &str, draft: bool| Page { id, url: format!("page{id}"), slug: slug.into(), draft, next_id: None };
+    let filled = |pages: &[Page]| {
+        let db = PageDb::new(open());
+        db.ensure_created().unwrap();
+        db.page.add_range(pages);
+        db.save_changes().unwrap();
+        db
+    };
+
+    // The draft gives up the slug of the new page, to which it refers from then on.
+    let draft = page(1, "a", true);
+    let db = filled(std::slice::from_ref(&draft));
+    db.page.update(&Page { slug: "b".into(), next_id: Some(2), ..draft.clone() });
+    db.page.add(&page(2, "a", false));
+    assert_eq!(db.save_changes().unwrap(), 2);
+
+    // The other page takes the url of the draft, which takes its slug.
+    let other = page(2, "b", false);
+    let db = filled(&[draft.clone(), other.clone()]);
+    db.page.update(&Page { url: "page1".into(), slug: "c".into(), ..other });
+    db.page.update(&Page { url: "draft".into(), slug: "b".into(), ..draft.clone() });
+    assert_eq!(db.save_changes().unwrap(), 2);
+
+    // A page that refers to itself does not wait for itself.
+    let own = Page { next_id: Some(1), ..draft };
+    let db = filled(std::slice::from_ref(&own));
+    db.page.add(&Page { url: "page1".into(), ..page(2, "b", false) });
+    db.page.remove(&own);
+    assert_eq!(db.save_changes().unwrap(), 2);
+}
+
+/// Several changes of one row stay in their order, whatever others wait for.
+#[test]
+fn the_changes_of_one_row_keep_their_order() {
+    let (db, written) = saved(|db| {
+        // The post is there before its blog.
+        db.post.add(&post(10, 12, None));
+        db.post.update(&Post { year: 1, ..post(10, 12, None) });
+        db.blog.add(&blog(12));
+        db.blog.update(&Blog { id: 12, url: "a".into() });
+        db.blog.update(&Blog { id: 12, url: "b".into() });
+        db.post.update(&Post { year: 2, ..post(10, 12, None) });
+        // One is replaced by another of its key.
+        db.like.remove(&Like { post_id: 1, author_id: 3 });
+        db.report.remove(&Report { id: 1, post: Some(1), reader: Some(3) });
+        db.like.add(&Like { post_id: 1, author_id: 3 });
+    });
+    assert_eq!((written, counts(&db)), (9, [4, 1, 0, 1]));
+    assert_eq!((db.blog.find(12).execute().unwrap().unwrap().url.as_str(), db.post.find(10).execute().unwrap().unwrap().year), ("b", 2));
+}
+
+/// No order can swap two unique values: the database refuses the save, which changes nothing.
+#[test]
+fn changes_that_wait_for_each_other_fail() {
+    let db = filled();
+    db.blog.update(&Blog { id: 1, url: "blog2".into() });
+    db.blog.update(&Blog { id: 2, url: "blog1".into() });
+    db.blog.add(&blog(3));
+    // The context does not know that the urls were others, so it cannot tell. Neither can the
+    // database, once it does.
+    assert!(violates(db.save_changes(), "UNIQUE"));
+    db.source().discard_changes();
+    let (mut first, mut second) = (db.blog.find(1).execute().unwrap().unwrap(), db.blog.find(2).execute().unwrap().unwrap());
+    std::mem::swap(&mut first.url, &mut second.url);
+    db.blog.update_range(&[first.clone(), second.clone()]);
+    db.blog.add(&blog(3));
+    assert!(violates(db.save_changes(), "UNIQUE"));
+    assert_eq!((db.source().pending_changes().len(), db.blog.count().execute().unwrap()), (3, 2));
+
+    // A third value makes it possible.
+    db.blog.update(&Blog { url: "third".into(), ..first });
+    assert_eq!(db.save_changes().unwrap(), 3);
+    assert_eq!(query!(db.blog.order_by(|b| b.id).select(|b| b.url)).to_list().unwrap(), ["third", "blog1", "blog3"]);
+}
+
+#[tokio::test]
+async fn an_async_save_has_the_same_order() {
+    #[derive(DbContext)]
+    struct AsyncDb {
+        post: Table<Post, SharedConnection<SqliteConnection>>,
+        blog: Table<Blog, SharedConnection<SqliteConnection>>,
+    }
+
+    let db = AsyncDb::new(SharedConnection::connect("sqlite::memory:").await.unwrap());
+    db.ensure_created_async().await.unwrap();
+    db.post.add_range(&[post(1, 1, None), post(2, 1, None)]);
+    db.blog.add(&blog(1));
+    assert_eq!(db.save_changes_async().await.unwrap(), 3);
+    db.blog.remove(&blog(1));
+    db.post.remove(&post(1, 1, None));
+    db.post.remove(&post(2, 1, None));
+    db.post.add(&Post { slug: "post1".into(), ..post(3, 2, None) });
+    db.blog.add(&Blog { id: 2, url: "blog1".into() });
+    assert_eq!(db.save_changes_async().await.unwrap(), 5);
+    assert_eq!(db.post.single_async().await.unwrap().id, 3);
+    // The row that is not found is still the right one.
+    db.post.update(&post(9, 2, None));
+    db.blog.remove(&blog(9));
+    let error = db.save_changes_async().await.unwrap_err();
+    assert!(matches!(&error, QueryError::RowNotFound { sql } if sql.starts_with(r#"UPDATE "posts""#)), "{error}");
+}
+
+/// The row that another writer changed is the one that the context forgets, wherever the save wrote
+/// it, so that the entity can be loaded and saved again.
+#[test]
+fn a_conflict_is_about_the_row_that_was_not_found() {
+    #[derive(Entity, Debug, Clone, PartialEq)]
+    #[entity(table = "stocks")]
+    struct Stock {
+        id: i64,
+        #[entity(foreign_key = Blog)]
+        blog_id: i64,
+        #[entity(concurrency_token)]
+        count: i64,
+    }
+
+    #[derive(DbContext)]
+    struct StockDb {
+        stock: Table<Stock, Connection>,
+        blog: Table<Blog, Connection>,
+    }
+
+    let db = StockDb::new(open());
+    db.ensure_created().unwrap();
+    db.blog.add(&blog(1));
+    db.stock.add_range(&[Stock { id: 1, blog_id: 1, count: 10 }, Stock { id: 2, blog_id: 1, count: 10 }]);
+    db.save_changes().unwrap();
+    let stocks = db.stock.to_list().unwrap();
+    db.source().lock().execute_batch("UPDATE stocks SET count = 11 WHERE id = 1").unwrap();
+
+    // The first one waits for the blog that is queued last.
+    db.stock.update(&Stock { blog_id: 2, count: 5, ..stocks[0].clone() });
+    db.stock.update(&Stock { count: 6, ..stocks[1].clone() });
+    db.blog.add(&blog(2));
+    assert!(matches!(db.save_changes(), Err(QueryError::RowNotFound { .. })));
+    let first = db.stock.find(1).execute().unwrap().unwrap();
+    assert_eq!(first.count, 11);
+    db.stock.update(&Stock { blog_id: 2, count: 12, ..first });
+    assert_eq!(db.save_changes().unwrap(), 3);
+    assert_eq!(query!(db.stock.order_by(|s| s.id).select(|s| (s.blog_id, s.count))).to_list().unwrap(), [(2, 12), (1, 6)]);
+}
+
+/// A long chain of rows, each of which refers to the next one of the queue.
+#[test]
+fn a_long_chain_is_saved_in_reverse() {
+    const COUNT: i64 = 20_000;
+    let db = Db::new(open());
+    db.ensure_created().unwrap();
+    let authors: Vec<Author> = (1..=COUNT).rev().map(|id| author(id, (id > 1).then_some(id - 1))).collect();
+    db.author.add_range(&authors);
+    assert_eq!(db.save_changes().unwrap(), COUNT as usize);
+    let mut authors = authors;
+    authors.reverse();
+    db.author.remove_range(&authors);
+    assert_eq!(db.save_changes().unwrap(), COUNT as usize);
+    assert_eq!(db.author.count().execute().unwrap(), 0);
+}
+
+// Random saves
+
+/// A xorshift generator.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as usize % end
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> Option<T> {
+        (!from.is_empty()).then(|| from[self.below(from.len())].clone())
+    }
+
+    /// Something of `from` or nothing.
+    fn pick_or_none<T: Clone>(&mut self, from: &[T]) -> Option<T> {
+        if self.below(3) == 0 { None } else { self.pick(from) }
+    }
+}
+
+/// Every row of the database.
+#[derive(Debug, Clone, PartialEq)]
+struct Rows {
+    blogs: Vec<Blog>,
+    authors: Vec<Author>,
+    posts: Vec<Post>,
+    likes: Vec<Like>,
+    reports: Vec<Report>,
+    profiles: Vec<Profile>,
+}
+
+/// A row by its table and its key.
+type RowKey = (&'static str, i64, i64);
+
+/// The unique values of some rows, by their keys.
+type Texts = Vec<(i64, String)>;
+
+impl Rows {
+    fn of(db: &Db) -> Self {
+        Rows {
+            blogs: query!(db.blog.order_by(|b| b.id)).to_list().unwrap(),
+            authors: query!(db.author.order_by(|a| a.id)).to_list().unwrap(),
+            posts: query!(db.post.order_by(|p| p.id)).to_list().unwrap(),
+            likes: query!(db.like.order_by(|l| l.post_id).then_by(|l| l.author_id)).to_list().unwrap(),
+            reports: query!(db.report.order_by(|r| r.id)).to_list().unwrap(),
+            profiles: query!(db.profile.order_by(|p| p.author_id)).to_list().unwrap(),
+        }
+    }
+
+    /// The rows that `row` refers to.
+    fn referred_to_by(&self, row: RowKey) -> Vec<RowKey> {
+        let (table, key, second) = row;
+        let author = |id: i64| ("authors", id, 0);
+        match table {
+            "authors" => self.authors.iter().filter(|a| a.id == key).filter_map(|a| a.editor_id).map(author).collect(),
+            "posts" => {
+                let post = self.posts.iter().find(|p| p.id == key);
+                post.map(|p| ("blogs", p.blog_id, 0)).into_iter().chain(post.and_then(|p| p.author_id).map(author)).collect()
+            }
+            "likes" if self.likes.contains(&Like { post_id: key, author_id: second }) => vec![("posts", key, 0), author(second)],
+            "reports" => self.reports.iter().filter(|r| r.id == key).filter_map(|r| Some(("likes", r.post?, r.reader?))).collect(),
+            "profiles" if self.profiles.iter().any(|p| p.author_id == key) => vec![author(key)],
+            _ => Vec::new(),
+        }
+    }
+
+    fn keys(&self) -> Vec<RowKey> {
+        let blogs = self.blogs.iter().map(|b| ("blogs", b.id, 0));
+        let authors = self.authors.iter().map(|a| ("authors", a.id, 0));
+        let posts = self.posts.iter().map(|p| ("posts", p.id, 0));
+        let likes = self.likes.iter().map(|l| ("likes", l.post_id, l.author_id));
+        let reports = self.reports.iter().map(|r| ("reports", r.id, 0));
+        let profiles = self.profiles.iter().map(|p| ("profiles", p.author_id, 0));
+        blogs.chain(authors).chain(posts).chain(likes).chain(reports).chain(profiles).collect()
+    }
+
+    /// The rows that `row` refers to, those that they refer to, and so on.
+    fn reached_by(&self, row: RowKey) -> Vec<RowKey> {
+        let mut reached = self.referred_to_by(row);
+        let mut next = 0;
+        while let Some(&row) = reached.get(next) {
+            for row in self.referred_to_by(row) {
+                if !reached.contains(&row) {
+                    reached.push(row);
+                }
+            }
+            next += 1;
+        }
+        reached
+    }
+}
+
+/// One change of a save.
+struct Step {
+    row: RowKey,
+    is_delete: bool,
+    text: String,
+    queue: Box<dyn Fn(&Db)>,
+    /// The rows that its row referred to when it was written, and from then on.
+    before: Vec<RowKey>,
+    after: Vec<RowKey>,
+    /// Those of `before` without which it could not be there, so that they are deleted later.
+    needed: Vec<RowKey>,
+    /// Those that it reached before and after, and those that the rows reached that went with it.
+    reached: Vec<RowKey>,
+    /// The rows that a cascade deleted with it.
+    gone: Vec<RowKey>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Add,
+    Update,
+    Remove,
+}
+
+fn step<E: EntityValues + Clone + std::fmt::Debug + 'static>(table: fn(&Db) -> &Table<E, Connection>, kind: Kind, key: (i64, i64), entity: E) -> Step {
+    Step {
+        row: (E::TABLE, key.0, key.1),
+        is_delete: kind == Kind::Remove,
+        text: format!("{kind:?} {entity:?}"),
+        queue: Box::new(move |db| match kind {
+            Kind::Add => drop(table(db).add(&entity)),
+            Kind::Update => drop(table(db).update(&entity)),
+            Kind::Remove => table(db).remove(&entity),
+        }),
+        before: Vec::new(),
+        after: Vec::new(),
+        needed: Vec::new(),
+        reached: Vec::new(),
+        gone: Vec::new(),
+    }
+}
+
+/// The keys and unique values that a save may use: new ones, and those that one of its changes gave
+/// up. What a cascade frees is unknown to the context, so no other change can wait for it.
+#[derive(Default)]
+struct Free {
+    last: i64,
+    ids: Vec<(&'static str, i64)>,
+    urls: Vec<String>,
+    slugs: Vec<String>,
+    /// The slugs of the posts that a cascade took away.
+    lost: Vec<String>,
+    /// The values that a change of the save took. Once given up, no other row takes them, unless
+    /// the order of the calls is one that the database accepts: which of two rows has a value first
+    /// is not known otherwise.
+    taken: Vec<String>,
+    is_in_order: bool,
+    /// Whether posts take the slug of an archived one, which the index leaves out. The context does
+    /// not know that, so that it may move them, and what a cascade does is not to depend on them.
+    shares_slugs: bool,
+}
+
+impl Free {
+    fn id(&mut self, random: &mut Random, table: &'static str) -> i64 {
+        let given_up: Vec<usize> = (0..self.ids.len()).filter(|&index| self.ids[index].0 == table).collect();
+        if let Some(index) = random.pick_or_none(&given_up) {
+            return self.ids.swap_remove(index).1;
+        }
+        self.last += 1;
+        self.last
+    }
+
+    fn text(random: &mut Random, last: &mut i64, given_up: &mut Vec<String>) -> String {
+        if !given_up.is_empty() && random.below(3) > 0 {
+            return given_up.swap_remove(random.below(given_up.len()));
+        }
+        *last += 1;
+        format!("text{last}")
+    }
+
+    fn url(&mut self, random: &mut Random) -> String {
+        Self::text(random, &mut self.last, &mut self.urls)
+    }
+
+    fn slug(&mut self, random: &mut Random, rows: &Rows) -> String {
+        let archived: Vec<&Post> = rows.posts.iter().filter(|p| p.archived && !self.lost.contains(&p.slug)).collect();
+        match random.pick(&archived) {
+            Some(post) if self.shares_slugs && random.below(2) == 0 => post.slug.clone(),
+            _ => Self::text(random, &mut self.last, &mut self.slugs),
+        }
+    }
+}
+
+/// A change that the database may refuse.
+fn random_step(random: &mut Random, rows: &Rows, free: &mut Free) -> Option<Step> {
+    let blogs: Vec<i64> = rows.blogs.iter().map(|b| b.id).collect();
+    let authors: Vec<i64> = rows.authors.iter().map(|a| a.id).collect();
+    let kind = [Kind::Add, Kind::Update, Kind::Update, Kind::Remove, Kind::Remove][random.below(5)];
+    Some(match random.below(9) {
+        0 | 1 => {
+            let blog = match kind {
+                Kind::Add => Blog { id: free.id(random, "blogs"), url: free.url(random) },
+                Kind::Update => Blog { url: free.url(random), ..random.pick(&rows.blogs)? },
+                Kind::Remove => random.pick(&rows.blogs)?,
+            };
+            step(|db| &db.blog, kind, (blog.id, 0), blog)
+        }
+        2 | 3 => {
+            let editor_id = random.pick_or_none(&authors);
+            let author = match kind {
+                Kind::Add => author(free.id(random, "authors"), editor_id),
+                Kind::Update => Author { editor_id, ..random.pick(&rows.authors)? },
+                Kind::Remove => random.pick(&rows.authors)?,
+            };
+            step(|db| &db.author, kind, (author.id, 0), author)
+        }
+        4..7 => {
+            let mut post = match kind {
+                Kind::Add => post(free.id(random, "posts"), random.pick(&blogs)?, random.pick_or_none(&authors)),
+                _ => random.pick(&rows.posts)?,
+            };
+            if kind == Kind::Add || (kind == Kind::Update && random.below(2) == 0) {
+                // Two posts do not swap their slugs: which one has to be first is up to the filter.
+                let is_shared = !free.is_in_order && (free.taken.contains(&post.slug) || rows.posts.iter().any(|other| other.id != post.id && other.slug == post.slug));
+                let slug = if is_shared { Free::text(random, &mut free.last, &mut Vec::new()) } else { free.slug(random, rows) };
+                // The context does not see that a row enters the index when only the filter tells.
+                if slug != post.slug {
+                    post.archived = random.below(2) == 0;
+                }
+                post.slug = slug;
+            }
+            if kind == Kind::Update {
+                match random.below(3) {
+                    0 => post.blog_id = random.pick(&blogs)?,
+                    1 => post.author_id = random.pick_or_none(&authors),
+                    _ => post.year += 1,
+                }
+            }
+            step(|db| &db.post, kind, (post.id, 0), post)
+        }
+        7 => {
+            let posts: Vec<i64> = rows.posts.iter().map(|p| p.id).collect();
+            match kind {
+                Kind::Remove => {
+                    let like = random.pick(&rows.likes)?;
+                    step(|db| &db.like, kind, (like.post_id, like.author_id), like)
+                }
+                _ => {
+                    let like = Like { post_id: random.pick(&posts)?, author_id: random.pick(&authors)? };
+                    step(|db| &db.like, Kind::Add, (like.post_id, like.author_id), like)
+                }
+            }
+        }
+        _ if random.below(2) == 0 => {
+            let like = random.pick_or_none(&rows.likes);
+            let (post, reader) = (like.as_ref().map(|l| l.post_id), like.map(|l| l.author_id));
+            let report = match kind {
+                Kind::Add => Report { id: free.id(random, "reports"), post, reader },
+                Kind::Update => Report { post, reader, ..random.pick(&rows.reports)? },
+                Kind::Remove => random.pick(&rows.reports)?,
+            };
+            step(|db| &db.report, kind, (report.id, 0), report)
+        }
+        _ => {
+            let profile = match kind {
+                Kind::Add => Profile { author_id: random.pick(&authors)?, bio: "new".into() },
+                Kind::Update => Profile { bio: "other".into(), ..random.pick(&rows.profiles)? },
+                Kind::Remove => random.pick(&rows.profiles)?,
+            };
+            step(|db| &db.profile, kind, (profile.author_id, 0), profile)
+        }
+    })
+}
+
+/// Changes that can be saved one by one, up to `count` of them, which `db` then has.
+fn random_steps(random: &mut Random, db: &Db, free: &mut Free, count: usize) -> Vec<Step> {
+    let mut steps: Vec<Step> = Vec::new();
+    // What a cascade took away can come back, but no change can wait for it.
+    let mut known: Vec<RowKey> = Vec::new();
+    for _ in 0..count * 3 {
+        let rows = Rows::of(db);
+        let Some(mut step) = random_step(random, &rows, free) else {
+            continue;
+        };
+        (step.queue)(db);
+        let is_refused = (!step.text.starts_with("Update") && known.contains(&step.row))
+            || (free.shares_slugs && step.is_delete && rows.keys().iter().any(|row| rows.referred_to_by(*row).contains(&step.row)));
+        if steps.len() == count || !db.source().has_changes() || is_refused || db.save_changes().is_err() {
+            db.source().discard_changes();
+            continue;
+        }
+        let after = Rows::of(db);
+        step.before = rows.referred_to_by(step.row);
+        step.after = after.referred_to_by(step.row);
+        // The author of a post is set to `NULL`.
+        step.needed = step.before.iter().copied().filter(|row| step.row.0 != "posts" || row.0 != "authors").collect();
+        step.reached = rows.reached_by(step.row);
+        step.reached.extend(after.reached_by(step.row));
+        let left = after.keys();
+        step.gone = rows.keys().into_iter().filter(|row| *row != step.row && !left.contains(row)).collect();
+        for gone in &step.gone {
+            step.reached.extend(rows.reached_by(*gone));
+        }
+        // The context does not know that the author of a post became `NULL`, so it would find no
+        // change in a post that refers to another author of the same key.
+        let had_posts = step.row.0 == "authors" && rows.posts.iter().any(|p| p.author_id == Some(step.row.1));
+        let is_reached = had_posts || steps.iter().any(|other| other.reached.contains(&step.row));
+        if step.is_delete && !is_reached && ["blogs", "authors", "posts", "reports"].contains(&step.row.0) {
+            free.ids.push((step.row.0, step.row.1));
+        }
+        // A cascade deletes no blog.
+        let texts = |rows: &Rows| -> (Texts, Texts) {
+            let posts = rows.posts.iter().filter(|p| left.contains(&("posts", p.id, 0)) || step.row == ("posts", p.id, 0));
+            (rows.blogs.iter().map(|b| (b.id, b.url.clone())).collect(), posts.map(|p| (p.id, p.slug.clone())).collect())
+        };
+        let ((urls, slugs), (new_urls, new_slugs)) = (texts(&rows), texts(&after));
+        for (old, new, given_up) in [(urls, new_urls, &mut free.urls), (slugs, new_slugs, &mut free.slugs)] {
+            let gone = old.iter().filter(|text| !new.contains(text)).map(|(_, text)| text.clone());
+            given_up.extend(gone.filter(|text| free.is_in_order || !free.taken.contains(text)));
+            free.taken.extend(new.iter().filter(|text| !old.contains(text)).map(|(_, text)| text.clone()));
+        }
+        let is_there = |post: &Post| after.posts.iter().any(|p| p.id == post.id) || step.row == ("posts", post.id, 0);
+        free.lost.extend(rows.posts.iter().filter(|p| !is_there(p)).map(|p| p.slug.clone()));
+        free.slugs.retain(|slug| !free.lost.contains(slug));
+        if step.row.0 == "likes" || step.row.0 == "profiles" {
+            known.push(step.row);
+        }
+        steps.push(step);
+    }
+    steps
+}
+
+/// Any order of the calls in which the changes of a row stay in their order, and so do those that
+/// make a row refer to another one with the delete of that one. When a cascade reaches further than
+/// to the rows that refer to the deleted one, the context does not know it, so that everything
+/// that came before the delete stays before it.
+fn shuffled(random: &mut Random, steps: &[Step]) -> Vec<usize> {
+    let mut left: Vec<usize> = (0..steps.len()).collect();
+    let mut order = Vec::new();
+    while !left.is_empty() {
+        let index = random.below(left.len());
+        let step = &steps[left[index]];
+        let reaches = |other: &Step| step.is_delete && other.reached.contains(&step.row) && !other.needed.contains(&step.row);
+        let is_last = steps[..left[index]].iter().any(|other| (reaches(other) || step.gone.contains(&other.row)) && !other.after.contains(&step.row));
+        let is_next = left[..index].iter().map(|&other| &steps[other]).all(|other| {
+            let is_replaced = other.is_delete && step.after.contains(&other.row) && !step.before.contains(&other.row);
+            !is_last && other.row != step.row && !reaches(other) && !is_replaced
+        });
+        if is_next {
+            order.push(left.remove(index));
+        }
+    }
+    order
+}
+
+/// Records each row that is written, in a table of its own.
+fn log_writes(db: &Db) {
+    let connection = db.source().lock();
+    connection.execute_batch("CREATE TABLE log (entry TEXT)").unwrap();
+    for (table, key) in [("blogs", "id"), ("authors", "id"), ("posts", "id"), ("likes", "post_id"), ("reports", "id"), ("profiles", "author_id")] {
+        for (write, row) in [("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")] {
+            let entry = format!("INSERT INTO log VALUES ('{write} {table} ' || {row}.{key})");
+            connection.execute_batch(&format!("CREATE TRIGGER {write}_{table} AFTER {write} ON {table} BEGIN {entry}; END")).unwrap();
+        }
+    }
+}
+
+fn logged(db: &Db) -> Vec<String> {
+    let connection = db.source().lock();
+    let mut statement = connection.prepare("SELECT entry FROM log ORDER BY rowid").unwrap();
+    statement.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// Queues `steps` in `order` in `db`, which tracks its rows or not, and saves them at once: it then
+/// has the rows of `single`.
+fn save_as(single: &Db, db: &Db, steps: &[Step], order: impl IntoIterator<Item = usize>, is_tracked: bool, seed: u64) {
+    let mut text = format!("seed {seed}, from {:?}", Rows::of(db));
+    if !is_tracked {
+        db.source().discard_changes();
+    }
+    for index in order {
+        (steps[index].queue)(db);
+        text += &format!("\n{index}: {}", steps[index].text);
+    }
+    match db.save_changes() {
+        Ok(saved) => assert_eq!(saved, steps.len(), "{text}"),
+        Err(error) => panic!("{error}, {text}"),
+    }
+    assert_eq!(Rows::of(single), Rows::of(db), "{text}");
+}
+
+/// Saves random changes one by one in a database and at once in another one: first in the order in
+/// which the database accepts them, which the save keeps unless a filter leaves out rows, then in
+/// any other. Returns how many there were in the second save.
+fn random_save(seed: u64) -> usize {
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let (single, db) = (Db::new(open()), Db::new(open()));
+    for db in [&single, &db] {
+        db.ensure_created().unwrap();
+        log_writes(db);
+    }
+    let shares_slugs = seed.is_multiple_of(2);
+    let mut free = Free { is_in_order: true, shares_slugs, ..Free::default() };
+    for is_tracked in [true, false] {
+        let steps = random_steps(&mut random, &single, &mut free, 15);
+        save_as(&single, &db, &steps, 0..steps.len(), is_tracked, seed);
+        if !shares_slugs {
+            assert_eq!(logged(&single), logged(&db), "seed {seed}: an order that the database accepts stays");
+        }
+    }
+
+    let mut free = Free { last: free.last, shares_slugs, ..Free::default() };
+    let steps = random_steps(&mut random, &single, &mut free, 10);
+    save_as(&single, &db, &steps, shuffled(&mut random, &steps), true, seed);
+    steps.len()
+}
+
+/// A save writes changes in an order that the database accepts, whatever the order of the calls.
+#[test]
+fn a_save_finds_an_order_for_random_changes() {
+    let written: usize = (1..=150).map(random_save).sum();
+    assert!(written > 1000, "{written} changes");
 }

@@ -209,7 +209,8 @@ impl<C: SharedDriver> SharedConnection<C> {
         self.tracker().queue(change);
     }
 
-    /// The changes waiting for `save_changes`, in the order they were queued.
+    /// The changes waiting for `save_changes`, in the order they were queued. The save may write
+    /// them in another one, where foreign keys and unique indexes need it.
     ///
     /// ```ignore
     /// for change in conn.pending_changes() {

@@ -155,7 +155,7 @@ pub trait EntityValues: Entity {
     const INDEXES: &'static [Index] = &[];
 
     /// The foreign keys of the table, for `ensure_created`, like `[ForeignKey]`: those of
-    /// `#[entity(foreign_key = ...)]`.
+    /// `#[entity(foreign_key = ...)]`. `save_changes` writes a row after the one it refers to.
     const FOREIGN_KEYS: &'static [ForeignKey] = &[];
 
     /// The value of every column, in the order of [`COLUMNS`](Entity::COLUMNS).

@@ -1,7 +1,7 @@
 //! The indexes and foreign keys that an entity declares for its table, like `HasIndex` and
 //! `HasForeignKey` of Entity Framework.
 
-// Only the tables that a context creates use them.
+// Only the tables that a context creates, and the order in which it saves, use them.
 #![cfg_attr(not(feature = "dbctx"), allow(dead_code))]
 
 use super::EntityValues;

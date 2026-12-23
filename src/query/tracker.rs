@@ -10,6 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use super::change::KeySlot;
+use super::order::in_write_order;
 use super::value::ValueKey;
 use super::{Change, EntityValues, Snapshot, Updated, Value};
 
@@ -34,6 +35,19 @@ impl RowId {
     pub(crate) fn new(table: &'static str, columns: &'static [&'static str], key_columns: &'static [usize], values: &[Value]) -> Option<Self> {
         let key: Vec<ValueKey> = key_columns.iter().map(|&position| ValueKey(values[position].clone())).collect();
         (!key.is_empty()).then_some(RowId { key, key_columns, table, columns })
+    }
+
+    /// The row that has the `values` in the columns at the positions `unique`, which are the key or
+    /// a unique index. `None` when one is `NULL`: such a row is not the only one, and a foreign key
+    /// with it refers to none.
+    pub(crate) fn known_by<'a>(table: &'static str, columns: &'static [&'static str], unique: &'static [usize], values: impl Iterator<Item = &'a Value>) -> Option<Self> {
+        let key = values.map(|value| (*value != Value::Null).then(|| ValueKey(value.clone()))).collect::<Option<Vec<_>>>()?;
+        Some(RowId {
+            key,
+            key_columns: unique,
+            table,
+            columns,
+        })
     }
 
     /// The row with `key` in the key column at `position`.
@@ -146,6 +160,7 @@ pub(crate) enum TransactionEnd {
 
 /// The changes a save is writing. While it exists, the tracker leaves them in the queue.
 pub(crate) struct Save {
+    /// The changes in the order in which they are written.
     pub(crate) changes: Vec<Change>,
     /// The keys and row versions the database returned for them. They reach the `Added` and
     /// `Updated` of the changes only once the save commits.
@@ -463,7 +478,7 @@ impl Tracker {
         self.saving = Arc::downgrade(&running);
         self.writing = self.changes.len();
         Save {
-            changes: self.changes.clone(),
+            changes: in_write_order(&self.changes),
             returned: Vec::new(),
             in_transaction: self.before.is_some(),
             _running: running,

@@ -256,9 +256,14 @@ mod shared {
             Ok(SharedTransaction::new(self.clone()))
         }
 
-        /// Writes the pending changes in their order, all or none, and returns the number of
-        /// rows they changed, like `SaveChanges`. When one fails, the changes written before
-        /// it are rolled back and every change stays pending.
+        /// Writes the pending changes, all or none, and returns the number of rows they changed,
+        /// like `SaveChanges`. When one fails, the changes written before it are rolled back and
+        /// every change stays pending.
+        ///
+        /// The changes are written in the order in which they were queued, except where the foreign
+        /// keys and unique indexes of the entities need another one, as in Entity Framework: a row
+        /// comes after those that it refers to and goes before them, and it takes a unique value
+        /// after another row gave it up.
         ///
         /// ```ignore
         /// db.user.add(&user);

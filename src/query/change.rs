@@ -9,6 +9,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
 use super::entity::assert_key;
+use super::order::Ties;
 use super::tracker::{KnownRow, RowId};
 use super::{Dialect, EntityValues, SqlQuery, Value};
 
@@ -42,6 +43,8 @@ pub struct Change {
     after: Option<KnownRow>,
     /// The position of the key that an insert leaves to the database.
     generated: Option<usize>,
+    /// What ties the change to others of the same save.
+    ties: Option<Arc<Ties>>,
 }
 
 /// Where `save_changes` puts a value the database generated: the key of an insert or the row
@@ -79,6 +82,7 @@ impl Change {
             returning: E::GENERATED.first().map(|&position| (E::COLUMNS[position], KeySlot::default())),
             row: RowId::of::<E>(&values),
             generated: E::GENERATED.first().copied().filter(|&position| generated(position)),
+            ties: Ties::of::<E>(None, Some(&values), |_| true),
             after: Some(KnownRow::new(values, E::ROW_VERSION)),
         }
     }
@@ -143,6 +147,7 @@ impl Change {
     /// The update of the `written` columns to `values`, for the row whose key and concurrency
     /// tokens are those of `known`.
     fn update_columns<E: EntityValues>(known: &KnownRow, mut values: Vec<Value>, written: &[usize]) -> Self {
+        let ties = Ties::of::<E>(Some(&known.values), Some(&values), |position| written.contains(&position));
         let mut columns: Vec<(&'static str, Value)> = written.iter().map(|&position| (E::COLUMNS[position], values[position].clone())).collect();
         let row_version = E::ROW_VERSION.map(|position| E::COLUMNS[position]);
         // An entity made only of its key has nothing else to set: setting the key to itself
@@ -174,6 +179,7 @@ impl Change {
                 versions,
             }),
             generated: None,
+            ties,
         }
     }
 
@@ -215,6 +221,7 @@ impl Change {
             row: RowId::of::<E>(original),
             after: None,
             generated: None,
+            ties: Ties::of::<E>(Some(original), None, |_| true),
         }
     }
 
@@ -244,10 +251,23 @@ impl Change {
         self.kind == Kind::Insert
     }
 
-    /// Whether the change writes `row`. An insert whose key the database generates writes a row
-    /// that no one knows yet.
+    pub(crate) fn is_delete(&self) -> bool {
+        self.kind == Kind::Delete
+    }
+
+    pub(crate) fn ties(&self) -> Option<&Ties> {
+        self.ties.as_deref()
+    }
+
+    /// Whether the change writes `row`.
     pub(crate) fn writes(&self, row: &RowId) -> bool {
-        self.generated.is_none() && self.row.as_ref() == Some(row)
+        self.known_row() == Some(row)
+    }
+
+    /// The row the change writes, unless it is an insert whose key the database generates: no one
+    /// knows that row yet.
+    pub(crate) fn known_row(&self) -> Option<&RowId> {
+        self.row.as_ref().filter(|_| self.generated.is_none())
     }
 
     /// The row the change writes, for the change tracker. `None` for an entity without a key,
