@@ -289,8 +289,7 @@ enum Number {
     If(Box<Condition>, Box<Number>, Box<Number>),
 }
 
-/// A text, in letters of one case and without wildcards: `LIKE`, which sea-query uses for `contains`,
-/// treats others in its own way on SQLite.
+/// A text, in letters of one case, since `LIKE` takes both for the same on SQLite.
 #[derive(Debug, Clone)]
 enum Text {
     Name,
@@ -305,7 +304,7 @@ impl Text {
         match random.below(if limits.depth == 0 { 4 } else { 7 }) {
             0 | 1 => Text::Name,
             2 => Text::Literal([None, Some("")][random.below(2) as usize]),
-            3 => Text::Literal(["x", "y", "xy"].map(Some)[random.below(3) as usize]),
+            3 => Text::Literal(["x", "y", "xy", "%", "_", "\\"].map(Some)[random.below(6) as usize]),
             4 | 5 => Text::Join(inner(random), inner(random)),
             _ => Text::If(Box::new(Condition::random(random, limits.operand())), inner(random), inner(random)),
         }
@@ -336,8 +335,10 @@ impl Text {
 enum Condition {
     /// Whether two texts are equal, or are not.
     Same(bool, Text, Text),
-    /// Whether the second text, or `x`, is in the first one.
+    /// Whether the second text, or `x`, is in the first one, or `y`.
     Within(Text, Text),
+    /// Whether the first text, or `y`, starts or else ends with the second one, or `x`.
+    AtEnd(bool, Text, Text),
     Any(Box<Inner>),
     All(Box<Inner>, Box<Condition>),
     /// Whether a number is one of those of a subquery.
@@ -460,7 +461,11 @@ impl Condition {
         let inner = |random: &mut Random| Box::new(Condition::random(random, limits.operand()));
         if random.below(5) == 0 {
             let [left, right] = [Text::random(random, limits.operand()), Text::random(random, limits.operand())];
-            return if random.flip() { Condition::Within(left, right) } else { Condition::Same(random.flip(), left, right) };
+            return match random.below(4) {
+                0 => Condition::Within(left, right),
+                1 | 2 => Condition::AtEnd(random.flip(), left, right),
+                _ => Condition::Same(random.flip(), left, right),
+            };
         }
         match random.below(if limits.depth == 0 { 7 } else { 13 }) {
             0..=2 => Condition::Compare(random.below(6), number(random), number(random)),
@@ -483,6 +488,10 @@ impl Condition {
             Condition::Same(true, left, right) => sql::eq(left.sql(i), right.sql(i)),
             Condition::Same(false, left, right) => sql::ne(left.sql(i), right.sql(i)),
             Condition::Within(text, part) => sql::contains(sql::unwrap_or(text.sql(i), sql::value("y")), sql::unwrap_or(part.sql(i), sql::value("x"))),
+            Condition::AtEnd(is_start, text, part) => {
+                let is_at_end = if *is_start { sql::starts_with } else { sql::ends_with };
+                is_at_end(sql::unwrap_or(text.sql(i), sql::value("y")), sql::unwrap_or(part.sql(i), sql::value("x")))
+            }
             Condition::Any(rows) => sql::value(&rows.query(i).any()),
             Condition::All(rows, condition) => sql::value(&rows.query(i).all(|j| condition.sql(&i.inside(j)))),
             Condition::Among(target, rows, number) => sql::is_in(target.sql(i), rows.query(i).select(|j| number.sql(&i.inside(j))).iter()),
@@ -512,6 +521,10 @@ impl Condition {
         match self {
             Condition::Same(is_same, left, right) => (left.of(item) == right.of(item)) == *is_same,
             Condition::Within(text, part) => text.of(item).as_deref().unwrap_or("y").contains(part.of(item).as_deref().unwrap_or("x")),
+            Condition::AtEnd(is_start, text, part) => {
+                let (text, part) = (text.of(item).unwrap_or("y".into()), part.of(item).unwrap_or("x".into()));
+                if *is_start { text.starts_with(&part) } else { text.ends_with(&part) }
+            }
             Condition::Any(rows) => !rows.rows(item).is_empty(),
             Condition::All(rows, condition) => rows.rows(item).iter().all(|inner| condition.holds(&item.inside(inner))),
             Condition::Among(target, rows, number) => {

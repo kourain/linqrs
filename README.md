@@ -111,7 +111,7 @@ let sql = users.to_sql(&Postgres);
 | `&&`, `\|\|`, `!` | `AND`, `OR`, `NOT` |
 | `+`, `-`, `*`, `/`, `%`, unary `-` on numbers, and `&`, `\|` on integers and sets of flags | the same operators |
 | `u.name + "!"`, `"Dr. " + u.name` | `"name" \|\| ?`, or `CONCAT` on MySQL |
-| `starts_with(x)`, `ends_with(x)` | `LIKE` with `%` and `_` in `x` escaped, unless `x` is a column |
+| `starts_with(x)`, `ends_with(x)` | `LIKE` with `%` and `_` in `x` escaped, or `SUBSTR("name", ...) = "code"` when `x` is a column |
 | `contains(x)` | the same `LIKE`, or `INSTR("name", x) > 0` on SQLite and `STRPOS` or `INSTR` for a column elsewhere |
 | `to_lowercase()`, `to_uppercase()`, `len()` | `LOWER`, `UPPER`, the character length function |
 | `is_none()`, `is_some()`, `== None`, `!= None` | `IS NULL`, `IS NOT NULL` |
@@ -180,7 +180,7 @@ Current limits:
 - `to_list` reads every row into memory before it returns; `as_stream` and `for_each` read one row at a time.
 - The macros expand to paths under `::linqrs`, so the crate must be used under that name.
 - `len()` counts characters in SQL but bytes in Rust.
-- Whether `LIKE` tells upper and lower case apart depends on the database and its collation. On SQLite, it ignores the case of the letters A to Z, so `starts_with` and `ends_with` do too, as in Entity Framework, while `contains` does not.
+- Whether `LIKE` tells upper and lower case apart depends on the database and its collation. On SQLite, it ignores the case of the letters A to Z, so `starts_with` and `ends_with` with a value do too, as in Entity Framework, while `contains` does not, nor do both with a column.
 - Closures take the entity's columns, also after a `select`. After `distinct`, a group's `select`, a set operation or a join, only the columns that the `select` before it chose are left: a query that uses another one panics when it is built, since SQLite would take the name for a string.
 - A joined query cannot be wrapped in a subquery, because the subquery would hide its table aliases: `where_`, `order_by`, `distinct`, `select` and `group_by` after `skip` or `take` panic on a join, and so does joining a join again after `select`, `distinct`, `skip`, `take` or `group_by`.
 - `right_join` needs SQLite 3.39 or later. `floor`, `ceil`, `sqrt`, `powi` and `powf` call SQLite's math functions, which the SQLite bundled with `rusqlite` and `sqlx` lacks: the executors of this crate define them on a connection before a statement that calls them. SQL from `to_sql` that runs elsewhere needs SQLite built with its math functions.
@@ -197,7 +197,7 @@ use sea_query::PostgresQueryBuilder;
 let (sql, values) = users.translate(&SeaQuery).build(PostgresQueryBuilder);
 ```
 
-With sea-query, texts joined with `+` and a pattern taken from a column, such as `u.name.starts_with(u.code)`, use `CONCAT`, which SQLite supports from version 3.44. `contains` is always a `LIKE`, which ignores the case of letters on SQLite, since `SeaQuery` does not know the database. A `skip` without `take` adds `LIMIT 9223372036854775807`, because sea-query writes a bare `OFFSET` that MySQL and SQLite reject.
+With sea-query, texts joined with `+` and `contains` with a column, such as `u.name.contains(u.code)`, use `CONCAT`, which SQLite supports from version 3.44. `contains` is always a `LIKE`, which ignores the case of letters on SQLite, since `SeaQuery` does not know the database. A `skip` without `take` adds `LIMIT 9223372036854775807`, because sea-query writes a bare `OFFSET` that MySQL and SQLite reject.
 
 ### Subqueries
 

@@ -30,8 +30,9 @@ pub enum Node {
     Not(Box<Node>),
     /// `-operand`, from unary `-`.
     Neg(Box<Node>),
-    /// `target LIKE pattern`, from `starts_with`, `ends_with` or `contains` on a string. The built-in
-    /// translator writes some `contains` with a function that looks for the text as it is.
+    /// `target LIKE pattern`, from `starts_with`, `ends_with` or `contains` on a string. For a pattern
+    /// that is no [`Node::Value`], and for `contains` on SQLite, the built-in translator writes functions
+    /// that look for the text as it is, in which `%` and `_` are no wildcards.
     Like {
         /// The string that is matched.
         target: Box<Node>,

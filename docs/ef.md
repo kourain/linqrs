@@ -119,7 +119,7 @@ A query also runs without a context: `User::query()` starts it, and `to_list_on(
 | `u.Email == null`, `u.Email != "a"` | `u.email == None`, `u.email != Some("a")` | The result is that of C#: users without an email are different from `"a"`. SQL alone would leave them out, so the crate adds the check for `NULL`, as Entity Framework does. |
 | `u.Email ?? "none"` | `u.email.unwrap_or("none")` | The Rust name. |
 | `ids.Contains(u.Id)` | `ids.contains(&u.id)` | The same. |
-| `u.Name.StartsWith("E")`, `EndsWith` | `u.name.starts_with("E")`, `ends_with` | On SQLite, they ignore the case of the letters A to Z, as in Entity Framework. |
+| `u.Name.StartsWith("E")`, `EndsWith` | `u.name.starts_with("E")`, `ends_with` | On SQLite, they ignore the case of the letters A to Z, as in Entity Framework. With a column, as in `u.name.starts_with(u.code)`, they do not, as there. |
 | `u.Name.Contains("eve")` | `u.name.contains("eve")` | The same. It tells upper and lower case apart. |
 | `u.Name + "!"` | `u.name + "!"` | The same. |
 | `u.Email + "!"` | `u.email + Some("!")` | Both sides have the same type. A missing text is empty, as in C#. |

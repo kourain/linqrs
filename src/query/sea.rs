@@ -1,8 +1,8 @@
 //! Translation into [`sea_query`], the query builder behind SeaORM.
 
 use sea_query::{
-    Alias, Asterisk, BinOper, CaseStatement, Expr as SeaExpr, ExprTrait, Func, IntoIden, JoinType, Keyword, LikeExpr, Order, Query, SelectStatement, TableRef,
-    UnionType,
+    Alias, Asterisk, BinOper, CaseStatement, Expr as SeaExpr, ExprTrait, Func, FunctionCall, IntoIden, JoinType, Keyword, LikeExpr, Order, Query, SelectStatement,
+    TableRef, UnionType,
 };
 
 use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, Node};
@@ -305,14 +305,22 @@ impl Builder {
                     (Node::Value(Value::Text(text)), LikeKind::Pattern) => target.like(LikeExpr::new(text.clone())),
                     (Node::Value(Value::Text(text)), _) => target.like(LikeExpr::new(kind.pattern(text)).escape('\\')),
                     (pattern, LikeKind::Pattern) => target.binary(BinOper::Like, self.expr(pattern)),
-                    (pattern, _) => {
+                    // In a pattern, `%` and `_` of a column would be wildcards.
+                    (pattern, LikeKind::StartsWith) => {
                         let pattern = self.expr(pattern);
-                        let concat = match kind {
-                            LikeKind::StartsWith => Func::cust(Alias::new("CONCAT")).arg(pattern).arg(SeaExpr::val("%")),
-                            LikeKind::EndsWith => Func::cust(Alias::new("CONCAT")).arg(SeaExpr::val("%")).arg(pattern),
-                            _ => Func::cust(Alias::new("CONCAT")).arg(SeaExpr::val("%")).arg(pattern).arg(SeaExpr::val("%")),
-                        };
-                        target.binary(BinOper::Like, concat)
+                        substring(target, SeaExpr::cust("1")).arg(Func::char_length(pattern.clone())).eq(pattern)
+                    }
+                    (pattern, LikeKind::EndsWith) => {
+                        let pattern = self.expr(pattern);
+                        let start = SeaExpr::from(Func::char_length(target.clone())).sub(Func::char_length(pattern.clone())).add(SeaExpr::cust("1"));
+                        substring(target, start).eq(pattern)
+                    }
+                    // The function that looks for a text has another name in each database, so these are escaped.
+                    (pattern, LikeKind::Contains) => {
+                        let escape = |text: SeaExpr, wildcard: &str| Func::cust(Alias::new("REPLACE")).args([text, SeaExpr::val(wildcard), SeaExpr::val(format!("\\{wildcard}"))]).into();
+                        let pattern = ["\\", "%", "_"].into_iter().fold(self.expr(pattern), escape);
+                        let pattern = Func::cust(Alias::new("CONCAT")).args([SeaExpr::val("%"), pattern, SeaExpr::val("%")]);
+                        target.binary(BinOper::Like, SeaExpr::from(pattern).binary(BinOper::Escape, SeaExpr::Constant('\\'.into())))
                     }
                 }
             }
@@ -365,6 +373,11 @@ impl Builder {
             }
         }
     }
+}
+
+/// `text` from the character at `start`, counted from 1.
+fn substring(text: SeaExpr, start: SeaExpr) -> FunctionCall {
+    Func::cust(Alias::new("SUBSTR")).arg(text).arg(start)
 }
 
 fn value(value: &Value) -> SeaExpr {

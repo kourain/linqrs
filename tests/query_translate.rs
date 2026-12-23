@@ -117,9 +117,18 @@ fn string_functions() {
 }
 
 #[test]
-fn column_patterns_use_concatenation() {
-    let sql = query!(User::query().where_(|u| u.name.starts_with(u.name.to_uppercase()))).to_sql(&Postgres);
-    assert!(sql.sql.ends_with(r#"WHERE "name" LIKE ((UPPER("name")) || '%')"#), "{}", sql.sql);
+fn a_column_to_start_or_end_with_is_no_pattern() {
+    let starts = query!(User::query().where_(|u| !u.name.starts_with(u.email.unwrap_or("x"))).select(|u| u.id));
+    let sql = starts.to_sql(&Postgres);
+    assert_eq!(sql.sql, r#"SELECT "id" FROM "users" WHERE NOT SUBSTR("name", 1, LENGTH(COALESCE("email", $1))) = COALESCE("email", $2)"#);
+    assert_eq!(sql.params, ["x", "x"].map(|text| Value::Text(text.into())));
+    assert_eq!(starts.to_sql(&MySql).sql, "SELECT `id` FROM `users` WHERE NOT SUBSTR(`name`, 1, CHAR_LENGTH(COALESCE(`email`, ?))) = COALESCE(`email`, ?)");
+
+    let ends = query!(User::query().where_(|u| u.name.ends_with(u.name.to_uppercase()) == (u.age > 1)).select(|u| u.id));
+    assert_eq!(
+        ends.to_sql(&Sqlite).sql,
+        r#"SELECT "id" FROM "users" WHERE (SUBSTR("name", LENGTH("name") - LENGTH(UPPER("name")) + 1) = UPPER("name")) = ("age" > ?)"#
+    );
 }
 
 #[test]

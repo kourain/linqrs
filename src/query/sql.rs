@@ -720,26 +720,34 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.call(self.dialect.position_function(), &[target, pattern]);
                 self.sql.push_str(" > 0");
             }
+            // In a pattern, `%` and `_` of a column would be wildcards.
+            Node::Like { target, pattern, kind: kind @ (LikeKind::StartsWith | LikeKind::EndsWith) } if !matches!(**pattern, Node::Value(_)) => {
+                let length = self.dialect.length_function();
+                self.sql.push_str("SUBSTR(");
+                self.node(target);
+                self.sql.push_str(", ");
+                if *kind == LikeKind::StartsWith {
+                    self.sql.push_str("1, ");
+                    self.call(length, &[pattern]);
+                } else {
+                    // Counted from the start, since a length of 0 from the end is the whole text on SQLite.
+                    self.call(length, &[target]);
+                    self.sql.push_str(" - ");
+                    self.call(length, &[pattern]);
+                    self.sql.push_str(" + 1");
+                }
+                self.sql.push_str(") = ");
+                self.child(pattern, COMPARISON, true);
+            }
             Node::Like { target, pattern, kind } => {
                 self.child(target, COMPARISON, true);
                 self.sql.push_str(" LIKE ");
                 match (&**pattern, kind) {
-                    (Node::Value(Value::Text(text)), LikeKind::Pattern) => self.param(Value::Text(text.clone())),
-                    (Node::Value(Value::Text(text)), _) => {
+                    (Node::Value(Value::Text(text)), kind) if *kind != LikeKind::Pattern => {
                         self.param(Value::Text(kind.pattern(text)));
                         self.sql.push_str(self.dialect.like_escape());
                     }
-                    (pattern, LikeKind::Pattern) => self.child(pattern, COMPARISON, true),
-                    (pattern, _) => {
-                        let operand = format!("({})", self.text(pattern));
-                        let pattern = match kind {
-                            LikeKind::EndsWith => self.dialect.concat("'%'", &operand),
-                            _ => self.dialect.concat(&operand, "'%'"),
-                        };
-                        self.sql.push('(');
-                        self.sql.push_str(&pattern);
-                        self.sql.push(')');
-                    }
+                    (pattern, _) => self.child(pattern, COMPARISON, true),
                 }
             }
             Node::IsNull { target, negated } => {

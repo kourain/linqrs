@@ -48,7 +48,8 @@ pub trait Dialect {
 
     /// Whether `LIKE` ignores the case of letters where `=` does not, as on SQLite. `contains` then
     /// looks for the text with [`position_function`](Self::position_function), as Entity Framework
-    /// does there. `starts_with` and `ends_with` stay a `LIKE`, as they are one in Entity Framework.
+    /// does there. `starts_with` and `ends_with` of a value stay a `LIKE`, as they are one in Entity
+    /// Framework.
     ///
     /// ```no_run
     /// use linqrs::query::{Dialect, Postgres, Sqlite};

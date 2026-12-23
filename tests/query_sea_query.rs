@@ -59,10 +59,20 @@ fn string_null_and_list_operators() {
 fn negation_and_column_patterns_are_portable() {
     let statement = query!(User::query().where_(|u| -u.age < 0 && u.name.ends_with(u.name))).translate(&SeaQuery);
     for sql in [statement.to_string(PostgresQueryBuilder), statement.to_string(SqliteQueryBuilder)] {
-        assert!(sql.ends_with(r#"WHERE (0) - "age" < 0 AND "name" LIKE CONCAT('%', "name")"#), "{sql}");
+        // SQLite has no other name for it.
+        let sql = sql.replace("CHAR_LENGTH", "LENGTH");
+        assert!(sql.ends_with(r#"WHERE (0) - "age" < 0 AND SUBSTR("name", (LENGTH("name") - LENGTH("name")) + (1)) = "name""#), "{sql}");
     }
     let sql = statement.to_string(MysqlQueryBuilder);
-    assert!(sql.ends_with("WHERE (0) - `age` < 0 AND `name` LIKE CONCAT('%', `name`)"), "{sql}");
+    assert!(sql.ends_with("WHERE (0) - `age` < 0 AND SUBSTR(`name`, (CHAR_LENGTH(`name`) - CHAR_LENGTH(`name`)) + (1)) = `name`"), "{sql}");
+
+    // The wildcards of a column are escaped, for the function that looks for a text has another name in each database.
+    let statement = query!(User::query().where_(|u| u.name.contains(u.name) || u.name.starts_with(u.name)).select(|u| u.id)).translate(&SeaQuery);
+    let escaped = r#"REPLACE(REPLACE(REPLACE("name", '\', '\\'), '%', '\%'), '_', '\_')"#;
+    assert_eq!(
+        statement.to_string(SqliteQueryBuilder),
+        format!(r#"SELECT "id" FROM "users" WHERE "name" LIKE CONCAT('%', {escaped}, '%') ESCAPE '\' OR SUBSTR("name", 1, LENGTH("name")) = "name""#)
+    );
 }
 
 #[test]

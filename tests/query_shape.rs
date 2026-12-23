@@ -112,13 +112,13 @@ fn dialects_differ_in_quoting_placeholders_and_paging() {
     let sql = query.to_sql(&Sqlite);
     assert_eq!(
         sql.sql,
-        r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "age" > ? AND "name" LIKE (("name") || '%') LIMIT -1 OFFSET 5"#
+        r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "age" > ? AND SUBSTR("name", 1, LENGTH("name")) = "name" LIMIT -1 OFFSET 5"#
     );
 
     let sql = query.to_sql(&MySql);
     assert_eq!(
         sql.sql,
-        "SELECT `id`, `name`, `age`, `email` FROM `users` WHERE `age` > ? AND `name` LIKE (CONCAT((`name`), '%')) LIMIT 18446744073709551615 OFFSET 5"
+        "SELECT `id`, `name`, `age`, `email` FROM `users` WHERE `age` > ? AND SUBSTR(`name`, 1, CHAR_LENGTH(`name`)) = `name` LIMIT 18446744073709551615 OFFSET 5"
     );
 
     let sql = query!(User::query().where_(|u| u.name.contains("x") && u.name.len() > 1)).to_sql(&MySql);

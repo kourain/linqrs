@@ -218,6 +218,22 @@ fn contains_tells_letter_cases_apart() {
 }
 
 #[test]
+fn a_column_to_look_for_has_no_wildcards() {
+    let db = TestDb::create();
+    db.connection().execute_batch(r"UPDATE users SET email = CASE id WHEN 1 THEN '%' WHEN 2 THEN 'Bo' WHEN 3 THEN 'al' WHEN 4 THEN 'l_x' WHEN 5 THEN '' WHEN 6 THEN '_ana' ELSE 'Eve?' END;").unwrap();
+    let ids = |found: Queryable<User>, backend| db.column::<i64>(&query!(found.order_by(|u| u.id).select(|u| u.id)), backend);
+    for &backend in BACKENDS {
+        assert_eq!(ids(query!(User::query().where_(|u| u.name.starts_with(u.email.unwrap_or("x")))), backend), [2, 5], "{backend:?}");
+        assert_eq!(ids(query!(User::query().where_(|u| u.name.ends_with(u.email.unwrap_or("x")))), backend), [4, 5], "{backend:?}");
+        assert_eq!(ids(query!(User::query().where_(|u| !u.name.starts_with(u.email.unwrap_or("x")) && u.id < 4)), backend), [1, 3], "{backend:?}");
+    }
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains(u.email.unwrap_or("x")))), Backend::BuiltIn), [2, 4, 5]);
+    // Its `LIKE` takes the `al` of `Alice` for the same.
+    #[cfg(feature = "sea-query")]
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains(u.email.unwrap_or("x")))), Backend::SeaQuery), [2, 3, 4, 5]);
+}
+
+#[test]
 fn plus_joins_texts() {
     let db = TestDb::create();
     let greeting = "Hi ";
