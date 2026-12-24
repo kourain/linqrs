@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::entity::assert_key;
+use super::graph::untracked;
 use super::row::read_rows;
 use super::{Migration, TableSchema};
 use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QueryModel, QuerySource, Queryable, RawSql, Scalar, Snapshot, SqlQuery, SqlRow, SqlRows, SqlValue, Unordered, Updated};
@@ -436,12 +437,12 @@ pub trait ChangeQueue: DataSource {
     /// ```
     fn queue(&self, change: Change);
 
-    /// Queues an insert of `entity`.
+    /// Queues an insert of `entity` and of the entities in its navigations, or of the new ones among
+    /// them for a source that tracks its entities.
     #[doc(hidden)]
     fn queue_insert<E: EntityValues>(&self, entity: &E) -> Added<E> {
-        let change = Change::insert(entity);
-        let added = Added::untracked(&change);
-        self.queue(change);
+        let (added, changes) = untracked(entity);
+        changes.into_iter().for_each(|change| self.queue(change));
         added
     }
 
@@ -450,7 +451,7 @@ pub trait ChangeQueue: DataSource {
     #[doc(hidden)]
     fn queue_update<E: EntityValues>(&self, entity: &E) -> Updated<E> {
         let change = Change::update(entity);
-        let updated = Updated::new(Some(&change), Vec::new());
+        let updated = Updated::new(change.version_slot().cloned(), Vec::new());
         self.queue(change);
         updated
     }
@@ -479,21 +480,27 @@ where
     /// receives that key once `save_changes` commits. Its [`temporary_key`](Added::temporary_key)
     /// stands for it until then, for the foreign keys of other entities.
     ///
+    /// As in Entity Framework, this adds the entities in its navigations too, and those in theirs.
+    /// The foreign keys get the keys of the entities in the navigations, whatever they were before.
+    /// An entity that the context knows is not added again: one that a query loaded, that is saved,
+    /// or that waits to be saved. In a list of the new entity, it refers to that one from then on.
+    ///
     /// An entity that has the temporary key of one that waits to be added is the same one, so it
-    /// takes its place.
+    /// takes its place, with all that was added with it.
     ///
     /// ```ignore
-    /// let mut eve = User { id: 0, name: "Eve".into(), age: 25, email: None };
-    /// let added = db.user.add(&eve);
+    /// let mut blog = Blog { id: 0, name: "Rust".into(), posts: vec![first, second] };
+    /// let added = db.blog.add(&blog);         // the blog and its posts
     /// conn.save_changes_async().await?;
-    /// added.assign_key(&mut eve);
+    /// added.assign_key(&mut blog);
+    /// assert_eq!(blog.posts[0].blog_id, blog.id);
     /// ```
     pub fn add(&self, entity: &E) -> Added<E> {
         self.source().queue_insert(entity)
     }
 
     /// Queues an insert of every entity, like `DbSet.AddRange`, and returns their [`Added`]
-    /// in order.
+    /// in order. It does what [`add`](Self::add) does for each.
     ///
     /// ```ignore
     /// let added = db.user.add_range(&new_users);
@@ -543,6 +550,9 @@ where
     /// [`QueryError::RowNotFound`] when no row has the key, or when a concurrency token or the
     /// row version changed meanwhile.
     ///
+    /// An entity that waits to be added with others in its navigations is not added, nor are they,
+    /// unless another new entity refers to them.
+    ///
     /// ```ignore
     /// db.user.remove(&user);
     /// ```
@@ -565,10 +575,10 @@ where
     }
 
     /// Stops tracking `entity` and drops its changes that wait for `save_changes`, like
-    /// `Entry(entity).State = EntityState.Detached`. The other entities keep theirs, where
-    /// `discard_changes` drops all. The entity is found by its key, or by its
-    /// [`temporary_key`](Added::temporary_key) when the database has yet to generate that. It does
-    /// not compile for an entity without a key.
+    /// `Entry(entity).State = EntityState.Detached`. The other entities keep theirs, except those
+    /// that were added with it and to which no other new entity refers. `discard_changes` drops all.
+    /// The entity is found by its key, or by its [`temporary_key`](Added::temporary_key) when the
+    /// database has yet to generate that. It does not compile for an entity without a key.
     ///
     /// ```ignore
     /// db.user.update(&user);

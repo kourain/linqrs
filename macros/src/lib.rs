@@ -94,9 +94,9 @@ use syn::{DeriveInput, ExprClosure, parse_macro_input};
 ///
 /// A field with related entities is no column but a navigation, like a navigation property of Entity
 /// Framework, for which a foreign key relates the two entities. `include` and `then_include` fill a
-/// `Vec` or an `Option`. One without `Option` is joined by every query that returns the entity, like a
-/// navigation with `AutoInclude()`: the derive gives a warning about it, and `#[entity(auto_include)]`
-/// says that this is what you want.
+/// `Vec` or an `Option`, and `add` on a table also adds the new entities in them. One without `Option`
+/// is joined by every query that returns the entity, like a navigation with `AutoInclude()`: the derive
+/// gives a warning about it, and `#[entity(auto_include)]` says that this is what you want.
 ///
 /// A `Vec` of entities is a navigation, and so is an `Option<Box<T>>` and a `T` or `Option<T>` that a
 /// foreign key of the same struct refers to. `#[entity(navigation)]` marks another one, and

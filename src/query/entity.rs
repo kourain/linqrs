@@ -1,4 +1,4 @@
-use super::navigation::RelatedRows;
+use super::navigation::{RelatedRows, RelatedVisitor, RelatedVisitorMut};
 use super::required::Required;
 use super::{ForeignKey, Index, QueryError, Queryable};
 
@@ -84,6 +84,18 @@ pub trait Entity: Sized {
     #[doc(hidden)]
     fn take_related(&mut self, other: &mut Self) {
         let _ = other;
+    }
+
+    /// Shows `visitor` the entities that the navigations hold.
+    #[doc(hidden)]
+    fn visit_related<V: RelatedVisitor>(&self, visitor: &mut V) {
+        let _ = visitor;
+    }
+
+    /// The same for a visitor that changes them.
+    #[doc(hidden)]
+    fn visit_related_mut<V: RelatedVisitorMut>(&mut self, visitor: &mut V) {
+        let _ = visitor;
     }
 }
 
@@ -228,15 +240,15 @@ pub trait EntityValues: Entity {
         let _ = key;
     }
 
-    /// Sets the foreign key in the column at `position` to `key`, the one that the database
-    /// generated for the row to which it refers. It does nothing for a column that is no foreign
-    /// key, or when `key` does not fit the type of the field.
+    /// Sets the foreign key in the column at `position` to `key`, that of the row to which it
+    /// refers. It does nothing for a column that is no foreign key, or when `key` does not fit the
+    /// type of the field.
     ///
     /// ```ignore
-    /// post.set_foreign_key(1, 6);
+    /// post.set_foreign_key(1, Value::Int(6));
     /// assert_eq!(post.blog_id, 6);
     /// ```
-    fn set_foreign_key(&mut self, position: usize, key: i64) {
+    fn set_foreign_key(&mut self, position: usize, key: super::Value) {
         let _ = (position, key);
     }
 

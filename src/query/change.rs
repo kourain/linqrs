@@ -6,13 +6,15 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 
 use super::entity::assert_key;
+use super::navigation::RelatedVisitorMut;
 use super::order::Ties;
 use super::temporary::{self, Reference};
 use super::tracker::{KnownRow, RowId};
+use super::value::is_same;
 use super::{Dialect, EntityValues, SqlQuery, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,29 @@ pub struct Change {
     references: Vec<Reference>,
     /// What ties the change to others of the same save.
     ties: Option<Arc<Ties>>,
+    lineage: Lineage,
+}
+
+/// The place of a change among those of one `add`, which queues an entity with those that its
+/// navigations hold. `0` stands for no change.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Lineage {
+    /// The number of the change. No other one of the process has it, since a change can be queued in
+    /// another context.
+    pub(crate) number: u64,
+    /// The number of the change of the entity whose navigation holds this one.
+    pub(crate) holder: u64,
+}
+
+impl Lineage {
+    /// That of the next entity, which a navigation of `holder` holds.
+    pub(crate) fn next(holder: u64) -> Self {
+        static GIVEN: AtomicU64 = AtomicU64::new(0);
+        Lineage {
+            number: GIVEN.fetch_add(1, Ordering::Relaxed) + 1,
+            holder,
+        }
+    }
 }
 
 /// Two changes are equal when they write the same.
@@ -101,7 +126,7 @@ impl Slot {
 
     /// Records that entities may have the temporary key. Returns the real one when there is one
     /// already, which they get instead.
-    fn share(&self) -> Option<i64> {
+    pub(crate) fn share(&self) -> Option<i64> {
         self.is_shared.store(true, Ordering::Relaxed);
         // A save in another thread may be setting the key. With its own fence, that save sees this,
         // or this sees the key.
@@ -158,6 +183,7 @@ impl Change {
             references,
             ties: Ties::of::<E>(None, Some(&values), |_| true),
             after: Some(KnownRow::new(values, E::ROW_VERSION)),
+            lineage: Lineage::default(),
         }
     }
 
@@ -177,12 +203,12 @@ impl Change {
     /// assert_eq!(change.to_sql(&Sqlite).sql, r#"UPDATE "users" SET "name" = ?, "age" = ?, "email" = ? WHERE "id" = ?"#);
     /// ```
     pub fn update<E: EntityValues>(entity: &E) -> Self {
+        const { assert_key::<E>() };
         Self::update_values::<E>(entity.values())
     }
 
-    /// Updates every column of the row with the key in `values`, those of an entity.
+    /// Updates every column of the row with the key in `values`, those of an entity that has one.
     pub(crate) fn update_values<E: EntityValues>(values: Vec<Value>) -> Self {
-        const { assert_key::<E>() };
         let written: Vec<usize> = (0..E::COLUMNS.len()).filter(|&position| is_written::<E>(position)).collect();
         Self::update_columns::<E>(&KnownRow::new(values.clone(), E::ROW_VERSION), values, &written)
     }
@@ -208,6 +234,7 @@ impl Change {
     /// assert_eq!(change.to_sql(&Sqlite).sql, r#"UPDATE "users" SET "age" = ? WHERE "id" = ?"#);
     /// ```
     pub fn update_from<E: EntityValues>(original: &[Value], entity: &E) -> Option<Self> {
+        const { assert_key::<E>() };
         assert_eq!(original.len(), E::COLUMNS.len(), "the original values must be one for each column of the entity");
         Self::update_known::<E>(&KnownRow::new(original.to_vec(), E::ROW_VERSION), entity.values())
     }
@@ -215,7 +242,6 @@ impl Change {
     /// Updates the columns of an entity with `values` that differ from what is known of its row,
     /// or that are not certain. `None` when there are none.
     pub(crate) fn update_known<E: EntityValues>(known: &KnownRow, values: Vec<Value>) -> Option<Self> {
-        const { assert_key::<E>() };
         let changed: Vec<usize> = (0..E::COLUMNS.len())
             .filter(|&position| is_written::<E>(position) && (values[position] != known.values[position] || known.uncertain.contains(&position)))
             .collect();
@@ -261,6 +287,7 @@ impl Change {
             generated: None,
             references,
             ties,
+            lineage: Lineage::default(),
         }
     }
 
@@ -304,6 +331,7 @@ impl Change {
             generated: None,
             references: Reference::among::<E>(original, is_condition::<E>),
             ties: Ties::of::<E>(Some(original), None, |_| true),
+            lineage: Lineage::default(),
         }
     }
 
@@ -339,6 +367,21 @@ impl Change {
 
     pub(crate) fn ties(&self) -> Option<&Ties> {
         self.ties.as_deref()
+    }
+
+    pub(crate) fn lineage(&self) -> Lineage {
+        self.lineage
+    }
+
+    /// The change as one of those of an `add`.
+    pub(crate) fn of(self, lineage: Lineage) -> Self {
+        Change { lineage, ..self }
+    }
+
+    /// The values that the change leaves in its row, with the temporary key of a new one. `None` for
+    /// a delete.
+    pub(crate) fn values(&self) -> Option<&Arc<[Value]>> {
+        self.after.as_ref().map(|after| &after.values)
     }
 
     /// The change without its ties, for a save that has put its changes in order.
@@ -566,7 +609,7 @@ pub struct Added<E> {
     /// The key in the insert: that of the entity, or the temporary one if something puts the real
     /// one in its place.
     queued: Option<i64>,
-    references: Keys,
+    keys: AddedKeys,
     _entity: PhantomData<fn() -> E>,
 }
 
@@ -584,41 +627,131 @@ impl TemporaryKey for u32 {}
 impl TemporaryKey for i64 {}
 impl TemporaryKey for u64 {}
 
-/// The temporary keys that an entity has: the positions of their columns, and where the real ones
-/// will be.
-pub(crate) type Keys = Vec<(usize, KeySlot)>;
+/// Where a key is that an entity gets.
+#[derive(Debug, Clone)]
+pub(crate) enum KeySource {
+    /// The database generates it, and it is here once a save has committed it. The number stands for it
+    /// until then.
+    Generated(KeySlot, i64),
+    /// The context knew it when the entity was queued.
+    Known(Value),
+}
 
-/// Writes the real keys into `entity`, those that there are, and returns whether there was one.
+/// The keys that an entity gets in place of what it has: the positions of their columns, and where the
+/// real ones are.
+pub(crate) type Keys = Vec<(usize, KeySource)>;
+
+/// Writes the real keys into `entity`, those that there are, and returns whether the database
+/// generated one of them.
 fn assign_keys<E: EntityValues>(entity: &mut E, keys: &Keys) -> bool {
     let mut assigned = false;
-    for (position, key) in keys.iter().filter_map(|(position, slot)| Some((*position, slot.get()?))) {
-        if E::GENERATED.contains(&position) {
+    for (position, source) in keys {
+        let key = match source {
+            KeySource::Known(key) => {
+                entity.set_foreign_key(*position, key.clone());
+                continue;
+            }
+            KeySource::Generated(slot, _) => slot.get(),
+        };
+        let Some(key) = key else {
+            continue;
+        };
+        if E::GENERATED.contains(position) {
             entity.set_generated_key(key);
         } else {
-            entity.set_foreign_key(position, key);
+            entity.set_foreign_key(*position, Value::Int(key));
         }
         assigned = true;
     }
     assigned
 }
 
+/// What [`Added::assign_key`] writes into an entity, and into those that its navigations held when it
+/// was added.
+#[derive(Debug)]
+pub(crate) struct AddedKeys {
+    pub(crate) keys: Keys,
+    /// Where the new row version will be, for an entity that the context knew.
+    pub(crate) version: Option<KeySlot>,
+    /// The values with which the entity was queued.
+    pub(crate) values: Arc<[Value]>,
+    /// The same for the entities that its navigations hold, each with the position of the navigation.
+    pub(crate) related: Vec<(usize, AddedKeys)>,
+}
+
+impl AddedKeys {
+    /// Writes the keys, those that there are, and returns whether the database generated one of them.
+    fn assign<E: EntityValues>(&self, entity: &mut E) -> bool {
+        let mut assigned = assign_keys(entity, &self.keys);
+        if let Some(version) = self.version.as_ref().and_then(|slot| slot.get()) {
+            entity.set_row_version(version);
+        }
+        if !self.related.is_empty() {
+            let mut related = AssignRelated {
+                related: &self.related,
+                assigned,
+            };
+            entity.visit_related_mut(&mut related);
+            assigned = related.assigned;
+        }
+        assigned
+    }
+
+    /// Whether an entity with `values` is like the one that was queued: they are the same, apart from
+    /// the keys that it gets.
+    pub(crate) fn are_of<E: EntityValues>(&self, values: &[Value]) -> bool {
+        let key = |position: usize| self.keys.iter().find(|(column, _)| *column == position);
+        self.values.iter().zip(values).enumerate().all(|(position, (queued, value))| match key(position) {
+            // Another key of its own makes it another entity.
+            Some((_, KeySource::Generated(key, temporary))) if E::GENERATED.contains(&position) => {
+                [Some(0), Some(*temporary), key.get()].into_iter().flatten().any(|key| *value == Value::Int(key))
+            }
+            Some(_) => true,
+            None => is_same(queued, value),
+        })
+    }
+}
+
+/// Writes the keys into the entities that the navigations of an entity hold.
+struct AssignRelated<'a> {
+    related: &'a [(usize, AddedKeys)],
+    assigned: bool,
+}
+
+impl RelatedVisitorMut for AssignRelated<'_> {
+    /// Finds each entity by its values, so that none gets the key of another one when a list has changed
+    /// since `add`.
+    fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, entities: impl Iterator<Item = &'e mut T>) {
+        let mut queued: Vec<&AddedKeys> = self.related.iter().filter(|(navigation, _)| *navigation == position).map(|(_, keys)| keys).collect();
+        // The first of the list is the last here, so that taking it moves no others.
+        queued.reverse();
+        for entity in entities {
+            let values = entity.values();
+            if let Some(found) = queued.iter().rposition(|keys| keys.are_of::<T>(&values)) {
+                self.assigned |= queued.remove(found).assign(entity);
+            }
+        }
+    }
+}
+
 impl<E> Added<E> {
-    pub(crate) fn new(change: &Change, references: Keys) -> Self {
+    /// The entity whose insert has the key `queued`, and returns the real one in `key`.
+    pub(crate) fn new(key: Option<KeySlot>, queued: Option<i64>, keys: AddedKeys) -> Self {
         Added {
-            key: change.returning_slot().cloned(),
-            queued: change.queued_row().and_then(RowId::number),
-            references,
+            key,
+            queued,
+            keys,
             _entity: PhantomData,
         }
     }
 
-    /// For a source that only queues `change`, without a tracker that knows temporary keys.
-    pub(crate) fn untracked(change: &Change) -> Self {
-        let mut added = Self::new(change, Vec::new());
-        if change.temporary_key().is_some() {
-            added.queued = None;
-        }
-        added
+    pub(crate) fn into_keys(self) -> AddedKeys {
+        self.keys
+    }
+
+    /// The same for a source without a tracker, which knows no temporary keys.
+    pub(crate) fn without_temporary_key(self) -> Self {
+        Added { queued: None, ..self }
     }
 }
 
@@ -679,16 +812,21 @@ impl<E: EntityValues> Added<E> {
     }
 
     /// Writes the generated key into `entity`, as Entity Framework does after `SaveChanges`, and
-    /// the real keys into its foreign keys that have the temporary ones of other entities. It
-    /// returns whether there was a key to write.
+    /// the real keys into its foreign keys that have the temporary ones of other entities. The
+    /// entities in its navigations get theirs too, and so do the foreign keys between them. It
+    /// returns whether the database generated one of these keys.
+    ///
+    /// Call it before you change the entities or their lists. It finds the entities of a list by
+    /// their values, and one that it does not find keeps the keys that it has.
     ///
     /// ```ignore
-    /// let added = db.user.add(&finn);
+    /// let added = db.blog.add(&blog);
     /// conn.save_changes()?;
-    /// assert!(added.assign_key(&mut finn));
+    /// assert!(added.assign_key(&mut blog));
+    /// assert_eq!(blog.posts[0].blog_id, blog.id);
     /// ```
     pub fn assign_key(&self, entity: &mut E) -> bool {
-        let assigned = assign_keys(entity, &self.references);
+        let assigned = self.keys.assign(entity);
         match self.key() {
             Some(key) => {
                 entity.set_generated_key(key);
@@ -721,9 +859,9 @@ pub struct Updated<E> {
 }
 
 impl<E> Updated<E> {
-    pub(crate) fn new(change: Option<&Change>, references: Keys) -> Self {
+    pub(crate) fn new(version: Option<KeySlot>, references: Keys) -> Self {
         Updated {
-            version: change.and_then(Change::version_slot).cloned(),
+            version,
             references,
             _entity: PhantomData,
         }

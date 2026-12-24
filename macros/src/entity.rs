@@ -133,7 +133,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let set_foreign_key = (!referring.is_empty()).then(|| {
         let names = referring.iter().map(|position| field_names[*position]);
         quote! {
-            fn set_foreign_key(&mut self, position: usize, key: i64) {
+            fn set_foreign_key(&mut self, position: usize, key: ::linqrs::query::Value) {
                 match position {
                     #(#referring => ::linqrs::query::macro_support::set_foreign_key(&mut self.#names, key),)*
                     _ => {}

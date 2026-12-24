@@ -483,7 +483,8 @@ fn an_entity_written_by_hand_has_temporary_keys() {
             self.id = PageId(key);
         }
 
-        fn set_foreign_key(&mut self, position: usize, key: i64) {
+        fn set_foreign_key(&mut self, position: usize, key: Value) {
+            let Value::Int(key) = key else { panic!("{key:?}") };
             assert_eq!(position, 2);
             self.parent = Some(PageId(key));
         }

@@ -24,6 +24,9 @@ pub struct Link {
     pub(crate) related: &'static [usize],
     /// Whether the navigation holds one entity.
     pub(crate) single: bool,
+    /// Whether the entity has the foreign key, like `IsOnDependent` in Entity Framework, and not the
+    /// related one.
+    pub(crate) on_dependent: bool,
 }
 
 const OTHER_FIELD: &str = "no foreign key that relates the two entities of this navigation has the field that `navigation = ...` names";
@@ -38,6 +41,7 @@ impl Link {
                 entity: E::KEY,
                 related: columns,
                 single: false,
+                on_dependent: false,
             },
             None if field.is_some() => panic!("{}", OTHER_FIELD),
             None => panic!("no foreign key leads from the entities of this navigation to the entity that has it: declare it with `#[entity(foreign_key = ...)]`"),
@@ -52,11 +56,13 @@ impl Link {
                 entity: columns,
                 related: T::KEY,
                 single: true,
+                on_dependent: true,
             },
             (None, Some(columns)) => Link {
                 entity: E::KEY,
                 related: columns,
                 single: true,
+                on_dependent: false,
             },
             (None, None) if field.is_some() => panic!("{}", OTHER_FIELD),
             (None, None) => panic!("no foreign key leads from one of the two entities of this navigation to the other: declare it with `#[entity(foreign_key = ...)]`"),
@@ -82,6 +88,7 @@ impl Link {
             entity: columns,
             related: T::KEY,
             single: true,
+            on_dependent: true,
         }
     }
 
@@ -89,6 +96,21 @@ impl Link {
     pub fn is_same(&self, one: &[Value], other: &[Value]) -> bool {
         self.entity.iter().all(|&position| one.get(position) == other.get(position))
     }
+}
+
+/// Goes through the entities that the navigations of an entity hold. `#[derive(Entity)]` calls it for
+/// each navigation.
+#[doc(hidden)]
+pub trait RelatedVisitor {
+    /// Takes the entities of the navigation at `position`.
+    fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, link: Link, entities: impl Iterator<Item = &'e T>);
+}
+
+/// Goes through them to change them.
+#[doc(hidden)]
+pub trait RelatedVisitorMut {
+    /// Takes the entities of the navigation at `position`.
+    fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, entities: impl Iterator<Item = &'e mut T>);
 }
 
 /// The columns of the foreign key of `D` to `P`, the one with `field` when it is given.

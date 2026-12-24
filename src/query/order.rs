@@ -84,6 +84,11 @@ impl Ties {
         (ties != Ties::default()).then(|| Arc::new(ties))
     }
 
+    /// The rows to which the change makes its row refer.
+    pub(crate) fn refers_to(&self) -> &[RowId] {
+        &self.refers_to
+    }
+
     /// Puts the real `key` of a row in place of its `temporary` one.
     pub(crate) fn replace_key(&mut self, temporary: i64, key: i64) {
         let values = self.gives_up.iter_mut().chain(self.takes.iter_mut().map(|(value, _)| value));

@@ -5,16 +5,17 @@
 // Only the database drivers use the parts that save.
 #![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Weak};
 
-use super::change::{KeySlot, Keys};
-use super::order::in_write_order;
+use super::change::{KeySlot, KeySource, Keys, Lineage};
+use super::entity::assert_key;
+use super::order::{Ties, in_write_order};
 use super::temporary::Reference;
 use super::value::ValueKey;
-use super::{Added, Change, EntityValues, QueryError, Snapshot, Sqlite, Updated, Value};
+use super::{Change, EntityValues, QueryError, Snapshot, Sqlite, Updated, Value};
 
 /// A row of a table as one entity type maps it. Two entity types on one table know a row by
 /// their own columns, so each has its own.
@@ -246,6 +247,25 @@ struct Failed {
     position: usize,
     /// Whether they insert the row, so that it does not exist yet.
     inserts: bool,
+    /// That of the first one.
+    lineage: Lineage,
+}
+
+/// What a context knows of an entity that it is given.
+pub(crate) enum Standing {
+    /// Nothing, so the entity is new.
+    New,
+    /// It waits to be added.
+    Waiting(Lineage),
+    /// It has a row, or will have one when the running save ends.
+    Known,
+    /// The pending changes delete its row.
+    Deleted,
+}
+
+/// Whether the database has yet to generate the key of an entity with `values`.
+pub(crate) fn is_unnumbered<E: EntityValues>(values: &[Value]) -> bool {
+    E::GENERATED.first().is_some_and(|&key| values[key] == Value::Int(0))
 }
 
 #[derive(Default)]
@@ -285,6 +305,10 @@ pub(crate) struct Tracker {
 impl Tracker {
     pub(crate) fn changes(&self) -> &[Change] {
         &self.changes
+    }
+
+    pub(crate) fn into_changes(self) -> Vec<Change> {
+        self.changes
     }
 
     /// The number of rows that queries loaded and saves wrote.
@@ -395,6 +419,11 @@ impl Tracker {
         self.added.get(&reference.number).filter(|row| row.key.is_shared())
     }
 
+    /// Whether `reference` is the temporary key of a row that the context adds.
+    pub(crate) fn adds(&self, reference: &Reference) -> bool {
+        self.added_row(reference).is_some()
+    }
+
     /// The values of `entity`, with the real keys in place of the temporary ones of rows that a save
     /// has written since, and where the real keys of all its temporary ones are or will be.
     pub(crate) fn values_of<E: EntityValues>(&mut self, entity: &E) -> (Vec<Value>, Keys) {
@@ -409,7 +438,7 @@ impl Tracker {
                 if let Some(key) = row.key.get() {
                     values[reference.position] = Value::Int(key);
                 }
-                keys.push((reference.position, Arc::clone(&row.key)));
+                keys.push((reference.position, KeySource::Generated(Arc::clone(&row.key), reference.number)));
             }
         }
         (values, keys)
@@ -418,7 +447,7 @@ impl Tracker {
     /// The change with the real keys in place of the temporary ones of rows that a save has written.
     /// An insert with the temporary key of a row that still waits to be added becomes the one of that
     /// row.
-    fn with_keys(&mut self, change: Change) -> Change {
+    pub(crate) fn with_keys(&mut self, change: Change) -> Change {
         if change.references().is_empty() {
             return change;
         }
@@ -463,17 +492,101 @@ impl Tracker {
         });
     }
 
-    // Queueing
+    // Entities that are added together
 
-    /// Queues an insert of `entity`. With the temporary key of a row that waits to be added, it is
-    /// that row, as Entity Framework has one entry for an entity.
-    pub(crate) fn add<E: EntityValues>(&mut self, entity: &E) -> Added<E> {
-        let (values, references) = self.values_of(entity);
-        let change = self.with_keys(Change::insert_values::<E>(values));
-        let added = Added::new(&change, references);
-        self.queue_with_keys(change);
-        added
+    /// Whether the context knows an entity with `values`, also one that it adds or deletes.
+    pub(crate) fn knows<E: EntityValues>(&self, values: &[Value]) -> bool {
+        !is_unnumbered::<E>(values) && RowId::of::<E>(values).is_some_and(|row| self.pending.contains_key(&row) || self.rows.contains_key(&row))
     }
+
+    /// What the context knows of an entity with `values`.
+    pub(crate) fn standing<E: EntityValues>(&self, values: &[Value]) -> Standing {
+        let Some(row) = RowId::of::<E>(values).filter(|_| !is_unnumbered::<E>(values)) else {
+            return Standing::New;
+        };
+        match self.pending.get(&row) {
+            Some(None) => Standing::Deleted,
+            Some(Some(_)) => self.waiting_insert(&row).map_or(Standing::Known, |insert| Standing::Waiting(insert.lineage)),
+            None if self.rows.contains_key(&row) => Standing::Known,
+            None => Standing::New,
+        }
+    }
+
+    /// The last changes of `row` when they insert it and the running save does not write them.
+    fn waiting_insert(&self, row: &RowId) -> Option<Failed> {
+        if !self.pending.contains_key(row) {
+            return None;
+        }
+        self.last_changes(row).filter(|last| last.inserts && !(self.is_saving() && last.position < self.writing))
+    }
+
+    /// Drops what `add` queued with the insert of the row of an entity with `values`, when another one
+    /// is about to take the place of that insert.
+    pub(crate) fn drop_replaced<E: EntityValues>(&mut self, values: &[Value]) {
+        let Some(row) = RowId::of::<E>(values).filter(|_| !is_unnumbered::<E>(values)) else {
+            return;
+        };
+        let Some(insert) = self.waiting_insert(&row) else {
+            return;
+        };
+        let is_found_by_key = self.changes[insert.position].temporary_key().is_some_and(|(_, key)| key.is_shared());
+        let is_deleted = matches!(self.pending.get(&row), Some(None));
+        if is_found_by_key || (self.failed(&row).is_some() && !is_deleted) {
+            self.drop_held(insert.lineage.number);
+        }
+    }
+
+    /// Drops what `add` queued with the change of this number: the entities that the navigations of
+    /// its entity hold, those in theirs, and so on. A new row stays, with what it holds, when another
+    /// change refers to it, such as a tag that two posts have.
+    pub(crate) fn drop_held(&mut self, number: u64) {
+        if !self.holds(number) {
+            return;
+        }
+        let mut dropped: HashSet<u64> = HashSet::new();
+        let mut holders = HashSet::from([number]);
+        while !holders.is_empty() {
+            let held = self.changes.iter().map(Change::lineage).filter(|lineage| holders.contains(&lineage.holder) && !dropped.contains(&lineage.number));
+            holders = held.map(|lineage| lineage.number).collect();
+            dropped.extend(&holders);
+        }
+        loop {
+            let is_dropped = |change: &&Change| dropped.contains(&change.lineage().number);
+            let others = self.changes.iter().filter(|change| !is_dropped(change) && change.lineage().number != number);
+            let needed: HashSet<&RowId> = others.filter_map(Change::ties).flat_map(Ties::refers_to).collect();
+            let stays = |change: &&Change| {
+                let holder = change.lineage().holder;
+                let is_needed = change.is_insert() && change.queued_row().is_some_and(|row| needed.contains(row));
+                is_needed || (holder != number && !dropped.contains(&holder))
+            };
+            let staying: Vec<u64> = self.changes.iter().filter(is_dropped).filter(stays).map(|change| change.lineage().number).collect();
+            if staying.is_empty() {
+                break;
+            }
+            for number in staying {
+                dropped.remove(&number);
+            }
+        }
+        self.drop_where(|_, change| dropped.contains(&change.lineage().number));
+    }
+
+    /// Whether the queue has changes of entities that the navigations of another one hold, whose change
+    /// has this number.
+    fn holds(&self, number: u64) -> bool {
+        number != 0 && self.changes.iter().any(|change| change.lineage().holder == number)
+    }
+
+    /// Queues `change`, an insert of `add`. With `again`, the row waits to be added already, and the
+    /// insert takes the place of its changes.
+    pub(crate) fn queue_insert(&mut self, change: Change, again: bool) {
+        if !again {
+            return self.queue_with_keys(change);
+        }
+        let replaced = change.row().and_then(|row| Some(self.take_out(&row, self.last_changes(&row)?)));
+        self.place(change, replaced);
+    }
+
+    // Queueing
 
     /// Queues `change`. It takes the place of the changes of its row that a save failed to
     /// write, unless it is an insert and they are not, or the other way around. An insert of a row
@@ -499,7 +612,14 @@ impl Tracker {
     /// Queues an update of `entity`: the columns that changed when the context knows its row,
     /// and nothing when none did, or else every column.
     pub(crate) fn update<E: EntityValues>(&mut self, entity: &E) -> Updated<E> {
-        let (values, references) = self.values_of(entity);
+        const { assert_key::<E>() };
+        let (values, keys) = self.values_of(entity);
+        Updated::new(self.update_to::<E>(values, Lineage::default()), keys)
+    }
+
+    /// Queues the same for an entity with a key and `values`, and returns where its new row version
+    /// will be.
+    pub(crate) fn update_to<E: EntityValues>(&mut self, values: Vec<Value>, lineage: Lineage) -> Option<KeySlot> {
         let row = RowId::of::<E>(&values);
         let replaced = row.as_ref().and_then(|row| {
             // An update of an entity that is to be deleted keeps it, as the last call decides
@@ -509,23 +629,32 @@ impl Tracker {
         });
         let change = match self.original::<E>(row.as_ref(), &values) {
             // The entity was not inserted, so it still needs an insert, with its new values.
-            _ if replaced.is_some_and(|replaced| replaced.inserts) => Some(Change::insert_values::<E>(values)),
-            Some(known) => Change::update_known::<E>(known, values),
-            None => Some(Change::update_values::<E>(values)),
+            _ if replaced.is_some_and(|replaced| replaced.inserts) => Change::insert_values::<E>(values),
+            Some(known) => Change::update_known::<E>(known, values)?,
+            None => Change::update_values::<E>(values),
         };
-        let updated = Updated::new(change.as_ref(), references);
-        if let Some(change) = change {
-            let change = self.with_keys(change);
-            self.place(change, replaced);
-        }
-        updated
+        let version = change.version_slot().cloned();
+        let change = self.with_keys(change.of(lineage));
+        self.place(change, replaced);
+        version
     }
 
     /// Queues a delete of `entity`, unless the pending changes delete it already or its insert
-    /// failed.
+    /// failed. One that waits to be added with others leaves the queue with them, as they could not
+    /// be saved without it.
     pub(crate) fn remove<E: EntityValues>(&mut self, entity: &E) {
         let (values, _) = self.values_of(entity);
         let row = RowId::of::<E>(&values);
+        if let Some(row) = &row
+            && let Some(insert) = self.waiting_insert(row)
+            && self.holds(insert.lineage.number)
+        {
+            self.drop_held(insert.lineage.number);
+            if let Some(insert) = self.last_changes(row) {
+                self.take_out(row, insert);
+            }
+            return;
+        }
         let replaced = row.as_ref().and_then(|row| Some(self.take_out(row, self.failed(row)?)));
         let deleted = row.as_ref().is_some_and(|row| matches!(self.pending.get(row), Some(None)));
         if deleted || replaced.is_some_and(|replaced| replaced.inserts) {
@@ -568,9 +697,15 @@ impl Tracker {
     }
 
     /// Drops the queued changes of the row of `entity` and stops tracking it, also after the
-    /// rollback of a transaction that wrote it. A save that is running still writes its changes.
+    /// rollback of a transaction that wrote it. What `add` queued with its insert goes too. A save
+    /// that is running still writes its changes.
     pub(crate) fn detach<E: EntityValues>(&mut self, entity: &E) {
         if let Some(row) = RowId::of::<E>(&self.values_of(entity).0) {
+            if self.pending.contains_key(&row)
+                && let Some(insert) = self.last_changes(&row).filter(|last| last.inserts)
+            {
+                self.drop_held(insert.lineage.number);
+            }
             self.forget(&row);
             if let Some(known) = self.before.as_mut().and_then(|before| before.get_mut(&row)) {
                 *known = None;
@@ -599,6 +734,12 @@ impl Tracker {
     /// Adds `change` to the queue, at the place of the changes it replaces or at the end.
     fn place(&mut self, change: Change, replaced: Option<Failed>) {
         let position = replaced.map_or(self.changes.len(), |replaced| replaced.position);
+        // What `add` queued with an insert goes on to belong to the one that corrects it.
+        let lineage = replaced.filter(|replaced| replaced.inserts && change.is_insert() && change.lineage().number == 0).map(|replaced| replaced.lineage);
+        let change = match lineage {
+            Some(lineage) => change.of(lineage),
+            None => change,
+        };
         if position < self.covered || change.temporary_key().is_none() {
             self.cover(&change);
         }
@@ -613,7 +754,11 @@ impl Tracker {
         let mut last = None;
         for (position, change) in self.changes.iter().enumerate().rev().filter(|(_, change)| change.writes(row)) {
             let inserts = change.is_insert();
-            last = Some(Failed { position, inserts });
+            last = Some(Failed {
+                position,
+                inserts,
+                lineage: change.lineage(),
+            });
             if inserts {
                 break;
             }
@@ -650,10 +795,15 @@ impl Tracker {
 
     /// Drops the changes of `row` from the one at `first` on.
     fn drop_changes(&mut self, row: &RowId, first: usize) {
+        self.drop_where(|position, change| position >= first && change.writes(row));
+    }
+
+    /// Drops the changes that `is_dropped` accepts, by their positions in the queue.
+    fn drop_where(&mut self, is_dropped: impl Fn(usize, &Change) -> bool) {
         let (failed, writing, covered) = (self.failed, self.writing, self.covered);
         let mut position = 0;
         self.changes.retain(|change| {
-            let dropped = position >= first && change.writes(row);
+            let dropped = is_dropped(position, change);
             self.failed -= usize::from(dropped && position < failed);
             self.writing -= usize::from(dropped && position < writing);
             self.covered -= usize::from(dropped && position < covered);

@@ -685,19 +685,29 @@ fn reload_keeps_the_navigations_of_an_entity() {
 }
 
 #[test]
-fn a_change_writes_the_entity_without_its_navigations() {
+fn an_update_writes_the_entity_without_its_navigations() {
     let db = open();
     let tom = db.person.find(2).execute().unwrap().unwrap();
-    // The foreign key counts, not the entity beside it.
+    let writer = |id: i64| db.comment.find(id).execute().unwrap().unwrap().writer.name;
+    // The person beside the foreign key counts when a comment is added, and the foreign key later.
     let mut comment = Comment { id: 0, post_id: 5, writer_id: 1, writer: tom, text: "First".into(), post: None };
     let added = db.comment.add(&comment);
     db.save_changes().unwrap();
     added.assign_key(&mut comment);
-    assert_eq!(db.comment.find(comment.id).execute().unwrap().unwrap().writer.name, "Mia");
-    let blog = Blog { id: 0, owner_id: None, owner: None, name: "New".into(), posts: vec![db.post.find(1).execute().unwrap().unwrap()], header: None };
-    db.blog.add(&blog);
-    db.save_changes().unwrap();
-    assert_eq!((db.blog.count().execute().unwrap(), db.post.count().execute().unwrap()), (5, 5));
+    assert_eq!((comment.writer_id, writer(comment.id)), (2, "Tom".into()));
+    comment.writer_id = 1;
+    comment.writer.name = "Thomas".into();
+    db.comment.update(&comment);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!((writer(comment.id), db.person.find(2).execute().unwrap().unwrap().name), ("Mia".into(), "Tom".into()));
+
+    let mut blog = query!(db.blog.include(|b| b.posts).where_(|b| b.posts.any())).first().execute().unwrap();
+    blog.name = "Changed".into();
+    blog.posts[0].title = "Changed".into();
+    blog.posts.push(Post { id: 0, ..blog.posts[0].clone() });
+    db.blog.update(&blog);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!((query!(db.post.where_(|p| p.title == "Changed")).count().execute().unwrap(), db.post.count().execute().unwrap()), (0, 5));
 }
 
 /// Deleted people are hidden, and so are the posts of other tenants.

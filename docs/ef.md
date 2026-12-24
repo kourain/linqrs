@@ -9,7 +9,7 @@ Queries run on SQLite. For PostgreSQL and MySQL, the crate writes the SQL and yo
 | [Context and connection](#context-and-connection) | `DbContext`, `DbSet<T>`, one connection or a pool |
 | [Queries](#queries) | The operators of `IQueryable<T>`, streams, subqueries, and what a closure can contain |
 | [Related entities](#related-entities) | `Include`, `ThenInclude`, filtered includes, `AutoInclude` |
-| [Saving](#saving) | Change tracking, `SaveChanges`, generated keys, concurrency tokens |
+| [Saving](#saving) | Change tracking, `SaveChanges`, related entities, generated keys, concurrency tokens |
 | [Transactions and batches](#transactions-and-batches) | `BeginTransaction`, several queries on one state of the database |
 | [Bulk updates and deletes](#bulk-updates-and-deletes) | `ExecuteUpdate`, `ExecuteDelete` |
 | [Query filters](#query-filters) | `HasQueryFilter`, for soft deletion and tenants |
@@ -128,7 +128,6 @@ A query also runs without a context: `User::query()` starts it, and `to_list_on(
 | `u.Age >= 18 ? "adult" : "child"` | `if u.age >= 18 { "adult" } else { "child" }` | The same, as `CASE`. |
 | `(double)u.Age`, `Math.Abs(u.Age)` | `u.age as f64`, `u.age.abs()` | Also `round`, `floor`, `ceil`, `sqrt`, `powi` and `powf`. |
 
-
 ### Subqueries
 
 | Entity Framework | linqrs | Difference and reason |
@@ -208,19 +207,42 @@ A context on a `SharedConnection` tracks the entities that its queries return.
 
 | Entity Framework | linqrs | Difference and reason |
 | --- | --- | --- |
-| `db.Users.Add(user)`, `AddRange` | `db.user.add(&user)`, `add_range` | The change waits for `save_changes`, as in Entity Framework. Related entities are not added with it. |
+| `db.Users.Add(user)`, `AddRange` | `db.user.add(&user)`, `add_range` | The change waits for `save_changes`, as in Entity Framework. |
 | `user.Id` after `SaveChanges` | `added.key()` or `added.assign_key(&mut user)`, where `let added = db.user.add(&user)` | `add` only borrows the entity, so the key does not appear in it by itself. |
 | `user.Age++` | `user.age += 1; db.user.update(&user)` | `update` compares the entity with the values that were loaded. Only the changed columns are written, as in Entity Framework. |
 | `db.Users.Update(user)` for an entity that is not tracked | `db.user.update(&user)` | The same: all columns are written. |
 | `db.Users.Remove(user)` | `db.user.remove(&user)` | The same. |
 | `db.SaveChanges()` | `db.save_changes()`, `db.save_changes_async()` | All changes or none. Rows are written in the order that foreign keys and unique indexes need, as in Entity Framework. |
-| `blog.Posts.Add(post)` for a new blog | `db.blog.add(&blog).temporary_key()` as the `blog_id` of the post | A save does not look at navigations. The temporary key becomes the real one when both rows are written. |
 | `db.Users.AsNoTracking()` | `db.user.as_no_tracking()` | The same. |
 | `db.Entry(user).Reload()` | `db.user.reload(&mut user)`, `db.user.reload_async(&mut user)` | It returns `false` when the row is gone. |
 | `db.Entry(user).State = EntityState.Detached` | `db.user.detach(&user)` | The same. |
 | `db.ChangeTracker.Clear()`, `HasChanges()` | `db.source().discard_changes()`, `db.source().has_changes()` | They belong to the connection, which all tables share. |
 | `[ConcurrencyCheck]`, `[Timestamp]` | `#[entity(concurrency_token)]`, `#[entity(row_version)]` | A row version is an integer that each update raises by one, since SQLite has no type for it. |
 | `DbUpdateConcurrencyException` | `QueryError::RowNotFound` | Nothing is written. `reload` the entity, change it again and save. |
+
+### Saving related entities
+
+`add` goes through the navigations of the entity, as `Add` does:
+
+```rust
+let first = Post { id: 0, title: "First".into(), stars: 5, blog_id: 0, author_id: None, author: None };
+let owner = Author { id: 0, name: "Eve".into() };
+let mut blog = Blog { id: 0, name: "Rust".into(), owner_id: 0, owner, posts: vec![first] };
+
+let added = db.blog.add(&blog);    // the author, the blog and the post
+db.save_changes_async().await?;
+added.assign_key(&mut blog);       // every id and every foreign key
+```
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Blogs.Add(blog)`, with new entities in `blog.Owner` and `blog.Posts` | `db.blog.add(&blog)` | The same: all of them are added, and those that the context knows are not. |
+| `new Post { AuthorId = 1, Author = author }` | `Post { author_id: Some(1), author: Some(author), .. }` | The same for a new post: the author counts, and not the `1`. |
+| A related entity with a key that the context does not track | The same | It is new, as in Entity Framework, so the save fails when its row exists. Load it, or set only the foreign key. |
+| `post.Id` of `blog.Posts` after `SaveChanges` | `added.assign_key(&mut blog)` | It writes the keys into all entities that were added with the blog. |
+| One new author in two posts | `db.author.add(&author).temporary_key()` as the `author_id` of both | A value has one owner in Rust, and two equal values are two authors. |
+| `blog.Posts.Add(post)` for a blog that is saved already | `db.post.add(&post)`, with the `blog_id` of the blog | `update(&blog)` writes the blog alone. |
+| `db.Blogs.Remove(blog)` before the blog is saved | `db.blog.remove(&blog)`, with `blog.id = added.temporary_key()` | All that was added with the blog is taken back too. Entity Framework keeps a new owner, which your code can still reach there. |
 
 The database generates a key that is a single integer, when it is `0`. `[Key]` is `#[entity(key)]`, and without it the key is the field `id`, or `user_id` for a `User`. Entity Framework also generates `Guid` keys: here, set one yourself, with `Uuid::new_v4()`.
 
@@ -339,8 +361,7 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Entity Framework | Instead |
 | --- | --- |
 | Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
-
-| `Add` of an entity together with its related entities | `add` for each of them, with `temporary_key()`. |
+| `SaveChanges` that finds entities added to or removed from `blog.Posts` | `db.post.add(&post)` with its `blog_id`, `db.post.remove(&post)`. |
 | Many-to-many relations without an entity for the table between | An entity for that table, then `include` and `then_include`. |
 | Lazy loading, `Entry(blog).Collection(b => b.Posts).Load()` | `include`, or a query on the other table. |
 | Migrations generated from the model, `dotnet ef` | SQL by hand. `TableSchema::of::<Post>()` shows the SQL of a table and its indexes. |

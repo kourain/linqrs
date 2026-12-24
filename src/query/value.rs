@@ -144,12 +144,17 @@ impl<T, V: SqlValue<T> + ?Sized> SqlValue<T> for &V {
 #[derive(Debug, Clone)]
 pub(crate) struct ValueKey(pub(crate) Value);
 
+/// Whether two values are the same, also when both are `NaN`.
+pub(crate) fn is_same(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
+        (left, right) => left == right,
+    }
+}
+
 impl PartialEq for ValueKey {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
-            (left, right) => left == right,
-        }
+        is_same(&self.0, &other.0)
     }
 }
 

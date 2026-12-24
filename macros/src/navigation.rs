@@ -222,6 +222,7 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
         return expansion;
     }
     let (mut required, mut defaults, mut loads, mut keeps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut visits, mut changes) = (Vec::new(), Vec::new());
     for (position, navigation) in navigations.iter().enumerate() {
         let (name, vis, entity) = (navigation.name, &navigation.field.vis, navigation.shape.entity);
         let link = navigation.link(owner);
@@ -238,6 +239,14 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
             Kind::Required => quote!(rows.fill(&mut self.#name)?),
         };
         loads.push(quote!(#position => #load,));
+        let (entities, entities_mut) = match navigation.shape.kind {
+            Kind::One if is_boxed => (quote!(self.#name.as_deref().into_iter()), quote!(self.#name.as_deref_mut().into_iter())),
+            Kind::Many | Kind::One => (quote!(self.#name.iter()), quote!(self.#name.iter_mut())),
+            Kind::Required if is_boxed => (quote!(::core::iter::once(&*self.#name)), quote!(::core::iter::once(&mut *self.#name))),
+            Kind::Required => (quote!(::core::iter::once(&self.#name)), quote!(::core::iter::once(&mut self.#name))),
+        };
+        visits.push(quote!(visitor.visit(#position, const { #link }, #entities);));
+        changes.push(quote!(visitor.visit(#position, #entities_mut);));
         keeps.push(quote! {
             if const { #link }.is_same(&new, &old) {
                 ::core::mem::swap(&mut self.#name, &mut other.#name);
@@ -281,6 +290,14 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
             let new = ::linqrs::query::EntityValues::values(self);
             let old = ::linqrs::query::EntityValues::values(other);
             #(#keeps)*
+        }
+
+        fn visit_related<V: ::linqrs::query::macro_support::RelatedVisitor>(&self, visitor: &mut V) {
+            #(#visits)*
+        }
+
+        fn visit_related_mut<V: ::linqrs::query::macro_support::RelatedVisitorMut>(&mut self, visitor: &mut V) {
+            #(#changes)*
         }
     };
     if !required.is_empty() {
@@ -367,6 +384,38 @@ mod tests {
         let shape = "a navigation is a `Vec<T>`, an `Option<T>` or a `T`, where `T` is the related entity";
         assert_eq!(error(parse_quote!(struct Blog { id: i64, #[entity(navigation)] data: Vec<u8> })), shape);
         assert_eq!(error(parse_quote!(struct Blog { id: i64, #[entity(navigation)] pair: (i64, i64) })), shape);
+    }
+
+    #[test]
+    fn every_navigation_shows_its_entities() {
+        let post = expanded(parse_quote!(
+            struct Post {
+                id: i64,
+                #[entity(foreign_key = Blog)]
+                blog_id: i64,
+                #[entity(auto_include)]
+                blog: Blog,
+                parent: Option<Box<Post>>,
+                comments: Vec<Comment>,
+                #[entity(navigation)]
+                header: Option<Header>,
+                #[entity(auto_include, navigation = blog_id)]
+                again: Box<Blog>,
+            }
+        ));
+        let entities = [
+            ("to_required::<Post,Blog>", "None", "::core::iter::once(&self.blog)", "::core::iter::once(&mutself.blog)"),
+            ("to_one::<Post,Post>", "None", "self.parent.as_deref().into_iter()", "self.parent.as_deref_mut().into_iter()"),
+            ("to_many::<Post,Comment>", "None", "self.comments.iter()", "self.comments.iter_mut()"),
+            ("to_one::<Post,Header>", "None", "self.header.iter()", "self.header.iter_mut()"),
+            ("to_required::<Post,Blog>", "Some(\"blog_id\")", "::core::iter::once(&*self.again)", "::core::iter::once(&mut*self.again)"),
+        ];
+        for (position, (link, key, shown, changed)) in entities.iter().enumerate() {
+            let shown = format!("visitor.visit({position}usize,const{{::linqrs::query::Link::{link}(::core::option::Option::{key})}},{shown});");
+            assert!(post.contains(&shown), "{shown}\n{post}");
+            assert!(post.contains(&format!("visitor.visit({position}usize,{changed});")), "{changed}\n{post}");
+        }
+        assert!(!expanded(parse_quote!(struct Blog { id: i64 })).contains("visit_related"));
     }
 
     #[test]
