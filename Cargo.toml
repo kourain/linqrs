@@ -23,8 +23,8 @@ db-sqlite = ["sql", "dep:rusqlite"]
 # Runs queries on SQLite through `sqlx` on the Tokio runtime. SQLite is compiled into the crate.
 # rusqlite is used only to define the functions that SQLite lacks.
 db-sqlite-async = ["sql", "dep:sqlx", "dep:tokio", "dep:rusqlite", "dep:futures-core", "dep:async-stream"]
-# Date and time columns of chrono, stored as text in the formats of Entity Framework on SQLite.
-chrono = ["query", "dep:chrono"]
+# Date and time columns of the crate time, stored as text in the formats of Entity Framework on SQLite.
+time = ["query", "dep:time"]
 # GUID columns of uuid, stored as uppercase text as Entity Framework stores them on SQLite.
 uuid = ["query", "dep:uuid"]
 # Decimal columns of rust_decimal, stored as text as Entity Framework stores them on SQLite.
@@ -45,7 +45,7 @@ sqlx = { version = "0.9.1", optional = true, default-features = false, features 
 tokio = { version = "1", optional = true, default-features = false, features = ["sync"] }
 futures-core = { version = "0.3.34", optional = true }
 async-stream = { version = "0.3.6", optional = true }
-chrono = { version = "0.4.46", optional = true, default-features = false, features = ["alloc"] }
+time = { version = "0.3.55", optional = true, default-features = false, features = ["macros", "parsing"] }
 uuid = { version = "1.29.3", optional = true, default-features = false, features = ["std"] }
 rust_decimal = { version = "1.43.0", optional = true, default-features = false, features = ["std"] }
 enumflags2 = { version = "0.7.12", optional = true }
@@ -100,7 +100,7 @@ required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 
 [[test]]
 name = "types"
-required-features = ["chrono", "uuid", "rust_decimal", "dbctx", "db-sqlite", "db-sqlite-async"]
+required-features = ["time", "uuid", "rust_decimal", "dbctx", "db-sqlite", "db-sqlite-async"]
 
 [[test]]
 name = "db_context"

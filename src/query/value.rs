@@ -27,7 +27,7 @@ pub enum ValueKind {
     Plain,
     /// As decimal numbers: `rust_decimal::Decimal`.
     Decimal,
-    /// As points in time, whatever their offsets: `chrono::DateTime<FixedOffset>`.
+    /// As points in time, whatever their offsets: `time::OffsetDateTime`.
     Instant,
 }
 

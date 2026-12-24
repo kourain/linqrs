@@ -33,7 +33,7 @@ const GROUPS: &[Group] = &[
         probe: "SELECT linqrs_compare(1, 1)",
         define: decimals::define,
     },
-    #[cfg(feature = "chrono")]
+    #[cfg(feature = "time")]
     Group {
         marks: &["linqrs_instant"],
         probe: "SELECT '' = '' COLLATE linqrs_instant",
@@ -95,7 +95,7 @@ fn rounded(context: &Context<'_>, round: fn(f64) -> f64) -> rusqlite::Result<Val
 }
 
 /// Orders text by what it stands for. Text that stands for nothing comes last, by its bytes.
-#[cfg(any(feature = "rust_decimal", feature = "chrono"))]
+#[cfg(any(feature = "rust_decimal", feature = "time"))]
 fn compare<T: Ord>(left: &str, right: &str, parse: fn(&str) -> Option<T>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 

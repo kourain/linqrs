@@ -1,8 +1,9 @@
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
 use linqrs::query::sqlx::{Executor as _, SqliteConnection, SqlitePool};
 use linqrs::query::{Entity, MySql, Postgres, SharedConnection, SqlValue, Sqlite, Table, TableSchema, Value};
 use linqrs::{query, sql};
+use time::macros::{date, datetime, offset, time};
+use time::{Date, OffsetDateTime, PlainDateTime, Time, UtcDateTime};
 use uuid::Uuid;
 
 const SCHEMA: &str = "
@@ -26,29 +27,28 @@ const SCHEMA: &str = "
 struct Event {
     id: i64,
     name: String,
-    at: NaiveDateTime,
-    day: NaiveDate,
-    time: NaiveTime,
-    stamp: DateTime<Utc>,
-    local: DateTime<FixedOffset>,
+    at: PlainDateTime,
+    day: Date,
+    time: Time,
+    stamp: UtcDateTime,
+    local: OffsetDateTime,
     guid: Uuid,
-    ended: Option<NaiveDateTime>,
+    ended: Option<PlainDateTime>,
 }
 
-fn at(hour: u32, minute: u32, second: u32, nanosecond: u32) -> NaiveDateTime {
-    NaiveDate::from_ymd_opt(2024, 3, 1).unwrap().and_hms_nano_opt(hour, minute, second, nanosecond).unwrap()
+fn at(hour: u8, minute: u8, second: u8, nanosecond: u32) -> PlainDateTime {
+    date!(2024-03-01).with_hms_nano(hour, minute, second, nanosecond).unwrap()
 }
 
-fn event(name: &str, when: NaiveDateTime) -> Event {
-    let offset = FixedOffset::east_opt(2 * 3600).unwrap();
+fn event(name: &str, when: PlainDateTime) -> Event {
     Event {
         id: 0,
         name: name.to_owned(),
         at: when,
         day: when.date(),
         time: when.time(),
-        stamp: Utc.from_utc_datetime(&when),
-        local: offset.from_local_datetime(&when).unwrap(),
+        stamp: when.as_utc(),
+        local: when.assume_offset(offset!(+2)),
         guid: Uuid::from_u128(0x7e3a_0f44_1b2c_4d5e_8f60_7182_93a4_b5c6),
         ended: None,
     }
@@ -67,12 +67,11 @@ fn values_use_the_formats_of_entity_framework() {
     assert_eq!(text(at(12, 34, 56, 500_000_000)), "2024-03-01 12:34:56.5");
     // .NET keeps ticks of 100 nanoseconds: finer digits are dropped.
     assert_eq!(text(at(12, 34, 56, 123_456_789)), "2024-03-01 12:34:56.1234567");
-    assert_eq!(text(Utc.from_utc_datetime(&at(8, 0, 0, 0))), "2024-03-01 08:00:00");
-    let offset = FixedOffset::west_opt(5 * 3600 + 1800).unwrap();
-    assert_eq!(text(offset.from_local_datetime(&at(8, 0, 0, 250_000_000)).unwrap()), "2024-03-01 08:00:00.25-05:30");
+    assert_eq!(text(at(8, 0, 0, 0).as_utc()), "2024-03-01 08:00:00");
+    assert_eq!(text(at(8, 0, 0, 250_000_000).assume_offset(offset!(-5:30))), "2024-03-01 08:00:00.25-05:30");
     assert_eq!(text(at(0, 0, 0, 0).date()), "2024-03-01");
-    assert_eq!(text(NaiveTime::from_hms_opt(8, 30, 0).unwrap()), "08:30:00");
-    assert_eq!(text(NaiveTime::from_hms_milli_opt(8, 30, 0, 250).unwrap()), "08:30:00.2500000");
+    assert_eq!(text(time!(8:30)), "08:30:00");
+    assert_eq!(text(time!(8:30:00.25)), "08:30:00.2500000");
     assert_eq!(text(Uuid::from_u128(0x7e3a_0f44_1b2c_4d5e_8f60_7182_93a4_b5c6)), "7E3A0F44-1B2C-4D5E-8F60-718293A4B5C6");
 }
 
@@ -110,7 +109,7 @@ fn entities_round_trip_and_filter_by_time() {
     let cutoff = at(12, 0, 0, 0);
     let after = query!(events.where_(|e| e.at > cutoff).order_by(|e| e.at).select(|e| e.name)).to_list().unwrap();
     assert_eq!(after, ["later", "evening"]);
-    let since = Utc.from_utc_datetime(&at(19, 0, 0, 0));
+    let since = at(19, 0, 0, 0).as_utc();
     assert_eq!(query!(events.where_(|e| e.stamp >= since)).count().execute().unwrap(), 1);
     let day = at(0, 0, 0, 0).date();
     assert_eq!(query!(events.where_(|e| e.day == day)).count().execute().unwrap(), 3);
@@ -136,11 +135,11 @@ fn rows_written_by_entity_framework_and_sqlite_read_back() {
         .unwrap();
     let events = query!(Event::query().order_by(|e| e.id)).to_list_on(&connection).unwrap();
     assert_eq!(events[0].at, at(12, 34, 56, 123_456_700));
-    assert_eq!(events[0].time, NaiveTime::from_hms_milli_opt(8, 30, 0, 250).unwrap());
-    assert_eq!(events[0].local.offset().local_minus_utc(), 2 * 3600);
+    assert_eq!(events[0].time, time!(8:30:00.25));
+    assert_eq!(events[0].local.offset(), offset!(+2));
     assert_eq!(events[1].at, at(12, 34, 56, 0));
-    assert_eq!(events[1].time, NaiveTime::from_hms_opt(8, 30, 0).unwrap());
-    assert_eq!(events[1].stamp, Utc.from_utc_datetime(&at(10, 34, 56, 0)));
+    assert_eq!(events[1].time, time!(8:30));
+    assert_eq!(events[1].stamp, at(10, 34, 56, 0).as_utc());
     assert_eq!(events[0].local, events[1].local);
     assert_eq!(events[0].guid, events[1].guid);
     assert_eq!(events[1].ended, Some(at(13, 0, 0, 0)));
@@ -154,7 +153,7 @@ fn guids_read_from_dotnet_blobs() {
     let bytes = vec![0x44, 0x0f, 0x3a, 0x7e, 0x2c, 0x1b, 0x5e, 0x4d, 0x8f, 0x60, 0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6];
     assert_eq!(Uuid::from_value(Value::Blob(bytes)), Ok(Uuid::from_u128(0x7e3a_0f44_1b2c_4d5e_8f60_7182_93a4_b5c6)));
     assert!(Uuid::from_value(Value::Text("not a guid".into())).is_err());
-    assert!(NaiveDateTime::from_value(Value::Text("yesterday".into())).is_err());
+    assert!(PlainDateTime::from_value(Value::Text("yesterday".into())).is_err());
 }
 
 #[tokio::test]
@@ -542,11 +541,11 @@ fn times_with_an_offset_compare_as_moments() {
     connection.execute_batch(MOMENTS).unwrap();
     let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
     assert_eq!(query!(events.order_by(|e| e.local).then_by(|e| e.id).select(|e| e.id)).to_list().unwrap(), [1, 3, 2]);
-    let eight = Utc.from_utc_datetime(&at(8, 0, 0, 0)).fixed_offset();
+    let eight = at(8, 0, 0, 0).assume_utc();
     assert_eq!(query!(events.where_(|e| e.local == eight).order_by(|e| e.id).select(|e| e.id)).to_list().unwrap(), [1, 3]);
     assert_eq!(query!(events.where_(|e| e.local > eight).select(|e| e.id)).to_list().unwrap(), [2]);
     assert_eq!(query!(events.where_(|e| [eight].contains(&e.local))).count().execute().unwrap(), 2);
-    assert_eq!(query!(events.max(|e| e.local)).execute().unwrap(), Some(Utc.from_utc_datetime(&at(9, 0, 0, 0)).fixed_offset()));
+    assert_eq!(query!(events.max(|e| e.local)).execute().unwrap(), Some(at(9, 0, 0, 0).assume_utc()));
     assert_eq!(query!(events.min_by(|e| e.local).source()).total_changes(), 3, "the query is bound to the connection");
     let groups = query!(events.group_by(|e| e.local).order_by_descending(|g| g.key()).select(|g| (g.key(), g.count()))).to_list().unwrap();
     assert_eq!(groups.iter().map(|(_, count)| *count).collect::<Vec<_>>(), [1, 2]);
@@ -559,7 +558,7 @@ fn times_of_subqueries_compare_as_moments() {
     connection.execute_batch(MOMENTS).unwrap();
     let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
     let ids = |query: Table<Event, &rusqlite::Connection>| query!(query.order_by(|e| e.id).select(|e| e.id)).to_list().unwrap();
-    let eight = Utc.from_utc_datetime(&at(8, 0, 0, 0)).fixed_offset();
+    let eight = at(8, 0, 0, 0).assume_utc();
     assert_eq!(ids(query!(events.where_(|e| events.where_(|o| o.local == e.local && o.id != e.id).any()))), [1, 3]);
     assert_eq!(ids(query!(events.where_(|e| events.where_(|o| o.id != e.id).min(|o| o.local) == Some(e.local)))), [1, 3]);
     // Only the column of the outer query tells that the text is a time.
@@ -573,7 +572,7 @@ fn times_of_subqueries_compare_as_moments() {
     assert!(either.contains(&eight).execute().unwrap());
     let earliest = query!(either.order_by(|e| e.local).take(1).where_(|e| e.local <= eight));
     assert!(earliest.contains(&eight).execute().unwrap());
-    let by_hand = sql!("SELECT local FROM events WHERE id = 3").query::<DateTime<FixedOffset>>();
+    let by_hand = sql!("SELECT local FROM events WHERE id = 3").query::<OffsetDateTime>();
     assert_eq!(ids(query!(events.where_(|e| by_hand.contains(&eight) && e.id > 1))), [2, 3]);
 }
 
@@ -583,23 +582,62 @@ async fn times_with_an_offset_compare_as_moments_async() {
     conn.lock().await.unwrap().execute(SCHEMA).await.unwrap();
     conn.lock().await.unwrap().execute(MOMENTS).await.unwrap();
     let events: Table<Event, SharedConnection<SqliteConnection>> = Table::from_source(conn);
-    let eight = Utc.from_utc_datetime(&at(8, 0, 0, 0)).fixed_offset();
+    let eight = at(8, 0, 0, 0).assume_utc();
     assert_eq!(query!(events.where_(|e| e.local <= eight).order_by_descending(|e| e.local).select(|e| e.name)).to_list_async().await.unwrap().len(), 2);
     assert_eq!(query!(events.order_by_descending(|e| e.local).select(|e| e.id)).first_async().await.unwrap(), 2);
 }
 
 #[test]
-fn a_leap_second_round_trips() {
+fn offsets_are_read_in_every_form_and_written_in_one() {
     use linqrs::query::FromValue;
 
-    let leap = NaiveTime::from_hms_milli_opt(23, 59, 59, 1_500).unwrap();
-    assert_eq!(text(leap), "23:59:60.5000000");
-    assert_eq!(NaiveTime::from_value(leap.to_value()), Ok(leap));
-    let moment = NaiveDate::from_ymd_opt(2016, 12, 31).unwrap().and_time(leap);
-    assert_eq!(text(moment), "2016-12-31 23:59:60.5");
-    assert_eq!(NaiveDateTime::from_value(moment.to_value()), Ok(moment));
-    let whole = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_000_000_000).unwrap();
-    assert_eq!(NaiveTime::from_value(whole.to_value()), Ok(whole));
+    let read = |text: &str| OffsetDateTime::from_value(Value::Text(text.into()));
+    let moment = at(12, 34, 0, 0).assume_offset(offset!(+2));
+    for written in ["2024-03-01 12:34:00+02:00", "2024-03-01T12:34:00.000+0200", "2024-03-01 12:34:00 +02:00", "2024-3-1 12:34+02:00", " 2024-03-01T10:34Z "] {
+        assert_eq!(read(written), Ok(moment), "{written}");
+    }
+    assert_eq!(read("2024-03-01 12:34:00-02:00").unwrap().offset(), offset!(-2), "the offset is kept, not only the moment");
+    for wrong in ["2024-03-01 12:34:00", "2024-03-01+02:00", "2024-03-01 12:34:00+2", "2024-02-30 12:34:00+02:00", "24-03-01 12:34:00+02:00"] {
+        assert_eq!(read(wrong), Err(Value::Text(wrong.into())));
+    }
+    // An offset of less than an hour has its sign too, and one with seconds, which .NET does not
+    // have, is stored as the same moment in an offset of whole minutes.
+    assert_eq!(text(at(8, 0, 0, 0).assume_offset(offset!(-0:30))), "2024-03-01 08:00:00-00:30");
+    let odd = at(8, 0, 0, 0).assume_offset(offset!(-0:30:20));
+    assert_eq!(text(odd), "2024-03-01 08:00:20-00:30");
+    assert_eq!(OffsetDateTime::from_value(odd.to_value()), Ok(odd));
+}
+
+#[test]
+fn the_first_and_the_last_time_of_dotnet_round_trip() {
+    use linqrs::query::FromValue;
+
+    let last = datetime!(9999-12-31 23:59:59.9999999);
+    assert_eq!(text(last), "9999-12-31 23:59:59.9999999");
+    assert_eq!(PlainDateTime::from_value(last.to_value()), Ok(last));
+    assert_eq!(text(datetime!(0001-01-01 0:00)), "0001-01-01 00:00:00");
+    assert_eq!(text(date!(-0044-03-15)), "-0044-03-15");
+    assert_eq!(Date::from_value(date!(-0044-03-15).to_value()), Ok(date!(-0044-03-15)));
+    // Its time in UTC is in a year that neither .NET nor `time` has.
+    let late = Value::Text("9999-12-31 23:59:59-05:00".into());
+    assert_eq!(UtcDateTime::from_value(late.clone()), Err(late));
+
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(SCHEMA).unwrap();
+    connection.execute_batch(MOMENTS).unwrap();
+    connection.execute_batch("UPDATE events SET local = '9999-12-31 23:59:59-05:00' WHERE id = 1; UPDATE events SET local = '0001-01-01 00:00:00+05:00' WHERE id = 2").unwrap();
+    let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
+    assert_eq!(query!(events.order_by(|e| e.local).select(|e| e.id)).to_list().unwrap(), [2, 3, 1]);
+}
+
+#[test]
+fn a_leap_second_is_not_read() {
+    use linqrs::query::FromValue;
+
+    // The types of `time` have none.
+    let leap = Value::Text("23:59:60".into());
+    assert_eq!(Time::from_value(leap.clone()), Err(leap));
+    assert!(PlainDateTime::from_value(Value::Text("2016-12-31 23:59:60".into())).is_err());
 }
 
 // Key conventions

@@ -5,73 +5,86 @@
 
 use super::{FromValue, SqlValue, Value, ValueKind};
 
-/// The fraction of a second in .NET ticks of 100 nanoseconds: `.FFFFFFF` drops trailing
-/// zeros and is empty for a whole second, `.fffffff` always has seven digits.
-#[cfg(feature = "chrono")]
-fn fraction(nanoseconds: u32, trim: bool) -> String {
-    // A leap second counts its nanoseconds from 1,000,000,000 in chrono.
-    let ticks = nanoseconds % 1_000_000_000 / 100;
-    if ticks == 0 && trim {
-        return String::new();
+#[cfg(feature = "time")]
+mod time_types {
+    use time::format_description::FormatDescriptionV3;
+    use time::macros::format_description;
+    use time::{Date, OffsetDateTime, PlainDateTime, Time, UtcDateTime, UtcOffset};
+
+    use super::{FromValue, SqlValue, Value, ValueKind};
+
+    const DATE: FormatDescriptionV3<'_> = format_description!(version = 3, "[year]-[month padding:none]-[day padding:none]");
+    const TIME: FormatDescriptionV3<'_> =
+        format_description!(version = 3, "[hour padding:none]:[minute padding:none][optional [:[second padding:none][optional [.[subsecond]]]]]");
+    const OFFSET: FormatDescriptionV3<'_> = format_description!(version = 3, "[offset_hour sign:mandatory][optional [:]][offset_minute]");
+
+    /// `yyyy-MM-dd`, the format of a .NET `DateOnly`.
+    fn date_text(date: Date) -> String {
+        let (year, month, day) = date.to_calendar_date();
+        let sign = if year < 0 { "-" } else { "" };
+        format!("{sign}{:04}-{:02}-{day:02}", year.unsigned_abs(), u8::from(month))
     }
-    let digits = format!("{ticks:07}");
-    let digits = if trim { digits.trim_end_matches('0') } else { &digits };
-    format!(".{digits}")
-}
 
-#[cfg(feature = "chrono")]
-mod chrono_types {
-    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
-
-    use super::{FromValue, SqlValue, Value, ValueKind, fraction};
+    /// `HH:mm:ss`, with the seven digits of .NET's ticks of 100 nanoseconds after it unless they
+    /// are all zero: `.fffffff`, or `.FFFFFFF` without the zeros at the end with `trim`.
+    fn time_text(time: Time, trim: bool) -> String {
+        let (hour, minute, second, nanosecond) = time.as_hms_nano();
+        let text = format!("{hour:02}:{minute:02}:{second:02}");
+        match nanosecond / 100 {
+            0 => text,
+            ticks if trim => format!("{text}.{ticks:07}").trim_end_matches('0').to_owned(),
+            ticks => format!("{text}.{ticks:07}"),
+        }
+    }
 
     /// `yyyy-MM-dd HH:mm:ss.FFFFFFF`, the format of a .NET `DateTime`.
-    fn date_time_text(value: &NaiveDateTime) -> String {
-        format!("{}{}", value.format("%Y-%m-%d %H:%M:%S"), fraction(value.nanosecond(), true))
+    fn date_time_text(date: Date, time: Time) -> String {
+        format!("{} {}", date_text(date), time_text(time, true))
     }
 
-    /// Reads `yyyy-MM-dd HH:mm:ss` with an optional fraction, also with `T` between the date
-    /// and the time as in ISO 8601, and with a trailing `Z`.
-    fn parse_date_time(text: &str) -> Option<NaiveDateTime> {
-        let text = text.trim().trim_end_matches('Z');
-        ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"]
-            .iter()
-            .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
+    fn parse_date(text: &str) -> Option<Date> {
+        Date::parse(text.trim(), &DATE).ok()
+    }
+
+    /// Reads `HH:mm:ss` with an optional fraction, or `HH:mm`.
+    fn parse_time(text: &str) -> Option<Time> {
+        Time::parse(text.trim(), &TIME).ok()
+    }
+
+    /// Reads a date and a time, also with `T` between them as in ISO 8601, and with a trailing
+    /// `Z`.
+    fn parse_date_time(text: &str) -> Option<PlainDateTime> {
+        let (date, time) = text.trim().trim_end_matches('Z').split_once([' ', 'T'])?;
+        Some(PlainDateTime::new(parse_date(date)?, parse_time(time)?))
     }
 
     /// Reads a date and time with an offset such as `+02:00`, or `Z` for UTC.
-    pub(crate) fn parse_with_offset(text: &str) -> Option<DateTime<FixedOffset>> {
+    pub(crate) fn parse_with_offset(text: &str) -> Option<OffsetDateTime> {
         let text = text.trim();
-        let text = match text.strip_suffix('Z') {
-            Some(utc) => format!("{utc}+00:00"),
-            None => text.to_owned(),
-        };
-        ["%Y-%m-%d %H:%M:%S%.f%:z", "%Y-%m-%dT%H:%M:%S%.f%:z"]
-            .iter()
-            .find_map(|format| DateTime::parse_from_str(&text, format).ok())
-    }
-
-    fn text(value: Value) -> Result<String, Value> {
-        match value {
-            Value::Text(text) => Ok(text),
-            other => Err(other),
+        if text.ends_with('Z') {
+            return parse_date_time(text).map(PlainDateTime::assume_utc);
         }
+        let (date, time) = text.split_once([' ', 'T'])?;
+        let (time, offset) = time.split_at(time.find(['+', '-'])?);
+        Some(OffsetDateTime::new_in_offset(parse_date(date)?, parse_time(time)?, UtcOffset::parse(offset, &OFFSET).ok()?))
     }
 
     /// Converts a text column with `parse`, or gives the value back.
     fn parsed<T>(value: Value, parse: impl FnOnce(&str) -> Option<T>) -> Result<T, Value> {
-        let text = text(value)?;
-        parse(&text).ok_or(Value::Text(text))
-    }
-
-    /// Stored as `yyyy-MM-dd HH:mm:ss.FFFFFFF`, like a `DateTime`.
-    impl SqlValue<NaiveDateTime> for NaiveDateTime {
-        fn to_value(&self) -> Value {
-            Value::Text(date_time_text(self))
+        match value {
+            Value::Text(text) => parse(&text).ok_or(Value::Text(text)),
+            other => Err(other),
         }
     }
 
-    impl FromValue for NaiveDateTime {
+    /// Stored as `yyyy-MM-dd HH:mm:ss.FFFFFFF`, like a `DateTime`.
+    impl SqlValue<PlainDateTime> for PlainDateTime {
+        fn to_value(&self) -> Value {
+            Value::Text(date_time_text(self.date(), self.time()))
+        }
+    }
+
+    impl FromValue for PlainDateTime {
         const SQL_TYPE: &'static str = "TEXT";
 
         fn from_value(value: Value) -> Result<Self, Value> {
@@ -79,34 +92,40 @@ mod chrono_types {
         }
     }
 
-    /// Stored as the UTC time without an offset, like a `DateTime` in UTC, which is how
-    /// Entity Framework stores one.
-    impl SqlValue<DateTime<Utc>> for DateTime<Utc> {
+    /// Stored without an offset, like a `DateTime` in UTC, which is how Entity Framework stores
+    /// one.
+    impl SqlValue<UtcDateTime> for UtcDateTime {
         fn to_value(&self) -> Value {
-            Value::Text(date_time_text(&self.naive_utc()))
+            Value::Text(date_time_text(self.date(), self.time()))
         }
     }
 
     /// Reads a time without an offset as UTC, and converts one with an offset to UTC.
-    impl FromValue for DateTime<Utc> {
+    impl FromValue for UtcDateTime {
         const SQL_TYPE: &'static str = "TEXT";
 
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, |text| match parse_date_time(text) {
-                Some(naive) => Some(naive.and_utc()),
-                None => parse_with_offset(text).map(|time| time.with_timezone(&Utc)),
+                Some(time) => Some(time.as_utc()),
+                None => parse_with_offset(text)?.checked_to_utc(),
             })
         }
     }
 
-    /// Stored as `yyyy-MM-dd HH:mm:ss.FFFFFFFzzz`, like a `DateTimeOffset`.
-    impl SqlValue<DateTime<FixedOffset>> for DateTime<FixedOffset> {
+    /// Stored as `yyyy-MM-dd HH:mm:ss.FFFFFFFzzz`, like a `DateTimeOffset`. The text has no
+    /// seconds of an offset, as in .NET, so a time whose offset has some is stored as the same
+    /// moment in the offset without them.
+    impl SqlValue<OffsetDateTime> for OffsetDateTime {
         fn to_value(&self) -> Value {
-            Value::Text(format!("{}{}", date_time_text(&self.naive_local()), self.format("%:z")))
+            let (hours, minutes, _) = self.offset().as_hms();
+            let whole = UtcOffset::from_hms(hours, minutes, 0).ok().and_then(|offset| self.checked_to_offset(offset)).unwrap_or(*self);
+            let sign = if whole.offset().is_negative() { '-' } else { '+' };
+            let text = date_time_text(whole.date(), whole.time());
+            Value::Text(format!("{text}{sign}{:02}:{:02}", hours.unsigned_abs(), minutes.unsigned_abs()))
         }
     }
 
-    impl FromValue for DateTime<FixedOffset> {
+    impl FromValue for OffsetDateTime {
         const KIND: ValueKind = ValueKind::Instant;
 
         const SQL_TYPE: &'static str = "TEXT";
@@ -117,41 +136,38 @@ mod chrono_types {
     }
 
     /// Stored as `yyyy-MM-dd`, like a `DateOnly`.
-    impl SqlValue<NaiveDate> for NaiveDate {
+    impl SqlValue<Date> for Date {
         fn to_value(&self) -> Value {
-            Value::Text(self.format("%Y-%m-%d").to_string())
+            Value::Text(date_text(*self))
         }
     }
 
-    impl FromValue for NaiveDate {
+    impl FromValue for Date {
         const SQL_TYPE: &'static str = "TEXT";
 
         fn from_value(value: Value) -> Result<Self, Value> {
-            parsed(value, |text| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok())
+            parsed(value, parse_date)
         }
     }
 
     /// Stored as `HH:mm:ss`, or `HH:mm:ss.fffffff` with a fraction, like a `TimeOnly`.
-    impl SqlValue<NaiveTime> for NaiveTime {
+    impl SqlValue<Time> for Time {
         fn to_value(&self) -> Value {
-            let fraction = if fraction(self.nanosecond(), true).is_empty() { String::new() } else { fraction(self.nanosecond(), false) };
-            Value::Text(format!("{}{fraction}", self.format("%H:%M:%S")))
+            Value::Text(time_text(*self, false))
         }
     }
 
-    impl FromValue for NaiveTime {
+    impl FromValue for Time {
         const SQL_TYPE: &'static str = "TEXT";
 
         fn from_value(value: Value) -> Result<Self, Value> {
-            parsed(value, |text| {
-                ["%H:%M:%S%.f", "%H:%M"].iter().find_map(|format| NaiveTime::parse_from_str(text.trim(), format).ok())
-            })
+            parsed(value, parse_time)
         }
     }
 }
 
-#[cfg(all(feature = "chrono", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
-pub(crate) use chrono_types::parse_with_offset;
+#[cfg(all(feature = "time", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+pub(crate) use time_types::parse_with_offset;
 
 #[cfg(feature = "uuid")]
 mod uuid_types {

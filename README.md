@@ -54,7 +54,7 @@ Operators that throw in .NET return a value instead. `first`, `element_at` and `
 | `db-sqlite` | Runs queries on SQLite with `rusqlite`: `to_list_on(&connection)` and `execute_on(&connection)`. Includes `sql`. |
 | `db-sqlite-async` | Runs queries on SQLite with `sqlx` and Tokio: `to_list_on_async(&pool)` and `execute_on_async(&pool)`. Includes `sql`. |
 | `dbctx` | Binds a query to a connection or pool, like `DbSet<T>`: `Table<E, S>`, `to_list()`, `first_async()`. Combine it with `db-sqlite` or `db-sqlite-async`. |
-| `chrono` | Date and time columns: `NaiveDateTime`, `DateTime<Utc>`, `DateTime<FixedOffset>`, `NaiveDate`, `NaiveTime`. |
+| `time` | Date and time columns of the crate `time`: `PlainDateTime`, `UtcDateTime`, `OffsetDateTime`, `Date`, `Time`. |
 | `uuid` | GUID columns: `Uuid`. |
 | `rust_decimal` | Decimal columns: `Decimal`. |
 | `enumflags2` | Columns that hold a set of flags, like an enum with `[Flags]`: `BitFlags<T>` of the crate `enumflags2`. |
@@ -185,7 +185,7 @@ Current limits:
 - Closures take the entity's columns, also after a `select`. After `distinct`, a group's `select`, a set operation or a join, only the columns that the `select` before it chose are left: a query that uses another one panics when it is built, since SQLite would take the name for a string.
 - A joined query cannot be wrapped in a subquery, because the subquery would hide its table aliases: `where_`, `order_by`, `distinct`, `select` and `group_by` after `skip` or `take` panic on a join, and so does joining a join again after `select`, `distinct`, `skip`, `take` or `group_by`.
 - `right_join` needs SQLite 3.39 or later. `floor`, `ceil`, `sqrt`, `powi` and `powf` call SQLite's math functions, which the SQLite bundled with `rusqlite` and `sqlx` lacks: the executors of this crate define them on a connection before a statement that calls them. SQL from `to_sql` that runs elsewhere needs SQLite built with its math functions.
-- Dates and times need the `chrono` feature, GUIDs the `uuid` feature and decimals the `rust_decimal` feature.
+- Dates and times need the `time` feature, GUIDs the `uuid` feature and decimals the `rust_decimal` feature.
 - SQL for SQLite compares, sorts and calculates decimals and times with an offset with functions named `linqrs_...`, which the executors of this crate define on a connection. To run SQL from `to_sql` elsewhere, implement `Dialect` with `has_decimals` true, which compares them as the text they are. SQL from `SeaQuery` always does. An index on such a column is not used to compare or sort it.
 - `SeaQuery` writes number conversions with the type names of the SQL standard, which MySQL does not accept in a `CAST`. MySQL has `INTERSECT` and `EXCEPT` from version 8.0.31, and `contains` on a query uses `INTERSECT` to find a missing value.
 
@@ -742,7 +742,7 @@ struct Post {
     #[entity(foreign_key = Author, on_delete = SetNull)]    // ... .OnDelete(DeleteBehavior.SetNull)
     author_id: Option<i64>,
     slug: String,
-    published_on: NaiveDate,
+    published_on: Date,
     archived: bool,
 }
 ```
@@ -813,18 +813,18 @@ let count: usize = User::query().count().execute_on_async(&mut *transaction).awa
 
 ### Dates, times, GUIDs and decimals
 
-With the `chrono`, `uuid` and `rust_decimal` features, entities can have date, time, GUID and decimal fields. They are stored as text in the formats Entity Framework Core and Microsoft.Data.Sqlite use on SQLite, so a database written by an ASP.NET Core application reads back the same, and the reverse.
+With the `time`, `uuid` and `rust_decimal` features, entities can have date, time, GUID and decimal fields. They are stored as text in the formats Entity Framework Core and Microsoft.Data.Sqlite use on SQLite, so a database written by an ASP.NET Core application reads back the same, and the reverse.
 
 | .NET | Rust | Stored as |
 | --- | --- | --- |
-| `DateTime` | `chrono::NaiveDateTime`, or `DateTime<Utc>` for a UTC time | `2024-03-01 12:34:56.1234567`, with up to seven digits of a second and no trailing zeros |
-| `DateTimeOffset` | `DateTime<FixedOffset>` | `2024-03-01 12:34:56.5+02:00` |
-| `DateOnly` | `NaiveDate` | `2024-03-01` |
-| `TimeOnly` | `NaiveTime` | `08:30:00`, or `08:30:00.2500000` with a fraction |
+| `DateTime` | `time::PlainDateTime`, or `time::UtcDateTime` for a UTC time | `2024-03-01 12:34:56.1234567`, with up to seven digits of a second and no trailing zeros |
+| `DateTimeOffset` | `time::OffsetDateTime` | `2024-03-01 12:34:56.5+02:00` |
+| `DateOnly` | `time::Date` | `2024-03-01` |
+| `TimeOnly` | `time::Time` | `08:30:00`, or `08:30:00.2500000` with a fraction |
 | `Guid` | `uuid::Uuid` | `7E3A0F44-1B2C-4D5E-8F60-718293A4B5C6` |
 | `decimal` | `rust_decimal::Decimal`, with the `rust_decimal` feature | `12.5`, `1.0`: at least one decimal and no trailing zeros |
 
-Reading also accepts ISO 8601 with `T` and `Z`, SQLite's `datetime()` format, GUIDs in lowercase, and GUIDs stored as the 16 bytes of .NET's `Guid.ToByteArray`. Like .NET, times keep ticks of 100 nanoseconds: finer digits are dropped when they are written.
+Reading also accepts ISO 8601 with `T` and `Z`, SQLite's `datetime()` format, GUIDs in lowercase, and GUIDs stored as the 16 bytes of .NET's `Guid.ToByteArray`. Like .NET, times keep ticks of 100 nanoseconds: finer digits are dropped when they are written. A leap second, `23:59:60`, is an error, since the types of `time` have none.
 
 Dates and times without an offset sort as text in time order. Decimals and times with an offset do not, and SQLite has no type for them, so queries use functions that the crate defines on the connection, as Entity Framework does for decimals with `ef_compare` and `EF_DECIMAL`:
 
@@ -932,7 +932,7 @@ Rows are read in the order of the select list:
 - `#[derive(Entity)]` implements `FromRow`, so an entity reads its columns in field order.
 - A `select` reads one column type or a tuple of them.
 - A join reads a tuple of entities. The inner side of a `left_join` is `None` when all its columns are `NULL`.
-- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>`, enums, and `Option` of any of them. With the `chrono`, `uuid`, `rust_decimal` and `enumflags2` features, also dates, times, GUIDs, decimals and sets of flags, above. Implement `FromValue` to read your own, and `SqlValue` to write it. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
+- Column types are the integer types, `f32`, `f64`, `bool`, `String`, `Vec<u8>`, enums, and `Option` of any of them. With the `time`, `uuid`, `rust_decimal` and `enumflags2` features, also dates, times, GUIDs, decimals and sets of flags, above. Implement `FromValue` to read your own, and `SqlValue` to write it. SQLite stores a `bool` as an integer, and any integer but 0 reads as `true`, as in Microsoft.Data.Sqlite.
 
 Failures follow .NET and are returned as `QueryError`:
 

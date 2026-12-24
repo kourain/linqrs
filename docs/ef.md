@@ -310,7 +310,7 @@ Values are stored as Entity Framework stores them on SQLite, so an ASP.NET Core 
 | --- | --- | --- |
 | `int`, `long`, `double`, `bool`, `string`, `byte[]` | `i32`, `i64`, `f64`, `bool`, `String`, `Vec<u8>` | The same. |
 | `string?`, `int?` | `Option<String>`, `Option<i32>` | The same. |
-| `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly` | `NaiveDateTime`, `DateTime<FixedOffset>`, `NaiveDate`, `NaiveTime` | Feature `chrono`, since the standard library has no dates. |
+| `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly` | `PlainDateTime` (`UtcDateTime` in UTC), `OffsetDateTime`, `Date`, `Time` | Feature `time`, a crate for dates, which the standard library does not have. |
 | `Guid` | `Uuid` | Feature `uuid`. |
 | `decimal` | `Decimal` | Feature `rust_decimal`. Sums and comparisons are exact, also inside SQLite. |
 | `enum`, stored as a number | `#[derive(DbEnum)]` on the enum | A number without a variant is an error, since a Rust enum cannot hold one. |
