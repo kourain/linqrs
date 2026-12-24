@@ -34,6 +34,8 @@ mod dbctx;
 #[cfg(feature = "dbctx")]
 mod change;
 mod constraint;
+#[cfg(feature = "dbctx")]
+mod copies;
 mod entity;
 #[cfg(feature = "sql")]
 mod execute;
@@ -76,6 +78,7 @@ mod tracker;
 mod sea;
 #[cfg(feature = "sql")]
 mod sql;
+mod snapshot;
 #[cfg(feature = "db-sqlite")]
 mod sqlite;
 #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
@@ -99,7 +102,7 @@ pub use schema::{Migration, TableSchema};
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
 pub use constraint::{DeleteBehavior, ForeignKey, Index};
-pub use entity::{Entity, EntityValues, KeyValue, QuerySource, Snapshot};
+pub use entity::{Entity, EntityValues, KeyValue, QuerySource};
 #[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};
 #[cfg(feature = "sql")]
@@ -123,6 +126,7 @@ pub use required::Required;
 pub use row::{FromRow, FromValue, QueryError, RowReader};
 #[cfg(feature = "sea-query")]
 pub use sea::SeaQuery;
+pub use snapshot::Snapshot;
 #[cfg(feature = "sql")]
 pub use sql::SqlQuery;
 pub use value::{SqlValue, Value, ValueKind};

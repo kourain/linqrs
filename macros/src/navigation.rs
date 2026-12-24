@@ -201,7 +201,6 @@ pub struct Expansion {
     pub widths: TokenStream,
     pub reads: Vec<TokenStream>,
     pub is_missing: TokenStream,
-    pub snapshots: TokenStream,
     /// In `impl SqlRow`.
     pub required: TokenStream,
 }
@@ -215,7 +214,6 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
         widths: TokenStream::new(),
         reads: Vec::new(),
         is_missing: TokenStream::new(),
-        snapshots: TokenStream::new(),
         required: TokenStream::new(),
     };
     if navigations.is_empty() {
@@ -263,16 +261,12 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
                 let read = quote!(<#entity as ::linqrs::query::FromRow>::from_row(row)?);
                 let read = if is_boxed { quote!(::std::boxed::Box::new(#read)) } else { read };
                 expansion.reads.push(quote!(#name: #read));
-                expansion.snapshots.extend(quote!(<#entity as ::linqrs::query::FromRow>::snapshots(&self.#name, out);));
             }
             Kind::Many | Kind::One => {
                 defaults.push(quote!(#name: ::core::default::Default::default()));
                 let holder = if navigation.shape.kind == Kind::Many { quote!(::std::vec::Vec) } else { quote!(::core::option::Option) };
                 expansion.handle_fields.push(quote!(#vis #name: ::linqrs::query::Navigation<#entity, #holder<#entity>>));
                 expansion.handle_values.push(quote!(#name: ::linqrs::query::Navigation::of::<#owner>(#position, const { #link }).in_table(table)));
-                expansion.snapshots.extend(quote! {
-                    self.#name.iter().for_each(|entity| <#entity as ::linqrs::query::FromRow>::snapshots(entity, out));
-                });
             }
         }
     }

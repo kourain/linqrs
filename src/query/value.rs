@@ -152,6 +152,17 @@ pub(crate) fn is_same(left: &Value, right: &Value) -> bool {
     }
 }
 
+/// Whether a value is the one that its type begins with.
+pub(crate) fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) | Value::Int(0) => true,
+        Value::Float(number) => *number == 0.0,
+        Value::Text(text) => text.is_empty(),
+        Value::Blob(bytes) => bytes.is_empty(),
+        Value::Bool(true) | Value::Int(_) => false,
+    }
+}
+
 impl PartialEq for ValueKey {
     fn eq(&self, other: &Self) -> bool {
         is_same(&self.0, &other.0)

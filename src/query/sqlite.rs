@@ -272,7 +272,7 @@ mod shared {
         /// ```
         pub fn save_changes(&self) -> Result<usize, QueryError> {
             let connection = self.lock();
-            let mut save = self.tracker().start_save();
+            let mut save = self.tracker().start_save()?;
             if save.len() == 0 {
                 return Ok(0);
             }
@@ -516,7 +516,7 @@ mod shared {
         fn reload_blocking<E: EntityValues + FromRow>(&self, entity: &mut E) -> Result<bool, QueryError> {
             // The connection stays locked, so that no save writes the row before it is tracked.
             let connection = self.lock();
-            let (values, _) = self.tracker().values_of(entity);
+            let values = self.tracker().values_of(entity).values;
             let loaded = row_of(&values).execute_on(&*connection)?;
             Ok(self.tracker().reload(entity, loaded))
         }

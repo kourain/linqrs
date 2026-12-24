@@ -419,7 +419,7 @@ if let Err(QueryError::RowNotFound { .. }) = db.save_changes_async().await {
 | --- | --- |
 | Tracking queries, the default | the default on a `SharedConnection` |
 | `AsNoTracking()` | `as_no_tracking()` |
-| `DetectChanges()` at `SaveChanges` | `update(&entity)`, which compares with the tracked values |
+| `DetectChanges()` at `SaveChanges` | `update(&entity)`, which compares with the tracked values, also [in the navigations](#saving-a-changed-graph) |
 | `ChangeTracker.Clear()`, `ChangeTracker.Entries()` | `discard_changes()`, `tracked_count()` |
 | `Entry(user).Reload()`, `ReloadAsync()` | `db.user.reload(&mut user)`, `reload_async` |
 | `Entry(user).State = EntityState.Detached` | `db.user.detach(&user)` |
@@ -499,7 +499,7 @@ for blog in &blogs {
 - To include two navigations of the posts, include the posts twice: `include(|b| b.posts).then_include(|p| p.author).include(|b| b.posts).then_include(|p| p.tags)`. They are loaded once. With two different conditions, the second `include` panics, as it fails in Entity Framework.
 - An include returns a list or one entity, and has no stream. The keys are looked up 500 at a time. As with `AsSplitQuery()`, the queries see the database at different moments unless they run in a transaction. The async form on an explicit executor takes a pool or a `SharedConnection`, which it uses more than once.
 - Related entities are copies: two posts of one blog each hold a `Blog` of their own, and a query does not connect entities that another one loaded, where Entity Framework fixes up the navigations of those it tracks. All of them are tracked, so `update` works on each.
-- `add` saves the new entities in the navigations too: see [new rows that refer to each other](#new-rows-that-refer-to-each-other). `update` and `remove` write the columns of the entity alone, so for them the foreign key counts, such as `blog_id`, and not the `blog` beside it.
+- `add` and `update` save the entities in the navigations too: see [new rows that refer to each other](#new-rows-that-refer-to-each-other) and [saving a changed graph](#saving-a-changed-graph). `remove` deletes the row of the entity alone.
 - The closures of the other operators use these fields too, as in `where_(|p| p.blog.name == "Rust")`: see [navigations in closures](#navigations-in-closures). They need no `include`.
 - Rows that no declared foreign key relates come with a `join` or `left_join`.
 
@@ -782,7 +782,7 @@ added.assign_key(&mut blog);        // blog.id, blog.owner_id, blog.posts[0].blo
 
 - The entity in a navigation counts, and not the foreign key beside it, as in Entity Framework: a post in `blog.posts` gets the key of that blog, whatever its `blog_id` was. So does a post with `blog: Some(blog)`. Where the navigation is `None`, the foreign key counts.
 - The context does not add an entity again that it knows: one that a query loaded, that is saved, or that waits to be saved. So `Post { blog: Some(blog), .. }` adds only the post when the blog was loaded. The blog stays as it is, and the context does not look into it. A post that the context knows moves to a new blog that has it in `posts`, and its other changes are saved too.
-- An entity that the context does not know is new, also when it has a key, as in Entity Framework. The save fails when its row exists already, such as for a blog that another context or an `as_no_tracking` query loaded. Load it with this context, or leave the field `None` and set the foreign key. A field without `Option` always needs the entity.
+- An entity that the context does not know is new, also when it has a key, as in Entity Framework. The save fails when its row exists already, such as for a blog that another context or an `as_no_tracking` query loaded. Load it with this context, or leave the field `None` and set the foreign key. In a field without `Option`, an empty entity such as `Author::default()` is none when the foreign key beside it is set.
 - Each value is an entity of its own, so two posts that each hold a new `Author` add two authors, also when these are equal. For one author, add it first and give both posts its temporary key, below. Entities whose key you choose, such as a tag with its name as the key, are the same one when they have the same key.
 - `assign_key` finds the entities of a list by their values, so call it before you change them. Those that it does not find keep the keys that they have.
 - After a save that failed, correct the entities and add the first one again by its temporary key: with `blog.id = added.temporary_key()`, `db.blog.add(&blog)` takes the place of what was added before. `detach` and `remove` with that key take all of it back, but not what another new entity refers to.
@@ -809,6 +809,39 @@ added.assign_key(&mut post);        // post.id and post.author_id are the real k
 - The temporary key also finds the new entity itself: `update`, `remove`, `detach` and `add` take a copy that has it, such as to correct the entity after a save that failed. Once it is saved, `temporary_key` returns the real key, and the temporary one still stands for it in this context until `discard_changes`.
 - It is a number that no database generates, near `i64::MIN` or `i32::MIN`, or near the highest number of an unsigned key, as in Entity Framework. A key of less than 32 bits has none, which does not compile. A query does not find it, since the row is not there yet.
 - A save that cannot replace one writes nothing and fails with `QueryError::TemporaryKey`: a column that is no foreign key to the table has it, no change adds the row any more, or two new rows each need the other one first, which Entity Framework refuses too. Then add one without the other, and `update` it by its temporary key in the same save.
+
+### Saving a changed graph
+
+`update` goes through the [navigations](#loading-related-rows) too, as `SaveChanges` of Entity Framework finds out what has changed in the entities that it tracks. It adds the new ones, and updates the columns that you have changed in the others, on every level:
+
+```rust
+let mut blog = query!(db.blog.include(|b| b.posts).then_include(|p| p.author).where_(|b| b.id == 1)).single_async().await?;
+blog.posts[0].title = "Changed".into();
+blog.posts.push(Post { id: 0, title: "New".into(), stars: 0, blog_id: 0, author_id: None, blog: None, author: None });
+
+let updated = db.blog.update(&blog);
+db.save_changes_async().await?;     // UPDATE "posts" SET "title" = ?, and INSERT INTO "posts"
+
+updated.assign_key(&mut blog);      // the id and the blog_id of the new post
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `blog.Posts[0].Title = "Changed"`, `blog.Posts.Add(post)` | the same on `blog.posts`, then `db.blog.update(&blog)` |
+| `other.Posts.Add(blog.Posts[0])` | `other.posts.push(blog.posts.remove(0))`, then `update` for both blogs |
+| `post.Author = author`, `post.AuthorId = 2` | `post.author = Some(author)`, `post.author_id = Some(2)`: what has changed counts, and the navigation when both have |
+| `post.Author = null` | `post.author_id = None`, and `post.author = None` |
+| `blog.Posts.Remove(post)`, which deletes the post | `db.post.remove(&post)` |
+
+- An entity has changed when it is not as the same place of the graph was when the context last saw it: when a query returned the graph, or `add` or `update` was given it. So a graph can be older than what another copy of a row has saved since, and it takes nothing back. The entity that you pass itself is compared with its row, as [above](#tracking-and-concurrency).
+- A post that moves back to its first blog counts as new there once the context has seen that blog without it, or once `assign_key` has given the post the key of the other blog. So pass both blogs when a post moves.
+- The context tells the copies of an entity apart by what is in them, and a [row version](#tracking-and-concurrency) makes that certain. Without one, an entity of a graph that you change back to what an older copy had counts as that copy, so nothing is saved. That can only happen in a context that has loaded the same graph more than once: start each unit of work with `discard_changes`, or with a new context, as Entity Framework advises.
+- An entity is new without a key, which is `0` for one that the database generates, or with a key of your own that the context does not know. One with a generated key that the context does not know has a row, as for `Update` of Entity Framework: all its columns are written. So a graph of an `as_no_tracking` query, or one that a client sent as JSON, can be passed as it is.
+- An entity that another one refers to, such as an author, only gives its key when it comes from elsewhere: another query, or a value with the key and nothing else. Call `update` for its own changes. Entity Framework saves these too, and overwrites the whole row of one that it does not know.
+- Nothing is deleted. Entity Framework deletes a post that is taken out of `blog.Posts`, but an empty `Vec` may only not have been loaded, and so may a `None`.
+- Before the save, `update` can be called again: its new entities take the place of those that the last call added. After a save that failed, correct the graph and pass it once more.
+- After the save, call `assign_key`. A new entity that was saved, and that `update` is given again without its key, would be added twice: the save fails with `QueryError::KeyNotAssigned` instead. `assign_key` also writes the new row versions of the entities in the navigations. It writes into the graph that you give it, so call it for a clone from before too, or clone the graph afterwards.
+- An entity without `#[entity(key)]` has no other identity than its values, so one that has changed is a new one.
 
 ### Passing a connection
 

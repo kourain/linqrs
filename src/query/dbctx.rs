@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::entity::assert_key;
-use super::graph::untracked;
+use super::graph::{untracked_add, untracked_update};
 use super::row::read_rows;
 use super::{Migration, TableSchema};
 use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QueryModel, QuerySource, Queryable, RawSql, Scalar, Snapshot, SqlQuery, SqlRow, SqlRows, SqlValue, Unordered, Updated};
@@ -441,18 +441,18 @@ pub trait ChangeQueue: DataSource {
     /// them for a source that tracks its entities.
     #[doc(hidden)]
     fn queue_insert<E: EntityValues>(&self, entity: &E) -> Added<E> {
-        let (added, changes) = untracked(entity);
+        let (added, changes) = untracked_add(entity);
         changes.into_iter().for_each(|change| self.queue(change));
         added
     }
 
-    /// Queues an update of the row of `entity`: every column, or only those that changed for a
-    /// source that tracks its entities.
+    /// Queues an update of the row of `entity` and of those of the entities that its navigations hold:
+    /// every column, or only those that changed for a source that tracks its entities. The entities
+    /// without a key are added.
     #[doc(hidden)]
     fn queue_update<E: EntityValues>(&self, entity: &E) -> Updated<E> {
-        let change = Change::update(entity);
-        let updated = Updated::new(change.version_slot().cloned(), Vec::new());
-        self.queue(change);
+        let (updated, changes) = untracked_update(entity);
+        changes.into_iter().for_each(|change| self.queue(change));
         updated
     }
 
@@ -483,7 +483,9 @@ where
     /// As in Entity Framework, this adds the entities in its navigations too, and those in theirs.
     /// The foreign keys get the keys of the entities in the navigations, whatever they were before.
     /// An entity that the context knows is not added again: one that a query loaded, that is saved,
-    /// or that waits to be saved. In a list of the new entity, it refers to that one from then on.
+    /// or that waits to be saved. When the new entity refers to it, it only gives its key. In a list
+    /// of the new entity, it refers to that one from then on, and is updated as by
+    /// [`update`](Self::update).
     ///
     /// An entity that has the temporary key of one that waits to be added is the same one, so it
     /// takes its place, with all that was added with it.
@@ -527,6 +529,31 @@ where
     /// db.user.update(&user);              // UPDATE "users" SET "age" = ? WHERE "id" = ?
     /// db.save_changes()?;
     /// ```
+    ///
+    /// Like `SaveChanges` with a tracked graph, it goes through the navigations of `entity`. It
+    /// adds the new entities there, and updates those that the program has changed since the context
+    /// last saw `entity`: when a query returned it, or `add` or `update` was given it. A copy that is
+    /// older than a change of another one takes nothing back.
+    ///
+    /// ```ignore
+    /// let mut blog = query!(db.blog.include(|b| b.posts)).first().execute()?;
+    /// blog.posts[0].title = "Changed".into();
+    /// blog.posts.push(Post { id: 0, blog_id: 0, title: "New".into() });
+    /// let updated = db.blog.update(&blog); // UPDATE "posts" ... and INSERT INTO "posts" ...
+    /// db.save_changes()?;
+    /// updated.assign_key(&mut blog);       // blog.posts[1].id
+    /// ```
+    ///
+    /// - An entity in a list or an `Option` that did not hold it before refers to `entity` from now
+    ///   on. Beside a navigation such as `post.author`, the side that has changed counts: the
+    ///   navigation, or the foreign key alone.
+    /// - An entity that another one refers to, and that comes from elsewhere, only gives its key:
+    ///   call `update` for its own changes.
+    /// - Nothing is deleted. An entity that is no longer in a list stays as it is, since the list
+    ///   may only not have been loaded: [`remove`](Self::remove) it.
+    /// - Called again before the save, it takes the place of the new entities that the last call
+    ///   added. After the save, those need their keys, or `save_changes` fails with
+    ///   [`QueryError::KeyNotAssigned`]: call [`assign_key`](Updated::assign_key).
     pub fn update(&self, entity: &E) -> Updated<E> {
         self.source().queue_update(entity)
     }
@@ -550,8 +577,8 @@ where
     /// [`QueryError::RowNotFound`] when no row has the key, or when a concurrency token or the
     /// row version changed meanwhile.
     ///
-    /// An entity that waits to be added with others in its navigations is not added, nor are they,
-    /// unless another new entity refers to them.
+    /// The new entities in its navigations are not added, unless another one refers to them, and
+    /// neither is an entity that waits to be added with them.
     ///
     /// ```ignore
     /// db.user.remove(&user);
@@ -575,8 +602,8 @@ where
     }
 
     /// Stops tracking `entity` and drops its changes that wait for `save_changes`, like
-    /// `Entry(entity).State = EntityState.Detached`. The other entities keep theirs, except those
-    /// that were added with it and to which no other new entity refers. `discard_changes` drops all.
+    /// `Entry(entity).State = EntityState.Detached`. The other entities keep theirs, except the new
+    /// ones in its navigations to which no other one refers. `discard_changes` drops all.
     /// The entity is found by its key, or by its [`temporary_key`](Added::temporary_key) when the
     /// database has yet to generate that. It does not compile for an entity without a key.
     ///

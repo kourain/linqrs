@@ -1,6 +1,8 @@
 //! Entities that are added with those in their navigations, as `Add` of Entity Framework goes through
 //! the whole graph. What the tests expect is what Entity Framework Core 10 does.
 
+#[path = "graph/changes.rs"]
+mod changes;
 mod db_common;
 
 use std::cell::RefCell;
@@ -654,8 +656,11 @@ fn equal_entities_are_added_once_only_by_their_key() {
     let without = Post { tags: vec![PostTag { tag_name: "zig".into(), rank: 1, ..PostTag::default() }], ..post("Fourth") };
     for mut twice in [with_tag, without] {
         twice.tags.push(PostTag { rank: 2, ..twice.tags[0].clone() });
-        db.blog.add(&blog("Go", vec![twice]));
-        assert!(violates(db.save_changes(), "UNIQUE"));
+        let mut go = blog("Go", vec![twice]);
+        for _ in 0..2 {
+            go.id = db.blog.add(&go).temporary_key();
+            assert!(violates(db.save_changes(), "UNIQUE"));
+        }
         db.source().discard_changes();
     }
 }
@@ -739,7 +744,8 @@ fn an_entity_that_is_added_again_brings_what_it_holds_by_then() {
     assert_eq!((db.author.count().execute().unwrap(), db.tag.count().execute().unwrap()), (1, 0));
 }
 
-/// `update` corrects the entity alone, and what was added with it stays.
+/// `update` is given the entity with those in its navigations, and a change of ones own is about the entity
+/// alone.
 #[test]
 fn a_corrected_entity_keeps_what_was_added_with_it() {
     let db = open();
@@ -749,7 +755,7 @@ fn a_corrected_entity_keeps_what_was_added_with_it() {
         let mut rust = blog("Taken", vec![post(&format!("First by {name}"))]);
         let added = db.blog.add(&rust);
         assert!(violates(db.save_changes(), "UNIQUE"));
-        let copy = Blog { id: added.temporary_key(), ..blog(name, Vec::new()) };
+        let copy = Blog { id: added.temporary_key(), ..blog(name, if name == "update" { rust.posts.clone() } else { Vec::new() }) };
         if name == "update" {
             db.blog.update(&copy);
         } else {

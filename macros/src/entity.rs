@@ -194,7 +194,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let navigations = navigation::expand(ident, &navigations);
     let (navigation_items, navigation_fields, navigation_values) = (navigations.items, navigations.handle_fields, navigations.handle_values);
     let (entity_navigations, required_widths, read_navigations) = (navigations.entity_items, navigations.widths, navigations.reads);
-    let (is_missing, navigation_snapshots, required) = (navigations.is_missing, navigations.snapshots, navigations.required);
+    let (is_missing, required) = (navigations.is_missing, navigations.required);
 
     let doc = format!("Column handles of [`{ident}`] for query closures.");
     Ok(quote! {
@@ -242,7 +242,6 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
             fn snapshots(&self, out: &mut ::std::vec::Vec<::linqrs::query::Snapshot>) {
                 out.extend(::linqrs::query::Snapshot::of(self));
-                #navigation_snapshots
             }
         }
 

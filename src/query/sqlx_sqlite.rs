@@ -397,7 +397,7 @@ mod shared {
         /// ```
         pub async fn save_changes_async(&self) -> Result<usize, QueryError> {
             let mut connection = self.lock().await?;
-            let mut save = self.tracker().start_save();
+            let mut save = self.tracker().start_save()?;
             if save.len() == 0 {
                 return Ok(0);
             }
@@ -680,7 +680,7 @@ mod shared {
         async fn reload_async<E: EntityValues + FromRow>(&self, entity: &mut E) -> Result<bool, QueryError> {
             // The connection stays locked, so that no save writes the row before it is tracked.
             let mut connection = self.lock().await?;
-            let (values, _) = self.tracker().values_of(entity);
+            let values = self.tracker().values_of(entity).values;
             let loaded = row_of(&values).execute_on_async(&mut *connection).await?;
             Ok(self.tracker().reload(entity, loaded))
         }

@@ -27,6 +27,8 @@ pub struct Link {
     /// Whether the entity has the foreign key, like `IsOnDependent` in Entity Framework, and not the
     /// related one.
     pub(crate) on_dependent: bool,
+    /// Whether the navigation is no `Option`, so that it holds an entity in any case.
+    pub(crate) required: bool,
 }
 
 const OTHER_FIELD: &str = "no foreign key that relates the two entities of this navigation has the field that `navigation = ...` names";
@@ -42,6 +44,7 @@ impl Link {
                 related: columns,
                 single: false,
                 on_dependent: false,
+                required: false,
             },
             None if field.is_some() => panic!("{}", OTHER_FIELD),
             None => panic!("no foreign key leads from the entities of this navigation to the entity that has it: declare it with `#[entity(foreign_key = ...)]`"),
@@ -57,12 +60,14 @@ impl Link {
                 related: T::KEY,
                 single: true,
                 on_dependent: true,
+                required: false,
             },
             (None, Some(columns)) => Link {
                 entity: E::KEY,
                 related: columns,
                 single: true,
                 on_dependent: false,
+                required: false,
             },
             (None, None) if field.is_some() => panic!("{}", OTHER_FIELD),
             (None, None) => panic!("no foreign key leads from one of the two entities of this navigation to the other: declare it with `#[entity(foreign_key = ...)]`"),
@@ -89,6 +94,7 @@ impl Link {
             related: T::KEY,
             single: true,
             on_dependent: true,
+            required: true,
         }
     }
 

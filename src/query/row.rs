@@ -45,6 +45,13 @@ pub enum QueryError {
         /// `None` when no change adds a row with the key before.
         key_of: Option<&'static str>,
     },
+    /// `add` or `update` was given an entity whose navigations hold one that an earlier
+    /// `save_changes` added, but which has not got its key since. It would be added once more, so no
+    /// change was written.
+    KeyNotAssigned {
+        /// The table of the entity without its key.
+        table: &'static str,
+    },
     /// `execute_update` was given no column to set, which setters written with `if` can do.
     /// Nothing was run.
     NothingToUpdate,
@@ -90,6 +97,12 @@ impl fmt::Display for QueryError {
             }
             QueryError::TemporaryKey { table, column, key_of: None } => {
                 write!(f, "`{table}.{column}` has the temporary key of a row that no change adds before it")
+            }
+            QueryError::KeyNotAssigned { table } => {
+                write!(
+                    f,
+                    "an entity of `{table}` was saved, but it has not got its key, so it would be added once more: after `save_changes`, call `assign_key` on what `add` or `update` returned"
+                )
             }
             QueryError::NothingToUpdate => f.write_str("execute_update sets no column"),
             QueryError::Migration { id, source } => write!(f, "migration `{id}` failed: {source}"),

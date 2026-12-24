@@ -684,8 +684,9 @@ fn reload_keeps_the_navigations_of_an_entity() {
     assert_eq!((comment.writer.name.as_str(), comment.writer.written.len()), ("Mia", 0));
 }
 
+/// More about it is in `graph.rs`.
 #[test]
-fn an_update_writes_the_entity_without_its_navigations() {
+fn an_update_goes_through_the_navigations() {
     let db = open();
     let tom = db.person.find(2).execute().unwrap().unwrap();
     let writer = |id: i64| db.comment.find(id).execute().unwrap().unwrap().writer.name;
@@ -698,16 +699,16 @@ fn an_update_writes_the_entity_without_its_navigations() {
     comment.writer_id = 1;
     comment.writer.name = "Thomas".into();
     db.comment.update(&comment);
-    assert_eq!(db.save_changes().unwrap(), 1);
-    assert_eq!((writer(comment.id), db.person.find(2).execute().unwrap().unwrap().name), ("Mia".into(), "Tom".into()));
+    assert_eq!(db.save_changes().unwrap(), 2);
+    assert_eq!((writer(comment.id), db.person.find(2).execute().unwrap().unwrap().name), ("Mia".into(), "Thomas".into()));
 
     let mut blog = query!(db.blog.include(|b| b.posts).where_(|b| b.posts.any())).first().execute().unwrap();
     blog.name = "Changed".into();
     blog.posts[0].title = "Changed".into();
     blog.posts.push(Post { id: 0, ..blog.posts[0].clone() });
     db.blog.update(&blog);
-    assert_eq!(db.save_changes().unwrap(), 1);
-    assert_eq!((query!(db.post.where_(|p| p.title == "Changed")).count().execute().unwrap(), db.post.count().execute().unwrap()), (0, 5));
+    assert_eq!(db.save_changes().unwrap(), 3);
+    assert_eq!((query!(db.post.where_(|p| p.title == "Changed")).count().execute().unwrap(), db.post.count().execute().unwrap()), (2, 6));
 }
 
 /// Deleted people are hidden, and so are the posts of other tenants.

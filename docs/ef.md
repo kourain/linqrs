@@ -67,7 +67,7 @@ db.save_changes_async().await?;    // UPDATE "users" SET "age" = ? WHERE "id" = 
 | The compiler hands a query its lambdas as expression trees. | `query!(...)` around the chain does it. | Rust cannot look into a closure when the program runs, so the macro reads it when the program is compiled. An expression without a translation is a compile error, not an exception. |
 | `ToList()` and `ToListAsync()` | `to_list()` and `to_list_async()`. | The same for all operations. |
 | `First()`, `Count()` and `Sum()` run at once. | `first()`, `count()` and `sum(...)` build a query. Run it with `execute()`, or use `first_async()` and the like. | So they can also be a subquery or a part of a batch. |
-| `SaveChanges` finds out what changed. | Call `update(&entity)` first. | Your code owns the entity, and Rust lets nothing else look into it. |
+| `SaveChanges` finds out what changed. | Call `update(&entity)` first. It looks into the navigations too. | Your code owns the entity, and Rust lets nothing else look into it. |
 | A context returns the same object for the same row. | Each query returns entities of its own. | Two owners of one object would need a lock or a counter around every entity. |
 | Failures are exceptions. | Every operation returns a `Result` with a `QueryError`. | Rust has no exceptions. See [Errors](#errors). |
 | `null` | `None`. A field that is no `Option` is `NOT NULL`. | Rust has no `null`. |
@@ -241,8 +241,31 @@ added.assign_key(&mut blog);       // every id and every foreign key
 | A related entity with a key that the context does not track | The same | It is new, as in Entity Framework, so the save fails when its row exists. Load it, or set only the foreign key. |
 | `post.Id` of `blog.Posts` after `SaveChanges` | `added.assign_key(&mut blog)` | It writes the keys into all entities that were added with the blog. |
 | One new author in two posts | `db.author.add(&author).temporary_key()` as the `author_id` of both | A value has one owner in Rust, and two equal values are two authors. |
-| `blog.Posts.Add(post)` for a blog that is saved already | `db.post.add(&post)`, with the `blog_id` of the blog | `update(&blog)` writes the blog alone. |
 | `db.Blogs.Remove(blog)` before the blog is saved | `db.blog.remove(&blog)`, with `blog.id = added.temporary_key()` | All that was added with the blog is taken back too. Entity Framework keeps a new owner, which your code can still reach there. |
+
+`update` goes through the navigations of an entity that is saved already, as `SaveChanges` does:
+
+```rust
+let mut blog = query!(db.blog.include(|b| b.posts)).first().execute_async().await?;
+blog.posts[0].title = "Changed".into();
+blog.posts.push(Post { id: 0, title: "New".into(), stars: 0, blog_id: 0, author_id: None, author: None });
+
+let updated = db.blog.update(&blog);    // one post changes, one is new
+db.save_changes_async().await?;
+updated.assign_key(&mut blog);          // the id and the blog_id of the new post
+```
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `blog.Posts.Add(post)`, `blog.Posts[0].Stars++` | The same on `blog.posts`, then `db.blog.update(&blog)` | The same rows are written, on every level. |
+| `other.Posts.Add(post)` | `other.posts.push(blog.posts.remove(0))`, then `db.blog.update_range([&blog, &other])` | The same: the post moves. The blog that it leaves is passed too, so that the context sees when the post comes back. |
+| `post.Author = author` or `post.AuthorId = 2` | `post.author = Some(author)` or `post.author_id = Some(2)` | The one that has changed counts. When both have, the author does. In Entity Framework, that depends on whether it tracks the other author. |
+| `author.Name = "Ann"`, then `post.Author = author` | Also `db.author.update(&author)` | An author from elsewhere only gives its key, since an old copy, or one with nothing but the key, must not overwrite the row. |
+| `post.Author = null` | `post.author = None; post.author_id = None` | A `None` may only not have been loaded, so it changes nothing by itself. |
+| `blog.Posts.Remove(post)` | `db.post.remove(&post)` | Entity Framework deletes the post. An empty `Vec` may only not have been loaded. |
+| `db.Blogs.Update(blog)` for a graph that is not tracked, such as one from a client | `db.blog.update(&blog)` | The same for the blog and its posts: those with a key are updated, the others added. An author only gives its key. |
+| One instance for each row | A graph has copies | Each is compared with what it was, so an old copy takes nothing back that another one has saved. The context knows the copies by what is in them. A row version makes that certain, and `discard_changes` forgets old ones. |
+| New keys appear in the entities | `updated.assign_key(&mut blog)` before the next `update` | Without its key, a saved post looks new. The next save says so with `QueryError::KeyNotAssigned`, and adds nothing twice. |
 
 The database generates a key that is a single integer, when it is `0`. `[Key]` is `#[entity(key)]`, and without it the key is the field `id`, or `user_id` for a `User`. Entity Framework also generates `Guid` keys: here, set one yourself, with `Uuid::new_v4()`.
 
@@ -350,6 +373,7 @@ Values are stored as Entity Framework stores them on SQLite, so an ASP.NET Core 
 | `DbUpdateConcurrencyException` | `RowNotFound` |
 | A value that the property cannot hold, such as `NULL` in an `int` | `Conversion`, with the column, the type and the value |
 | A temporary key that cannot be replaced | `TemporaryKey` |
+| None, as the keys appear in the entities | `KeyNotAssigned`: call `assign_key` after a save, before you pass new entities to `update` again |
 | `ExecuteUpdate` that sets nothing | `NothingToUpdate` |
 | A migration that fails | `Migration`, with its id and the cause |
 | `SqliteException`, `DbUpdateException` | `Database`, with the error of the driver |
@@ -361,7 +385,7 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Entity Framework | Instead |
 | --- | --- |
 | Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
-| `SaveChanges` that finds entities added to or removed from `blog.Posts` | `db.post.add(&post)` with its `blog_id`, `db.post.remove(&post)`. |
+| `SaveChanges` that deletes a post taken out of `blog.Posts` | `db.post.remove(&post)`. |
 | Many-to-many relations without an entity for the table between | An entity for that table, then `include` and `then_include`. |
 | Lazy loading, `Entry(blog).Collection(b => b.Posts).Load()` | `include`, or a query on the other table. |
 | Migrations generated from the model, `dotnet ef` | SQL by hand. `TableSchema::of::<Post>()` shows the SQL of a table and its indexes. |
