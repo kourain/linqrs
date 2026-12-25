@@ -7,7 +7,7 @@ use super::expr::{BinaryOp, Function, LikeKind, Node};
 use super::{Column, Entity, Expr, FromRow, FromValue, IntoExpr, Number, NumberType, QueryModel, Queryable, RawSql, RowReader, Scalar, SqlValue, Value};
 
 pub use super::entity::first_temporary_key;
-pub use super::navigation::{ManyRelated, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
+pub use super::navigation::{ManyRelated, Memory, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
 #[cfg(feature = "dbctx")]
 pub use super::filters::{ContextFilters, TableFilters};
 #[cfg(feature = "dbctx")]

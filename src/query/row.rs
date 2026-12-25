@@ -52,6 +52,15 @@ pub enum QueryError {
         /// The table of the entity without its key.
         table: &'static str,
     },
+    /// `update` was given an entity without one that its navigation held, whose foreign key can neither be
+    /// `NULL` nor delete its row, as `on_delete` says. Entity Framework throws then, too. No change was
+    /// written.
+    Severed {
+        /// The table of the entity that is missing.
+        table: &'static str,
+        /// The table to which its foreign key refers.
+        principal: &'static str,
+    },
     /// `execute_update` was given no column to set, which setters written with `if` can do.
     /// Nothing was run.
     NothingToUpdate,
@@ -102,6 +111,12 @@ impl fmt::Display for QueryError {
                 write!(
                     f,
                     "an entity of `{table}` was saved, but it has not got its key, so it would be added once more: after `save_changes`, call `assign_key` on what `add` or `update` returned"
+                )
+            }
+            QueryError::Severed { table, principal } => {
+                write!(
+                    f,
+                    "an entity of `{table}` was taken out of its entity of `{principal}`, but its foreign key can neither be NULL nor delete it: remove it, put it into another list, or declare the foreign key with `on_delete = Cascade`"
                 )
             }
             QueryError::NothingToUpdate => f.write_str("execute_update sets no column"),

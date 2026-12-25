@@ -1,9 +1,14 @@
 //! Entities that are added with those in their navigations, as `Add` of Entity Framework goes through
 //! the whole graph. What the tests expect is what Entity Framework Core 10 does.
 
+#[macro_use]
 #[path = "graph/changes.rs"]
 mod changes;
 mod db_common;
+#[path = "graph/orphans.rs"]
+mod orphans;
+#[path = "graph/cloned.rs"]
+mod cloned;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,6 +17,9 @@ use db_common::{at_every_wait, cancel_after};
 use linqrs::query;
 use linqrs::query::sqlx::SqliteConnection;
 use linqrs::query::{Change, ChangeQueue, DataSource, DbContext, Entity, QueryError, SharedConnection, Sqlite, Table, TableSchema, Value};
+
+/// Whether the tests of the modules go on with clones of what the queries return.
+const CLONES: bool = false;
 
 /// Its key has 32 bits.
 #[derive(Entity, Debug, Clone, PartialEq, Default)]

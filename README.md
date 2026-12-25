@@ -763,7 +763,7 @@ struct Post {
 - The table that a foreign key refers to is created too, also when the context has no `Table` for it. A table that exists stays as it is: a migration adds an index to it, for which `TableSchema::of::<Post>()` shows the statements, `create_sql()` and `index_sql()`.
 - `save_changes` knows them, as in Entity Framework, so the order of the calls does not matter: it writes a row after the rows it refers to, deletes it before them, and lets it take a unique value after another row gave it up. An order that the database accepts stays as it is. Two rows that swap unique values need a third value in between, as in Entity Framework.
 - The context knows only what its changes say, and leaves the rest to the order of the calls: which rows a `Cascade` takes along, which ones a filter leaves out of an index, and where a row was before that it did not load. With `SetNull`, a row can be written before or after the delete of the one it refers to, so nothing moves.
-- A delete does not change the entities that the context tracks, so there is no `ClientSetNull` or `ClientCascade`: load the rows that `SetNull` changed again before you update them.
+- A delete does not change the entities that the context tracks, so there is no `ClientSetNull` or `ClientCascade`: load the rows that `SetNull` changed again before you update them. What becomes of an entity that you take out of a list is [another matter](#saving-a-changed-graph).
 
 ### New rows that refer to each other
 
@@ -812,15 +812,16 @@ added.assign_key(&mut post);        // post.id and post.author_id are the real k
 
 ### Saving a changed graph
 
-`update` goes through the [navigations](#loading-related-rows) too, as `SaveChanges` of Entity Framework finds out what has changed in the entities that it tracks. It adds the new ones, and updates the columns that you have changed in the others, on every level:
+`update` goes through the [navigations](#loading-related-rows) too, as `SaveChanges` of Entity Framework finds out what has changed in the entities that it tracks. It adds the new ones, updates the columns that you have changed in the others, and deletes those that you have taken out, on every level:
 
 ```rust
 let mut blog = query!(db.blog.include(|b| b.posts).then_include(|p| p.author).where_(|b| b.id == 1)).single_async().await?;
+blog.posts.remove(1);
 blog.posts[0].title = "Changed".into();
 blog.posts.push(Post { id: 0, title: "New".into(), stars: 0, blog_id: 0, author_id: None, blog: None, author: None });
 
 let updated = db.blog.update(&blog);
-db.save_changes_async().await?;     // UPDATE "posts" SET "title" = ?, and INSERT INTO "posts"
+db.save_changes_async().await?;     // UPDATE "posts" SET "title" = ?, INSERT INTO "posts" and DELETE FROM "posts"
 
 updated.assign_key(&mut blog);      // the id and the blog_id of the new post
 ```
@@ -828,20 +829,25 @@ updated.assign_key(&mut blog);      // the id and the blog_id of the new post
 | Entity Framework | linqrs |
 | --- | --- |
 | `blog.Posts[0].Title = "Changed"`, `blog.Posts.Add(post)` | the same on `blog.posts`, then `db.blog.update(&blog)` |
-| `other.Posts.Add(blog.Posts[0])` | `other.posts.push(blog.posts.remove(0))`, then `update` for both blogs |
+| `blog.Posts.Remove(post)`, `blog.Posts.Clear()` | `blog.posts.remove(0)`, `blog.posts.clear()`, then `update`, which deletes the posts |
+| `other.Posts.Add(blog.Posts[0])` | `other.posts.push(blog.posts.remove(0))`, then `update` for both blogs, in any order |
 | `post.Author = author`, `post.AuthorId = 2` | `post.author = Some(author)`, `post.author_id = Some(2)`: what has changed counts, and the navigation when both have |
 | `post.Author = null` | `post.author_id = None`, and `post.author = None` |
-| `blog.Posts.Remove(post)`, which deletes the post | `db.post.remove(&post)` |
 
 - An entity has changed when it is not as the same place of the graph was when the context last saw it: when a query returned the graph, or `add` or `update` was given it. So a graph can be older than what another copy of a row has saved since, and it takes nothing back. The entity that you pass itself is compared with its row, as [above](#tracking-and-concurrency).
 - A post that moves back to its first blog counts as new there once the context has seen that blog without it, or once `assign_key` has given the post the key of the other blog. So pass both blogs when a post moves.
-- Entity Framework has one instance for each row, and your code can have more copies. Each can be given to `update`, and the new entities of all of them are added. The context tells the copies apart by what is in them, and then by where they are in memory. There is nothing to tell apart when you save before you go on with another copy, and start each unit of work with `discard_changes` or a new context, as Entity Framework advises. Otherwise, three things can go wrong, unless a [row version](#tracking-and-concurrency) makes the copies different:
+- Entity Framework has one instance for each row, and your code can have more copies. Each can be given to `update`, and the new entities of all of them are added. The context tells the copies apart by the lists that a query has returned, by what is in them, and then by where they are in memory. There is nothing to tell apart when you save before you go on with another copy, and start each unit of work with `discard_changes` or a new context, as Entity Framework advises. Otherwise, four things can go wrong, unless a [row version](#tracking-and-concurrency) makes the copies different:
   - Two copies that are alike count as one when they are in the same variable one after the other, such as in a loop. The new entities of the first one are lost.
-  - A new entity that you have changed, or taken out of a copy, may be added as it was. When the context cannot tell which copy it is given, it takes nothing out.
-  - An entity that you change back to what an older copy had may not be saved.
+  - A new entity that you have changed, or taken out of a copy, may be added as it was. When the context cannot tell which copy it is given, it takes nothing out, and deletes nothing.
+  - An entity that you change back to what another copy has may not be saved, unless one of its lists is still the one that a query has returned.
+  - When you change several clones of a blog by turns, or go on with an older copy than the last four, the context may take one for another, and delete a post that only the other one has.
 - An entity is new without a key, which is `0` for one that the database generates, or with a key of your own that the context does not know. One with a generated key that the context does not know has a row, as for `Update` of Entity Framework: all its columns are written. So a graph of an `as_no_tracking` query, or one that a client sent as JSON, can be passed as it is.
 - An entity that another one refers to, such as an author, only gives its key when it comes from elsewhere: another query, or a value with the key and nothing else. Call `update` for its own changes. Entity Framework saves these too, and overwrites the whole row of one that it does not know.
-- Nothing is deleted. Entity Framework deletes a post that is taken out of `blog.Posts`, but an empty `Vec` may only not have been loaded, and so may a `None`.
+- An entity that you take out of a list is deleted, and the database deletes what refers to it, as for `remove`. When its foreign key is an `Option`, the entity stays, and the key becomes `NULL`. Both are as in Entity Framework, whatever `on_delete` says about the key. Only when that is `Restrict` or `NoAction`, and the key cannot be `NULL`, nothing can become of the entity: `save_changes` fails with `QueryError::Severed`, where Entity Framework throws. An `Option` such as `blog.header` holds one entity, so another one in its place deletes it.
+- It stays when it comes into another list before the save, or into the same one again, or when you pass it to `update` itself. What you have of it still has the old foreign key, which counts then.
+- `update` deletes only what a list surely held: a query loaded it with `include`, or the context added the blog with it. The list of a blog that was loaded without its posts only adds, and so does an empty `Vec` that nobody has filled, such as `Vec::new()` or what `std::mem::take` leaves. A `None` says nothing either. A `Vec` that you empty with `clear`, `remove`, `retain` or `drain` has still its memory, which tells the context that all is taken out.
+- A list that a query has returned is known by its memory, until you have put two or more into it. When another query has returned the blog too, a list that you have made anew, or that has grown so, may also be one for that copy. So the context may delete nothing when such a list has only new posts, or posts that a query has returned on their own, or when it is just as the list of that copy. Load what you do not give back with `as_no_tracking()`.
+- A blog from elsewhere, such as the body of a request, is taken for the one that the context has loaded, so that the posts that it lacks are deleted. So is another copy of the blog into which you put some of the posts that have come with the loaded one. Entity Framework refuses a second instance. A context that has loaded nothing deletes nothing.
 - Before the save, `update` can be called again: its new entities take the place of those that the last call added. They have no keys yet, so the context finds out which one each is by what is in them and by their order: as little as possible has changed. When you change so much that nobody could tell them apart, save in between. After a save that failed, correct the graph and pass it once more.
 - After the save, call `assign_key`. A new entity that was saved, and that `update` is given again without its key, would be added twice: the save fails with `QueryError::KeyNotAssigned` instead. `assign_key` also writes the new row versions of the entities in the navigations. It writes into the graph that you give it, so call it for a clone from before too, or clone the graph afterwards.
 - An entity without `#[entity(key)]` has no other identity than its values, so one that has changed is a new one.

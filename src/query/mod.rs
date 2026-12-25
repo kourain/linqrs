@@ -36,6 +36,8 @@ mod change;
 mod constraint;
 #[cfg(feature = "dbctx")]
 mod copies;
+#[cfg(feature = "dbctx")]
+mod distance;
 mod entity;
 #[cfg(feature = "sql")]
 mod execute;

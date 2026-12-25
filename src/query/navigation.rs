@@ -109,7 +109,46 @@ impl Link {
 #[doc(hidden)]
 pub trait RelatedVisitor {
     /// Takes the entities of the navigation at `position`.
-    fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, link: Link, entities: impl Iterator<Item = &'e T>);
+    fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, link: Link, memory: Memory, entities: impl Iterator<Item = &'e T>);
+}
+
+/// The memory of a navigation. It has none when it is as it is when nothing was loaded into it: an `Option`
+/// without an entity, or a `Vec` without memory, unlike one that the program has emptied. That of a list stays
+/// the same until it grows.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    address: usize,
+    /// The number of the entities for which there is room.
+    capacity: usize,
+}
+
+impl Memory {
+    pub fn of<T>(list: &Vec<T>) -> Self {
+        let capacity = list.capacity();
+        Memory {
+            address: if capacity == 0 { 0 } else { list.as_ptr().addr() },
+            capacity,
+        }
+    }
+
+    /// The memory of a navigation to one entity.
+    pub fn of_one(is_there: bool) -> Self {
+        Memory {
+            address: 0,
+            capacity: usize::from(is_there),
+        }
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        self.capacity == 0
+    }
+
+    /// Whether there is room for more than `count` entities.
+    #[cfg(feature = "dbctx")]
+    pub(crate) fn has_room(self, count: usize) -> bool {
+        self.capacity > count
+    }
 }
 
 /// Goes through them to change them.
@@ -744,7 +783,14 @@ pub struct RelatedRows<'l> {
 
 impl RelatedRows<'_> {
     pub fn many<T: Entity + FromRow>(self) -> Result<Vec<T>, QueryError> {
-        self.rows.into_iter().map(|row| self.loaded.read(self.step, row)).collect()
+        // One without entities has memory too, which tells that it was loaded. There is room for more, also when
+        // the program adds one: a list that it makes itself is full, so that this is no such one when it gets the
+        // same memory. Neither is a `Vec` that grows, which doubles its room: that is never odd.
+        let mut entities = Vec::with_capacity((self.rows.len() + 2) | 1);
+        for row in self.rows {
+            entities.push(self.loaded.read(self.step, row)?);
+        }
+        Ok(entities)
     }
 
     pub fn one<T: Entity + FromRow>(self) -> Result<Option<T>, QueryError> {

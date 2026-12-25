@@ -10,13 +10,14 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Weak};
 
-use super::change::Lineage;
-use super::copies::{Before, Graphs};
+use super::change::{Lineage, next_number};
+use super::copies::{Before, Graphs, Others, Outcome, Severed};
+use super::graph::Taken;
 use super::order::{Ties, in_write_order};
-use super::snapshot::{Generated, Given, KeySlot, Snapshot, address_of, next_time};
+use super::snapshot::{Generated, Given, KeySlot, Lists, Snapshot, address_of, next_time};
 use super::temporary::Reference;
-use super::value::ValueKey;
-use super::{Change, EntityValues, QueryError, Sqlite, Value};
+use super::value::{ValueKey, is_same};
+use super::{Change, DeleteBehavior, EntityValues, QueryError, Sqlite, Value};
 
 /// A row of a table as one entity type maps it. Two entity types on one table know a row by
 /// their own columns, so each has its own.
@@ -45,6 +46,11 @@ impl RowId {
         let key = snapshot.key();
         let row = Self::of_snapshot(snapshot)?;
         Some(RowId { key, ..row })
+    }
+
+    /// The values of its key.
+    pub(crate) fn into_key(self) -> Vec<ValueKey> {
+        self.key
     }
 
     /// The row of `table` with the `values` of the columns at the positions `key_columns`.
@@ -107,9 +113,25 @@ pub(crate) struct KnownRow {
     /// The first and last row version that a copy of the row may have. A save of the context
     /// increases the version of the row, but not the one in the copy the caller keeps.
     pub(crate) versions: Option<(i64, i64)>,
+    /// Whether the context has added its entity, so that there can only be in the lists of that what the program
+    /// has put into them.
+    pub(crate) is_added: bool,
+    /// Whether a query has returned its entity on its own, or a save has added it so, and not only in a navigation
+    /// of another one.
+    pub(crate) is_alone: bool,
 }
 
 impl KnownRow {
+    /// Whether it has the same as `values` in the columns at the positions `columns`.
+    pub(crate) fn has_same(&self, columns: &[usize], values: &[Value]) -> bool {
+        columns.iter().all(|&column| is_same(&self.values[column], &values[column]))
+    }
+
+    /// Whether it refers to the entity with `key` with the foreign key in `columns`.
+    fn refers(&self, columns: &[usize], key: &[Value]) -> bool {
+        columns.iter().zip(key).all(|(&column, key)| is_same(&self.values[column], key))
+    }
+
     /// A row with the `values` of an entity, whose row version is at the position `row_version`.
     pub(crate) fn new(values: impl Into<Arc<[Value]>>, row_version: Option<usize>) -> Self {
         let values = values.into();
@@ -121,6 +143,8 @@ impl KnownRow {
             values,
             uncertain: Vec::new(),
             versions,
+            is_added: false,
+            is_alone: false,
         }
     }
 
@@ -130,7 +154,10 @@ impl KnownRow {
     /// version replaces them, since it tells the copies of an entity apart.
     fn reloaded(&self, values: &Arc<[Value]>, row_version: Option<usize>) -> Option<Self> {
         if row_version.is_some_and(|position| values[position] != self.values[position]) {
-            return Some(KnownRow::new(Arc::clone(values), row_version));
+            return Some(KnownRow {
+                is_alone: self.is_alone,
+                ..KnownRow::new(Arc::clone(values), row_version)
+            });
         }
         let other = (0..values.len()).filter(|position| values[*position] != self.values[*position] && !self.uncertain.contains(position));
         let other: Vec<usize> = other.collect();
@@ -148,6 +175,7 @@ impl KnownRow {
         if row_version.is_some_and(|position| row.values[position] == self.values[position]) {
             row.versions = self.versions;
         }
+        (row.is_added, row.is_alone) = (self.is_added, self.is_alone);
         row
     }
 
@@ -375,10 +403,10 @@ impl Tracker {
             };
             let row_version = snapshot.entity.row_version;
             if self.graphs.needs(&row, &snapshot) {
-                changed_pending |= self.load_row(row.clone(), Arc::clone(&snapshot.values), row_version);
+                changed_pending |= self.load_row(row.clone(), Arc::clone(&snapshot.values), row_version, true);
                 self.graphs.load(row, Arc::new(Snapshot { time: next_time(), ..snapshot }));
             } else {
-                changed_pending |= self.load_row(row, snapshot.values, row_version);
+                changed_pending |= self.load_row(row, snapshot.values, row_version, true);
             }
         }
         if changed_pending {
@@ -394,21 +422,26 @@ impl Tracker {
             return changed_pending;
         };
         let seen = self.graphs.needs(&row, snapshot).then(|| row.clone());
-        let changed_pending = self.load_row(row, Arc::clone(&snapshot.values), snapshot.entity.row_version) | changed_pending;
+        let changed_pending = self.load_row(row, Arc::clone(&snapshot.values), snapshot.entity.row_version, false) | changed_pending;
         if let Some(row) = seen {
             self.graphs.load(row, Arc::clone(snapshot));
         }
         changed_pending
     }
 
-    /// Records the row of an entity with `values`, and returns whether pending changes start from it.
-    fn load_row(&mut self, row: RowId, values: Arc<[Value]>, row_version: Option<usize>) -> bool {
-        let known = match self.rows.get(&row) {
+    /// Records the row of an entity with `values`, and returns whether pending changes start from it. `is_alone`
+    /// tells whether a query returned it on its own, and not in a navigation.
+    fn load_row(&mut self, row: RowId, values: Arc<[Value]>, row_version: Option<usize>, is_alone: bool) -> bool {
+        let known = match self.rows.get_mut(&row) {
             Some(known) => {
                 self.graphs.repeat(&row);
+                known.is_alone |= is_alone;
                 known.reloaded(&values, row_version)
             }
-            None => Some(KnownRow::new(values, row_version)),
+            None => Some(KnownRow {
+                is_alone,
+                ..KnownRow::new(values, row_version)
+            }),
         };
         let Some(known) = known else {
             return false;
@@ -421,7 +454,7 @@ impl Tracker {
     /// What the program had of `entity`, which has the row `row` and is at `address` in memory, when the
     /// context last saw that copy.
     pub(crate) fn closest<E: EntityValues>(&self, row: &RowId, entity: &E, address: usize) -> Option<Before> {
-        self.graphs.closest(row, entity, address, self.rows.get(row).map(|known| &known.values))
+        self.graphs.closest(row, entity, address, &self.rows)
     }
 
     /// The same for an entity that is given on its own. It keeps the foreign key to its last holder, when the
@@ -433,6 +466,30 @@ impl Tracker {
         let before = self.closest(&RowId::of::<E>(&given.values)?, entity, address_of(entity))?;
         before.keep(before.snapshot.holder_key, given);
         Some(before)
+    }
+
+    /// The copies that `entity` may be as well as the one that was `before`, if there are any.
+    pub(crate) fn others<E: EntityValues>(&self, row: &RowId, entity: &E, before: &Before) -> Option<Others> {
+        self.graphs.others(row, entity, before, &self.rows)
+    }
+
+    /// Whether the row of an entity with the values `given`, as far as it is saved, has the same foreign key in
+    /// `columns` as the program has.
+    pub(crate) fn has_saved<E: EntityValues>(&self, columns: &[usize], given: &Given) -> bool {
+        let row = RowId::of::<E>(&given.values);
+        row.and_then(|row| self.rows.get(&row)).is_some_and(|known| columns.iter().all(|&column| is_same(&known.values[column], given.own(column))))
+    }
+
+    /// Whether the program has got the entity of `row` on its own too, and not only with others. That is so for
+    /// one that the context does not know.
+    pub(crate) fn is_alone(&self, row: &RowId) -> bool {
+        self.rows.get(row).is_none_or(|known| known.is_alone)
+    }
+
+    /// The lists that the program got as a whole of the entity of `row`, when the context has not seen this copy
+    /// with others yet.
+    pub(crate) fn whole_lists(&self, row: &RowId) -> Lists {
+        if self.rows.get(row).is_some_and(|known| known.is_added) { Lists::ALL } else { Lists::default() }
     }
 
     /// What is known of `row` once the pending changes are written.
@@ -454,6 +511,19 @@ impl Tracker {
         }
         let after = change.after(self.known(&row));
         self.pending.insert(row, after);
+    }
+
+    /// Computes how the pending changes leave `row`.
+    fn refresh_row(&mut self, row: &RowId) {
+        self.pending.remove(row);
+        let changes = std::mem::take(&mut self.changes);
+        let is_of_row = |change: &Change| change.writes(row) || (change.temporary_key().is_some() && change.row().as_ref() == Some(row));
+        for (position, change) in changes.iter().enumerate().filter(|(_, change)| is_of_row(change)) {
+            if position < self.covered || change.temporary_key().is_none() {
+                self.cover(change);
+            }
+        }
+        self.changes = changes;
     }
 
     /// Computes the rows as the pending changes leave them.
@@ -773,6 +843,8 @@ impl Tracker {
         let values = self.values_of(entity).values;
         let row = RowId::of::<E>(&values);
         if let Some(row) = &row {
+            // Now it stays deleted, wherever it is.
+            self.graphs.severed.remove(row);
             let number = self.waiting_insert(row).map(|insert| insert.lineage.number);
             if number.is_some_and(|number| self.holds(number)) {
                 self.drop_held(number.unwrap_or_default());
@@ -784,16 +856,22 @@ impl Tracker {
             self.drop_held(self.graphs.number_of(row));
             self.graphs.forget(row);
         }
-        let replaced = row.as_ref().and_then(|row| Some(self.take_out(row, self.failed(row)?)));
-        let deleted = row.as_ref().is_some_and(|row| matches!(self.pending.get(row), Some(None)));
+        self.delete_row::<E>(row.as_ref(), &values, Lineage::default());
+    }
+
+    /// Queues a delete of `row`, that of an entity with `values`, unless the pending changes delete it
+    /// already or its insert failed.
+    fn delete_row<E: EntityValues>(&mut self, row: Option<&RowId>, values: &[Value], lineage: Lineage) {
+        let replaced = row.and_then(|row| Some(self.take_out(row, self.failed(row)?)));
+        let deleted = row.is_some_and(|row| matches!(self.pending.get(row), Some(None)));
         if deleted || replaced.is_some_and(|replaced| replaced.inserts) {
             return;
         }
-        let change = match self.original::<E>(row.as_ref(), &values) {
-            Some(known) => Change::delete_from::<E>(&known.values),
-            None => Change::delete_from::<E>(&values),
+        let change = match self.original::<E>(row, values) {
+            Some(known) => Change::delete_known::<E>(&known.values),
+            None => Change::delete_known::<E>(values),
         };
-        self.place(change, replaced);
+        self.place(change.of(lineage), replaced);
     }
 
     /// Makes `entity` what the database has, `loaded`, and tracks it as that, like `Reload`: the
@@ -827,6 +905,109 @@ impl Tracker {
         true
     }
 
+    /// Deletes the row of `taken`, a `T` that the program has taken out of a navigation, or puts `NULL` into
+    /// its foreign key when that can have it, as Entity Framework does. Nothing happens when the row is gone, or
+    /// refers to another one by now.
+    pub(crate) fn sever<T: EntityValues>(&mut self, taken: &Taken) {
+        let Taken { row, snapshot, columns, holder, optional, .. } = taken;
+        if !self.known(row).is_some_and(|known| known.refers(columns, holder)) {
+            return;
+        }
+        let mut values = snapshot.latest_values();
+        if self.graphs.held.get(row) == Some(columns)
+            && let Some(saved) = self.rows.get(row).filter(|saved| !saved.refers(columns, holder))
+        {
+            columns.iter().for_each(|&column| values[column] = saved.values[column].clone());
+            self.update_to::<T>(values, Some(columns), Lineage::default());
+            return;
+        }
+        let lineage = Lineage {
+            number: next_number(),
+            ..Lineage::default()
+        };
+        let key = T::FOREIGN_KEYS.iter().find(|key| key.columns == *columns);
+        let outcome = if !optional.is_empty() {
+            optional.iter().for_each(|&column| values[column] = Value::Null);
+            self.update_to::<T>(values, Some(optional), lineage);
+            Outcome::Unlinked(lineage.number)
+        } else if let Some(key) = key.filter(|key| !matches!(key.on_delete, None | Some(DeleteBehavior::Cascade))) {
+            Outcome::Refused {
+                table: T::TABLE,
+                principal: key.principal.table,
+            }
+        } else {
+            self.drop_held(self.graphs.number_of(row));
+            self.delete_row::<T>(Some(row), &values, lineage);
+            Outcome::Deleted(lineage.number)
+        };
+        let severed = Severed {
+            columns,
+            holder: holder.clone(),
+            outcome,
+        };
+        self.graphs.severed.insert(row.clone(), severed);
+    }
+
+    /// Whether the entity with `values` has left the list of another one than that with the key `holder`, which
+    /// has it in its own, and to which it refers in the database with the foreign key in `columns`. Nobody knows
+    /// then whether that has only kept it: the program may have put it back. As long as the other one has it,
+    /// this only records that.
+    pub(crate) fn is_put_back<T: EntityValues>(&mut self, columns: &'static [usize], holder: &[Value], values: &[Value]) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        let Some(row) = RowId::of::<T>(values).filter(|row| self.rows.get(row).is_some_and(|saved| saved.refers(columns, holder))) else {
+            return false;
+        };
+        let severed = self.graphs.severed.get(&row).filter(|severed| severed.columns == columns);
+        if let Some(severed) = severed {
+            return !severed.holder.iter().zip(holder).all(|(one, other)| is_same(one, other));
+        }
+        if self.pending.get(&row).is_some_and(|known| known.as_ref().is_some_and(|known| !known.refers(columns, holder))) {
+            self.graphs.held.insert(row, columns);
+        }
+        false
+    }
+
+    /// The columns of the foreign key to the one out of whose navigation the program has taken the entity of
+    /// `row`, until a save has written that.
+    pub(crate) fn severed_from(&self, row: &RowId) -> Option<&'static [usize]> {
+        self.graphs.severed.get(row).map(|severed| severed.columns)
+    }
+
+    /// Takes back what `sever` did with `rows`: the program gives their entities on their own, or to one to
+    /// which they refer with the foreign key in `columns`. One that lost its author stays without when it gets
+    /// another blog. Returns those for which it is too late, as a save is writing the delete.
+    pub(crate) fn keep(&mut self, rows: impl IntoIterator<Item = RowId>, columns: Option<&[usize]>) -> Vec<RowId> {
+        let is_kept = |severed: &Severed| !matches!(severed.outcome, Outcome::Unlinked(_)) || columns.is_none_or(|columns| columns == severed.columns);
+        let mut numbers: HashMap<RowId, u64> = HashMap::new();
+        for row in rows {
+            if self.graphs.severed.get(&row).is_some_and(is_kept)
+                && let Some(Severed { outcome: Outcome::Deleted(number) | Outcome::Unlinked(number), .. }) = self.graphs.severed.remove(&row)
+            {
+                numbers.insert(row, number);
+            }
+        }
+        if numbers.is_empty() {
+            return Vec::new();
+        }
+        // The row may have changed again since.
+        let written = if self.is_saving() { self.writing } else { 0 };
+        let mut dropped = HashSet::new();
+        let mut late: HashMap<RowId, u64> = numbers.clone();
+        for (position, change) in self.changes.iter().enumerate().skip(written).rev() {
+            if let Some(row) = change.queued_row()
+                && let Some(number) = numbers.remove(row)
+                && change.lineage().number == number
+            {
+                late.remove(row);
+                dropped.insert(position);
+            }
+        }
+        self.drop_where(|position, _| dropped.contains(&position));
+        late.into_keys().filter(|row| matches!(self.pending.get(row), Some(None))).collect()
+    }
+
     /// Drops the queued changes of the row of `entity` and stops tracking it, also after the
     /// rollback of a transaction that wrote it. The new entities that it holds are not added. A save
     /// that is running still writes its changes.
@@ -854,6 +1035,7 @@ impl Tracker {
 
     /// Drops the queued changes of `row` and what is known of it.
     fn forget(&mut self, row: &RowId) {
+        self.graphs.severed.remove(row);
         if self.pending.contains_key(row) {
             self.drop_changes(row, 0);
         }
@@ -941,15 +1123,23 @@ impl Tracker {
     fn drop_where(&mut self, is_dropped: impl Fn(usize, &Change) -> bool) {
         let (failed, writing, covered) = (self.failed, self.writing, self.covered);
         let mut position = 0;
+        let (mut rows, mut count) = (Vec::new(), 0);
         self.changes.retain(|change| {
             let dropped = is_dropped(position, change);
             self.failed -= usize::from(dropped && position < failed);
             self.writing -= usize::from(dropped && position < writing);
             self.covered -= usize::from(dropped && position < covered);
             position += 1;
+            if dropped {
+                count += 1;
+                rows.extend(change.row().filter(|_| count == 1));
+            }
             !dropped
         });
-        self.refresh_pending();
+        match rows.first() {
+            Some(row) if count == 1 => self.refresh_row(row),
+            _ => self.refresh_pending(),
+        }
     }
 
     // Saving
@@ -958,7 +1148,7 @@ impl Tracker {
     /// saves never write the same change. Fails when `add` or `update` was given an entity without the
     /// key that an earlier save generated for it.
     pub(crate) fn start_save(&mut self) -> Result<Save, QueryError> {
-        self.graphs.check_keys()?;
+        self.graphs.check()?;
         let running = Arc::new(());
         self.saving = Arc::downgrade(&running);
         self.writing = self.changes.len();

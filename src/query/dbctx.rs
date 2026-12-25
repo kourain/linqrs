@@ -537,11 +537,12 @@ where
     ///
     /// ```ignore
     /// let mut blog = query!(db.blog.include(|b| b.posts)).first().execute()?;
+    /// blog.posts.remove(1);
     /// blog.posts[0].title = "Changed".into();
     /// blog.posts.push(Post { id: 0, blog_id: 0, title: "New".into() });
-    /// let updated = db.blog.update(&blog); // UPDATE "posts" ... and INSERT INTO "posts" ...
+    /// let updated = db.blog.update(&blog); // UPDATE "posts", INSERT INTO "posts", DELETE FROM "posts"
     /// db.save_changes()?;
-    /// updated.assign_key(&mut blog);       // blog.posts[1].id
+    /// updated.assign_key(&mut blog);       // the id of the new post
     /// ```
     ///
     /// - An entity in a list or an `Option` that did not hold it before refers to `entity` from now
@@ -549,8 +550,12 @@ where
     ///   navigation, or the foreign key alone.
     /// - An entity that another one refers to, and that comes from elsewhere, only gives its key:
     ///   call `update` for its own changes.
-    /// - Nothing is deleted. An entity that is no longer in a list stays as it is, since the list
-    ///   may only not have been loaded: [`remove`](Self::remove) it.
+    /// - An entity that is no longer in a list is deleted, or its foreign key becomes `NULL` when that
+    ///   is an `Option`, unless another list has it by the save. The list must be one that a query
+    ///   loaded with `include`, or that the context added with `entity`. An empty `Vec` without
+    ///   memory, such as `Vec::new()`, and a `None` delete nothing: they may only not have been loaded.
+    ///   Nothing can become of an entity whose key cannot be `NULL` and has `on_delete = Restrict` or
+    ///   `NoAction`, so `save_changes` fails with [`QueryError::Severed`].
     /// - Called again before the save, it takes the place of the new entities that the last call
     ///   added. After the save, those need their keys, or `save_changes` fails with
     ///   [`QueryError::KeyNotAssigned`]: call [`assign_key`](Updated::assign_key).

@@ -243,7 +243,12 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
             Kind::Required if is_boxed => (quote!(::core::iter::once(&*self.#name)), quote!(::core::iter::once(&mut *self.#name))),
             Kind::Required => (quote!(::core::iter::once(&self.#name)), quote!(::core::iter::once(&mut self.#name))),
         };
-        visits.push(quote!(visitor.visit(#position, const { #link }, #entities);));
+        let memory = match navigation.shape.kind {
+            Kind::Many => quote!(::linqrs::query::macro_support::Memory::of(&self.#name)),
+            Kind::One => quote!(::linqrs::query::macro_support::Memory::of_one(self.#name.is_some())),
+            Kind::Required => quote!(::linqrs::query::macro_support::Memory::of_one(true)),
+        };
+        visits.push(quote!(visitor.visit(#position, const { #link }, #memory, #entities);));
         changes.push(quote!(visitor.visit(#position, #entities_mut);));
         keeps.push(quote! {
             if const { #link }.is_same(&new, &old) {
@@ -398,14 +403,14 @@ mod tests {
             }
         ));
         let entities = [
-            ("to_required::<Post,Blog>", "None", "::core::iter::once(&self.blog)", "::core::iter::once(&mutself.blog)"),
-            ("to_one::<Post,Post>", "None", "self.parent.as_deref().into_iter()", "self.parent.as_deref_mut().into_iter()"),
-            ("to_many::<Post,Comment>", "None", "self.comments.iter()", "self.comments.iter_mut()"),
-            ("to_one::<Post,Header>", "None", "self.header.iter()", "self.header.iter_mut()"),
-            ("to_required::<Post,Blog>", "Some(\"blog_id\")", "::core::iter::once(&*self.again)", "::core::iter::once(&mut*self.again)"),
+            ("to_required::<Post,Blog>", "None", "of_one(true),::core::iter::once(&self.blog)", "::core::iter::once(&mutself.blog)"),
+            ("to_one::<Post,Post>", "None", "of_one(self.parent.is_some()),self.parent.as_deref().into_iter()", "self.parent.as_deref_mut().into_iter()"),
+            ("to_many::<Post,Comment>", "None", "of(&self.comments),self.comments.iter()", "self.comments.iter_mut()"),
+            ("to_one::<Post,Header>", "None", "of_one(self.header.is_some()),self.header.iter()", "self.header.iter_mut()"),
+            ("to_required::<Post,Blog>", "Some(\"blog_id\")", "of_one(true),::core::iter::once(&*self.again)", "::core::iter::once(&mut*self.again)"),
         ];
         for (position, (link, key, shown, changed)) in entities.iter().enumerate() {
-            let shown = format!("visitor.visit({position}usize,const{{::linqrs::query::Link::{link}(::core::option::Option::{key})}},{shown});");
+            let shown = format!("visitor.visit({position}usize,const{{::linqrs::query::Link::{link}(::core::option::Option::{key})}},::linqrs::query::macro_support::Memory::{shown});");
             assert!(post.contains(&shown), "{shown}\n{post}");
             assert!(post.contains(&format!("visitor.visit({position}usize,{changed});")), "{changed}\n{post}");
         }

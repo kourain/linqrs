@@ -241,6 +241,8 @@ impl Change {
                 values: values.into(),
                 uncertain: Vec::new(),
                 versions,
+                is_added: false,
+                is_alone: false,
             }),
             generated: None,
             references,
@@ -277,6 +279,11 @@ impl Change {
     pub fn delete_from<E: EntityValues>(original: &[Value]) -> Self {
         const { assert_key::<E>() };
         assert_eq!(original.len(), E::COLUMNS.len(), "the original values must be one for each column of the entity");
+        Self::delete_known::<E>(original)
+    }
+
+    /// The same for an entity in a navigation, which compiles for one without a key too: that has no row.
+    pub(crate) fn delete_known<E: EntityValues>(original: &[Value]) -> Self {
         Change {
             kind: Kind::Delete,
             table: E::TABLE,
@@ -458,6 +465,11 @@ impl Change {
             let is_written = |position: usize| self.columns.iter().any(|(name, _)| *name == row.column(position));
             after.uncertain = known.uncertain.iter().copied().filter(|&position| !is_written(position)).collect();
         }
+        (after.is_added, after.is_alone) = if self.is_insert() {
+            (true, self.lineage.holder == 0)
+        } else {
+            known.map_or((false, false), |known| (known.is_added, known.is_alone))
+        };
         Some(after)
     }
 

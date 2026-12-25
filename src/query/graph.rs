@@ -13,11 +13,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::change::{Lineage, is_written, next_number};
-use super::copies::{Before, Graphs};
+use super::copies::{Before, Graphs, List};
+use super::distance::Distance;
 use super::entity::assert_key;
 use super::matching::closest_pairs;
-use super::navigation::{Link, RelatedVisitor};
-use super::snapshot::{ByKey, ByValues, Distance, EntityType, Generated, Given, Key, KeySlot, Related, Snapshot, address_of, next_copy, next_time};
+use super::navigation::{Link, Memory, RelatedVisitor};
+use super::snapshot::{ByKey, ByValues, EntityType, Generated, Given, Key, KeySlot, ListPlace, Lists, Related, Snapshot, Spot, address_of, next_copy, next_time};
 use super::tracker::{RowId, Standing, Tracker, is_unnumbered};
 use super::value::{ValueKey, is_empty, is_same};
 use super::{Added, Change, EntityValues, Updated, Value};
@@ -87,6 +88,9 @@ impl Tracker {
     pub(crate) fn update<E: EntityValues>(&mut self, entity: &E) -> Updated<E> {
         const { assert_key::<E>() };
         let mut given = self.values_of(entity);
+        if !self.graphs.severed.is_empty() {
+            self.keep(RowId::of::<E>(&given.values), None);
+        }
         // One without its key has no row, which the save finds out.
         let is_alone = is_unnumbered::<E>(&given.values) || (self.graphs.is_empty() && !holds_others(entity));
         if is_alone || !has_navigations(entity) {
@@ -180,7 +184,7 @@ impl Step<'_> {
         struct Back<'a>(&'a Step<'a>, Principal<'a>, bool);
 
         impl RelatedVisitor for Back<'_> {
-            fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, link: Link, entities: impl Iterator<Item = &'e T>) {
+            fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, link: Link, _: Memory, entities: impl Iterator<Item = &'e T>) {
                 let Back(step, holder, is_other) = self;
                 *is_other |= step.is_back::<T>(link) && entities.map(EntityValues::values).any(|values| !holder.has_key(&values));
             }
@@ -244,6 +248,11 @@ impl<'a> Principal<'a> {
     /// Whether `values` have its key in the columns at the positions `columns`.
     pub(crate) fn is_key(&self, columns: &[usize], values: &[Value]) -> bool {
         columns.iter().zip(self.entity.key).all(|(&column, &position)| is_same(&self.values[position], &values[column]))
+    }
+
+    /// Its key.
+    fn key(&self) -> Vec<Value> {
+        self.entity.key.iter().map(|&position| self.values[position].clone()).collect()
     }
 
     /// The snapshot of a `T` with the values `given` that stands for this one, and gets the same keys when
@@ -356,6 +365,74 @@ struct Pass<'t> {
     replaced: HashMap<RowId, usize>,
     /// What the call has seen of the entities with others, and what each was before.
     seen: Vec<(RowId, Arc<Snapshot>, Option<Arc<Snapshot>>)>,
+    /// The entities that the program has taken out of the navigations of the graph.
+    taken: Vec<Taken>,
+    /// The rows of those that have come into one, with the columns of their foreign keys to the holders.
+    linked: HashMap<RowId, Vec<&'static [usize]>>,
+    /// The rows of those that came back while a save deletes them.
+    late: HashSet<RowId>,
+}
+
+/// An entity that the program has taken out of a navigation.
+pub(crate) struct Taken {
+    pub(crate) row: RowId,
+    pub(crate) snapshot: Arc<Snapshot>,
+    /// The position of the list that held it. `None` when it was the only one, in whose place another one came.
+    list: Option<usize>,
+    /// The columns of its foreign key, and what they have as long as it refers to the holder.
+    pub(crate) columns: &'static [usize],
+    pub(crate) holder: Vec<Value>,
+    /// Those of the columns that can be `NULL`. Without one, it cannot be without its holder.
+    pub(crate) optional: Vec<usize>,
+    /// Deletes its row or unlinks it.
+    sever: fn(&mut Tracker, &Taken),
+}
+
+impl Taken {
+    /// The entity `gone`, a `T` that the navigation with `link` of `principal` held. `None` when it has no row.
+    fn new<T: EntityValues>(gone: &Related, link: Link, principal: &Principal<'_>) -> Option<Self> {
+        let columns = link.related;
+        let is_optional = |&column: &usize| T::COLUMN_TYPES.get(column).is_none_or(|(_, is_optional)| *is_optional) && !T::KEY.contains(&column);
+        Some(Taken {
+            row: RowId::of_saved(&gone.snapshot)?,
+            snapshot: Arc::clone(&gone.snapshot),
+            list: (!link.single).then_some(gone.navigation),
+            columns,
+            holder: principal.key(),
+            optional: columns.iter().copied().filter(is_optional).collect(),
+            sever: Tracker::sever::<T>,
+        })
+    }
+}
+
+/// Whether `entity` refers to another one than `before`, with the foreign key in `columns` or with the
+/// navigation beside it.
+fn has_moved<T: EntityValues>(columns: &'static [usize], entity: &T, given: &Given, before: &Before) -> bool {
+    struct Beside<'a>(&'static [usize], &'a Given, bool);
+
+    impl RelatedVisitor for Beside<'_> {
+        fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, link: Link, _: Memory, mut entities: impl Iterator<Item = &'e T>) {
+            if link.on_dependent
+                && *link.entity == *self.0
+                && let Some(other) = entities.next()
+            {
+                let values = other.values();
+                self.2 |= self.0.iter().zip(T::KEY).any(|(&column, &key)| !is_same(self.1.own(column), &values[key]));
+            }
+        }
+    }
+
+    let mut beside = Beside(columns, given, columns.iter().any(|&column| !before.had(column, given)));
+    entity.visit_related(&mut beside);
+    beside.2
+}
+
+/// The entities with a row that a navigation no longer holds.
+#[derive(Default)]
+struct Left {
+    /// Those that it held when the context last saw it.
+    taken: Vec<Related>,
+    earlier: Vec<Related>,
 }
 
 struct Inserted {
@@ -382,14 +459,23 @@ impl<'t> Pass<'t> {
             before: Vec::new(),
             replaced: HashMap::new(),
             seen: Vec::new(),
+            taken: Vec::new(),
+            linked: HashMap::new(),
+            late: HashSet::new(),
         }
     }
 
     /// Drops what the call has replaced, and what the entities no longer hold.
     fn finish(self) {
-        let Pass { tracker, again, before, replaced, seen, .. } = self;
+        let Pass { tracker, again, before, replaced, seen, taken, linked, .. } = self;
         tracker.drop_replaced(replaced);
         tracker.drop_entities(before.into_iter().filter(|number| !again.contains(number)).collect(), 0);
+        // One that is deleted needs no other change, and none is deleted that has come into another navigation.
+        let is_free = |taken: &&Taken| linked.get(&taken.row).is_none_or(|columns| !taken.optional.is_empty() && !columns.contains(&taken.columns));
+        let (deleted, unlinked): (Vec<_>, Vec<_>) = taken.iter().filter(is_free).partition(|taken| taken.optional.is_empty());
+        for taken in deleted.into_iter().chain(unlinked) {
+            (taken.sever)(tracker, taken);
+        }
         for (row, snapshot, before) in seen {
             tracker.graphs.see(row, snapshot, before.as_deref());
         }
@@ -455,12 +541,18 @@ impl<'t> Pass<'t> {
             self.tracker.queue_with_keys(change);
         }
 
+        // Nothing has referred to it before. What it no longer holds has no row, or belongs to another one.
+        let (mut whole, mut places) = (Lists::ALL, Vec::new());
         entity.visit_related(&mut Dependents {
             pass: self,
             stop: &stop,
             principal: Principal::new::<E>(&values, &keys),
             before: before.as_ref(),
             related: &mut related,
+            whole: &mut whole,
+            places: &mut places,
+            lists: None,
+            taken: &mut Vec::new(),
         });
         self.leave(&stop, before.as_ref());
         let snapshot = Snapshot {
@@ -470,6 +562,8 @@ impl<'t> Pass<'t> {
             address: self.address(entity, step.is_none()),
             is_alone: step.is_none(),
             related,
+            whole,
+            places,
             ..Snapshot::queued::<E>(values, keys)
         };
         let snapshot = Arc::new(snapshot.with_principals_of(before.as_ref().map(|before| &*before.snapshot)));
@@ -528,13 +622,31 @@ impl<'t> Pass<'t> {
         };
 
         let (values, keys, holder_key): (Arc<[Value]>, _, _) = (given.values.into(), given.keys, given.holder_key);
+        let mut whole = before.as_ref().map_or_else(|| self.tracker.whole_lists(row), |before| before.snapshot.whole_lists());
+        let mut others = before.as_ref().filter(|_| whole != Lists::default()).and_then(|before| self.tracker.others(row, entity, before));
+        let (mut places, mut taken, mut lists) = (Vec::new(), Vec::new(), Vec::new());
         entity.visit_related(&mut Dependents {
             pass: self,
             stop: &stop,
             principal: Principal::new::<E>(&values, &keys),
             before: before.as_ref(),
             related: &mut related,
+            whole: &mut whole,
+            places: &mut places,
+            lists: others.is_some().then_some(&mut lists),
+            taken: &mut taken,
         });
+        if let Some((others, before)) = others.as_mut().zip(before.as_ref()) {
+            others.compare(&lists, || self.kept(&related, &before.snapshot));
+            for list in &lists {
+                // As long as nothing is missing in it, what is missing later has been there.
+                if !list.is_complete && !others.is_whole(list) {
+                    whole.remove(list.position);
+                }
+                taken.retain(|taken: &Taken| taken.list != Some(list.position) || others.had(list, &(list.position, taken.snapshot.key())));
+            }
+        }
+        self.taken.extend(taken);
         self.leave(&stop, before.as_ref());
         let earlier = before.as_ref().filter(|before| before.reset.is_none()).and_then(|before| before.snapshot.version.clone());
         let snapshot = Snapshot {
@@ -544,6 +656,8 @@ impl<'t> Pass<'t> {
             address: self.address(entity, step.is_none()),
             is_alone: step.is_none(),
             related,
+            whole,
+            places,
             ..Snapshot::queued::<E>(values, keys)
         };
         let snapshot = Arc::new(snapshot.with_principals_of(before.as_ref().map(|before| &*before.snapshot)));
@@ -551,8 +665,11 @@ impl<'t> Pass<'t> {
         // a graph can have it. The entity that the call was given has all the others in its snapshot.
         let (has_changed, is_root) = (self.changes > changes, step.is_none());
         let is_new = match &before {
-            // The place tells which copy it was that a call was given on its own.
-            Some(before) => is_root || has_changed || before.snapshot.copy != snapshot.copy || before.snapshot.number_of_related() != snapshot.number_of_related(),
+            // The place tells which copy it was that a call was given on its own, until it is seen at another one.
+            Some(before) => {
+                let is_shorter = before.snapshot.number_of_related() != snapshot.number_of_related();
+                is_root || has_changed || is_shorter || self.tracker.graphs.has_moved(row, &snapshot)
+            }
             None => !snapshot.related.is_empty() || !snapshot.keys.is_empty() || (is_root && has_changed && self.tracker.graphs.has_seen_any()),
         };
         if is_new {
@@ -591,15 +708,28 @@ impl<'t> Pass<'t> {
             return self.insert_new(entity, given, step);
         };
         let refers = step.principal.is_some();
+        if is_linked {
+            self.linked.entry(row.clone()).or_default().push(step.link.related);
+        }
+        // One that was taken out of a list stays when it comes into another one, or refers to another entity.
+        if let Some(columns) = self.tracker.severed_from(&row) {
+            if is_linked {
+                self.late.extend(self.tracker.keep([row.clone()], Some(step.link.related)));
+            } else if here.as_ref().is_some_and(|before| before.as_ref().is_some_and(|before| has_moved(columns, entity, &given, before))) {
+                self.late.extend(self.tracker.keep([row.clone()], Some(columns)));
+            }
+        }
         match self.tracker.standing(&row) {
+            // The program chooses its key, and has put it into the list after the one that had this key was deleted.
+            Standing::Unknown | Standing::Deleted if is_linked && T::GENERATED.is_empty() => return self.insert_new(entity, given, step),
             // It is one that had a row, and what is left of it in the graph does not bring that back.
-            Standing::Unknown if here.is_some() && self.tracker.graphs.is_gone(&row) => {}
+            Standing::Unknown if here.as_ref().is_some_and(|before| self.tracker.graphs.is_gone(&row, before.as_ref())) => {}
             Standing::Unknown if step.holder.adds || T::GENERATED.is_empty() => return self.insert_new(entity, given, step),
             Standing::Waiting(insert) => {
                 let is_held_here = insert.holder != 0 && insert.holder == self.tracker.number_of(step.holder.place);
                 let is_given = self.is_given(insert.number);
                 if !refers && (is_given || !is_held_here) {
-                    return Arc::new(Snapshot::of_reference(entity, given));
+                    return self.reference(entity, given, &row);
                 }
                 let has_temporary_key = given.keys.iter().any(|key| T::GENERATED.contains(&key.position));
                 if is_given && is_held_here && !has_temporary_key {
@@ -615,9 +745,11 @@ impl<'t> Pass<'t> {
                 self.again.insert(number);
                 return self.insert(entity, given, Some(number), is_held_here, Some(step)).snapshot;
             }
-            Standing::Deleted => return Arc::new(Snapshot::of_reference(entity, given)),
+            // The next save tells that the row is gone.
+            Standing::Deleted if self.late.contains(&row) => {}
+            Standing::Deleted => return self.reference(entity, given, &row),
             // It comes from elsewhere, and only gives its key.
-            Standing::Unknown | Standing::Known if here.is_none() && !refers => return Arc::new(Snapshot::of_reference(entity, given)),
+            Standing::Unknown | Standing::Known if here.is_none() && !refers => return self.reference(entity, given, &row),
             Standing::Unknown | Standing::Known => {}
         }
         // One that moved to a new holder before is still there.
@@ -629,7 +761,7 @@ impl<'t> Pass<'t> {
 
     /// Goes through the entities of the navigation of `step`, with what is found out about each, and returns
     /// those that it no longer holds. `before` is what the program had of the holder.
-    fn each<'e, T: EntityValues + 'e>(&mut self, step: &Step<'_>, before: Option<&Before>, entities: impl Iterator<Item = &'e T>, mut visit: impl FnMut(&mut Self, &'e T, Given, Found)) -> Vec<Related> {
+    fn each<'e, T: EntityValues + 'e>(&mut self, step: &Step<'_>, before: Option<&Before>, entities: impl Iterator<Item = &'e T>, mut visit: impl FnMut(&mut Self, &'e T, Given, Found)) -> Left {
         let mut candidates = Candidates::of(before, step.navigation);
         // One without a key that waits in the queue is found there.
         candidates.held.related.retain(|Related { snapshot, .. }| {
@@ -640,12 +772,13 @@ impl<'t> Pass<'t> {
             !is_waiting
         });
         let is_old_copy = step.holder.is_from_elsewhere && !candidates.held.related.is_empty();
-        if !is_old_copy && self.held(step.holder.place).is_empty() {
+        let has_severed = !self.tracker.graphs.severed.is_empty();
+        if !is_old_copy && !has_severed && self.held(step.holder.place).is_empty() {
             for entity in entities {
                 let (given, found) = self.find(entity, step, &mut candidates);
                 visit(self, entity, given, found);
             }
-            return self.left(&candidates);
+            return self.left(&candidates, before);
         }
         let mut items: Vec<(&T, Given, Found)> = Vec::new();
         for entity in entities {
@@ -663,25 +796,37 @@ impl<'t> Pass<'t> {
                 *found = Found::Known(Arc::clone(saved));
             }
         }
+        if has_severed && step.principal.is_some() {
+            // Those that come from another list, all at once.
+            let come = items.iter().filter(|(_, _, found)| matches!(found, Found::Elsewhere));
+            let late = self.tracker.keep(come.filter_map(|(_, given, _)| RowId::of::<T>(&given.values)), Some(step.link.related));
+            self.late.extend(late);
+        }
         for (entity, given, found) in items {
             visit(self, entity, given, found);
         }
-        self.left(&candidates)
+        self.left(&candidates, before)
     }
 
     /// Those of `candidates` that were not found. A new one that has no row, or no longer, is not there at
     /// all.
-    fn left(&self, candidates: &Candidates<'_>) -> Vec<Related> {
+    fn left(&self, candidates: &Candidates<'_>, before: Option<&Before>) -> Left {
         let related = &candidates.held.related;
+        let mut left = Left::default();
         if candidates.found.len() == related.len() {
-            return Vec::new();
+            return left;
         }
         let is_saved = |snapshot: &Snapshot| snapshot.generated_key().is_none_or(|key| key.slot.get().is_some() && self.is_saved(snapshot));
         let is_left = |(position, related): &(usize, &&Related)| !candidates.found.contains(position) && (related.is_earlier || is_saved(&related.snapshot));
-        let left = related.iter().enumerate().filter(is_left).map(|(_, related)| Related { is_earlier: true, ..(*related).clone() });
+        // What a rollback has put back is there again, though not in the list.
+        let is_put_back = |snapshot: &Snapshot| before.is_some_and(|before| RowId::of_saved(snapshot).is_some_and(|row| self.tracker.graphs.is_put_back(&row, before.snapshot.time)));
         // Those that have left now are the first ones.
         let held = related.iter().filter(|related| !related.is_earlier).count();
-        left.take(held.max(MOST_EARLIER)).collect()
+        for (_, related) in related.iter().enumerate().filter(is_left).take(held.max(MOST_EARLIER)) {
+            let was_there = !related.is_earlier || is_put_back(&related.snapshot);
+            if was_there { &mut left.taken } else { &mut left.earlier }.push((*related).clone());
+        }
+        left
     }
 
     /// The values of an entity to which `step` leads, and what the navigation knows of it.
@@ -774,6 +919,21 @@ impl<'t> Pass<'t> {
     fn address<T>(&self, entity: &T, is_root: bool) -> usize {
         let address = address_of(entity);
         if is_root || !self.root.contains(&address) { address } else { 0 }
+    }
+
+    /// The entities among `related` that the navigations of the same one had `before`, each with whether the
+    /// program has got it on its own too.
+    fn kept(&self, related: &[Related], before: &Snapshot) -> Vec<(Spot, bool)> {
+        let had = before.had_spots();
+        // One without a key may be another one.
+        let kept = related.iter().filter(|related| !related.is_earlier).map(|related| (related.spot(), RowId::of_saved(&related.snapshot))).filter(|(spot, _)| had.contains(spot));
+        kept.filter_map(|(spot, row)| Some((spot, self.tracker.is_alone(&row?)))).collect()
+    }
+
+    /// The snapshot of `entity`, which has the row `row`, for one that only refers to it.
+    fn reference<T: EntityValues>(&self, entity: &T, given: Given, row: &RowId) -> Arc<Snapshot> {
+        let before = if holds_others(entity) { self.tracker.closest(row, entity, 0) } else { None };
+        Arc::new(Snapshot::of_reference(entity, given, before.map_or_else(Lists::default, |before| before.snapshot.whole_lists())))
     }
 
     /// Whether this call was given the entity with this number already.
@@ -968,7 +1128,7 @@ struct Principals<'a, 't> {
 impl RelatedVisitor for Principals<'_, '_> {
     /// As in Entity Framework, a navigation counts and not the foreign key beside it, unless only that
     /// has changed.
-    fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, link: Link, entities: impl Iterator<Item = &'e T>) {
+    fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, link: Link, _: Memory, entities: impl Iterator<Item = &'e T>) {
         if !link.on_dependent {
             return;
         }
@@ -1040,26 +1200,41 @@ struct Dependents<'a, 't> {
     principal: Principal<'a>,
     before: Option<&'a Before>,
     related: &'a mut Vec<Related>,
+    /// The lists that the program got as a whole, and where those with memory are.
+    whole: &'a mut Lists,
+    places: &'a mut Vec<ListPlace>,
+    /// How the former are now. `None` when the entity cannot be another copy.
+    lists: Option<&'a mut Vec<List>>,
+    /// The entities that seem to be taken out.
+    taken: &'a mut Vec<Taken>,
 }
 
 impl RelatedVisitor for Dependents<'_, '_> {
     /// An entity that the navigation did not hold before, or that comes back to it, refers to its holder
     /// from now on. The foreign key of another one counts when the program has changed that.
-    fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, link: Link, entities: impl Iterator<Item = &'e T>) {
+    fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, link: Link, memory: Memory, entities: impl Iterator<Item = &'e T>) {
         if link.on_dependent || self.stop.step.is_some_and(|step| step.is_back::<T>(link)) {
             return;
         }
-        let Dependents { pass, stop, principal, before, related } = self;
+        let was_loaded = self.before.and_then(|before| before.snapshot.place_in(position, memory)).is_some_and(|place| place.is_loaded);
+        let Dependents { pass, stop, principal, before, related, whole, places, lists, taken } = self;
         let step = Step {
             holder: stop,
             navigation: position,
             link,
             principal: Some(*principal),
         };
-        let left = pass.each(&step, *before, entities, |pass, entity, mut given, found| {
+        // Without its key, an entity is not surely the one that it seems to be, and another one may be missing.
+        let (mut is_certain, mut has_come, mut has_kept, mut count) = (true, false, false, 0);
+        let mut left = pass.each(&step, *before, entities, |pass, entity, mut given, found| {
+            count += 1;
+            is_certain &= !matches!(found, Found::Saved(_) | Found::Known(_));
+            has_come |= !matches!(found, Found::Here(_));
+            has_kept |= matches!(&found, Found::Here(Some(before)) if before.here.as_ref().is_some_and(|here| !here.is_earlier));
             // Without a key in it, the foreign key is none that the program has set.
             let is_unset = |before: &Before| link.related.iter().all(|&column| matches!(given.own(column), Value::Int(0)) && !before.had(column, &given));
-            let is_moved = |before: &Before| before.comes_back(link.related, &given) || before.is_undone(link.related, principal, &given);
+            let is_saved = || pass.tracker.has_saved::<T>(link.related, &given);
+            let is_moved = |before: &Before| before.comes_back(link.related, &given, is_saved) || before.is_undone(link.related, principal, &given);
             // One that no longer refers to another entity, and has changed otherwise too, is rather a new one in
             // the place of that.
             let is_new = |last: &Snapshot| !step.is_moved(entity, &given) && !last.is_like_without(link.related, &given) && last.distance_in(link.related, entity).has_moved;
@@ -1067,19 +1242,58 @@ impl RelatedVisitor for Dependents<'_, '_> {
             let is_linked = match &found {
                 Found::Here(Some(before)) if !is_moved(before) && !is_unset(before) => {
                     before.keep(link.related, &mut given);
-                    false
+                    principal.is_key(link.related, &given.values) && pass.tracker.is_put_back::<T>(link.related, &principal.key(), &given.values)
                 }
                 Found::Waiting(held) if has_other_key(held) => false,
-                _ => {
-                    principal.refer(link.related, &mut given);
-                    given.holder_key = link.related;
-                    true
-                }
+                _ => true,
             };
+            if is_linked {
+                principal.refer(link.related, &mut given);
+                given.holder_key = link.related;
+            }
             related.push(Related::new(position, link, pass.related(entity, given, found, &step, is_linked)));
         });
+        related.extend(left.earlier);
+        // One without room may be another list, which has got the memory of that one.
+        let is_loaded = was_loaded && memory.has_room(count);
+        if !memory.is_none() && !link.single {
+            places.push(ListPlace {
+                navigation: position,
+                memory,
+                is_loaded,
+            });
+        }
+        // There is one at most in a navigation to one, whichever copy of the holder had it.
+        let mut others = match stop.place {
+            Place::Row(row) if has_come && link.single => pass.tracker.graphs.held_at(row, position),
+            _ => Vec::new(),
+        };
+        let is_whole = !link.single && !memory.is_none() && whole.contains(position);
+        if left.taken.is_empty() && others.is_empty() && !(is_whole && lists.is_some()) {
+            return;
+        }
+        // One that waited in the queue, or that lacks its key, is still there.
+        let there: HashSet<Vec<ValueKey>> = related.iter().filter(|related| related.navigation == position && !related.is_earlier).map(|related| related.snapshot.key()).collect();
+        left.taken.retain(|taken| !there.contains(&taken.snapshot.key()));
+        others.retain(|other| !there.contains(&other.snapshot.key()));
+        if memory.is_none() && !left.taken.is_empty() {
+            // It is as if it had not been loaded, so that nothing is missing in it from now on.
+            whole.remove(position);
+        } else if !memory.is_none() && is_certain && (link.single || is_whole) {
+            // One whose key the program has not received may be there without it, or be none that it had.
+            let gone = left.taken.iter().chain(&others).filter(|gone| !gone.snapshot.has_unassigned_key());
+            taken.extend(gone.filter_map(|gone| Taken::new::<T>(gone, link, principal)));
+        }
+        if let Some(lists) = lists.as_mut().filter(|_| is_whole) {
+            lists.push(List {
+                position,
+                is_loaded,
+                has_kept,
+                is_complete: left.taken.is_empty(),
+            });
+        }
         // They may come back, or only not have been loaded.
-        related.extend(left);
+        related.extend(left.taken.into_iter().map(|taken| Related { is_earlier: is_certain, ..taken }));
     }
 }
 
@@ -1108,7 +1322,7 @@ struct KeyParts<'a> {
 }
 
 impl RelatedVisitor for KeyParts<'_> {
-    fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, link: Link, mut entities: impl Iterator<Item = &'e T>) {
+    fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, link: Link, _: Memory, mut entities: impl Iterator<Item = &'e T>) {
         let is_part = link.on_dependent && link.entity.iter().any(|column| self.key.contains(column));
         if !is_part || self.step.is_some_and(|step| step.is_back::<T>(link)) {
             return;
@@ -1132,7 +1346,7 @@ fn is_blank<E: EntityValues>(entity: &E, values: &[Value]) -> bool {
     struct Blank(bool);
 
     impl RelatedVisitor for Blank {
-        fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, _: Link, mut entities: impl Iterator<Item = &'e T>) {
+        fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, _: Link, _: Memory, mut entities: impl Iterator<Item = &'e T>) {
             self.0 = self.0 && entities.all(|entity| is_blank(entity, &entity.values()));
         }
     }
@@ -1152,7 +1366,7 @@ struct Count {
 }
 
 impl RelatedVisitor for Count {
-    fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, _: Link, mut entities: impl Iterator<Item = &'e T>) {
+    fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, _: Link, _: Memory, mut entities: impl Iterator<Item = &'e T>) {
         self.all += 1;
         self.filled += usize::from(entities.next().is_some());
     }

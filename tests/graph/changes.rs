@@ -12,17 +12,24 @@ macro_rules! whole {
     }};
 }
 
-fn load(db: &Db<Blocking>, name: &str) -> Blog {
+/// The blog with all that it holds, as the query returns it.
+pub(super) fn loaded(db: &Db<Blocking>, name: &str) -> Blog {
     whole!(db, name).single().execute().unwrap()
 }
 
+/// The same, or a clone of it.
+pub(super) fn load(db: &Db<Blocking>, name: &str) -> Blog {
+    let blog = loaded(db, name);
+    if CLONES { blog.clone() } else { blog }
+}
+
 /// The same, which the context does not see.
-fn stored(db: &Db<Blocking>, name: &str) -> Blog {
+pub(super) fn stored(db: &Db<Blocking>, name: &str) -> Blog {
     whole!(db, name).as_no_tracking().single().execute().unwrap()
 }
 
 /// The blog with its lists in the order of the database.
-fn sorted(blog: &Blog) -> Blog {
+pub(super) fn sorted(blog: &Blog) -> Blog {
     let mut blog = blog.clone();
     blog.posts.sort_by_key(|post| post.id);
     blog.visits.sort_by(|one, other| one.page.cmp(&other.page));
@@ -34,7 +41,7 @@ fn sorted(blog: &Blog) -> Blog {
 }
 
 /// A database with `blogs`, in a context that knows nothing of them.
-fn open_with(blogs: &[Blog]) -> Db<Blocking> {
+pub(super) fn open_with(blogs: &[Blog]) -> Db<Blocking> {
     let db = open();
     db.blog.add_range(blogs);
     db.save_changes().unwrap();
@@ -42,11 +49,11 @@ fn open_with(blogs: &[Blog]) -> Db<Blocking> {
     db
 }
 
-fn comment(text: &str) -> Comment {
+pub(super) fn comment(text: &str) -> Comment {
     Comment { text: text.into(), writer: author(&format!("Writer of {text}")), ..Comment::default() }
 }
 
-fn update_and_save(db: &Db<Blocking>, blog: &mut Blog) -> usize {
+pub(super) fn update_and_save(db: &Db<Blocking>, blog: &mut Blog) -> usize {
     let updated = db.blog.update(blog);
     let written = db.save_changes().unwrap();
     updated.assign_key(blog);
@@ -467,17 +474,17 @@ fn a_new_entity_leaves_with_the_last_one_that_needs_it() {
     }
 }
 
-/// Nothing says whether an entity that is no longer in a list was taken out of it, or was never loaded.
+/// Nothing says whether an entity that a navigation lacks was taken out of it, or was never loaded.
 #[test]
-fn an_entity_that_is_taken_out_stays_in_the_database() {
+fn an_entity_that_is_missing_stays_in_the_database() {
     let db = open_with(&[whole_blog()]);
     let mut blog = load(&db, "Rust");
     (blog.owner, blog.theme, blog.header) = (None, None, None);
-    blog.posts.remove(1);
-    blog.posts[0].comments.clear();
+    blog.posts[0].comments = Vec::new();
+    let posts = std::mem::take(&mut blog.posts);
     db.blog.update(&blog);
     assert!(!db.source().has_changes());
-    db.post.update(&blog.posts[0]);
+    db.post.update(&posts[0]);
     assert!(!db.source().has_changes());
 }
 
@@ -608,7 +615,7 @@ fn entities_are_known_when_they_come_back() {
     let mut rust = load(&db, "Rust");
     rust.posts[1].title = "Second, too".into();
     assert_eq!(update_and_save(&db, &mut rust), 1);
-    let away = rust.posts.split_off(1);
+    let away = std::mem::take(&mut rust.posts);
     let updated = db.blog.update(&rust);
     for (id, title) in [(32, "Second one"), (33, "Third one"), (32, "Second post"), (33, "Third post")] {
         let mut found = db.post.find(id).execute().unwrap().unwrap();
@@ -1600,19 +1607,219 @@ fn an_entity_of_a_graph_moves_without_its_keys() {
 /// the one that `find` has returned, so that the foreign key counts and not the owner from before.
 #[test]
 fn an_entity_moves_to_another_variable() {
-    let db = open_with(&[Blog { owner: Some(author("Ann")), ..blog("Rust", Vec::new()) }]);
-    db.author.add(&author("Bob"));
-    db.save_changes().unwrap();
-    db.blog.find(11).execute().unwrap();
-    let mut rust = query!(db.blog.include(|b| b.owner)).single().execute().unwrap();
-    rust.owner_id = Some(22);
+    for finds_owner in [false, true] {
+        let db = open_with(&[Blog { owner: Some(author("Ann")), ..blog("Rust", Vec::new()) }]);
+        db.author.add(&author("Bob"));
+        db.save_changes().unwrap();
+        if finds_owner {
+            // The program may have put her into the other blog.
+            db.author.find(21).execute().unwrap();
+        }
+        db.blog.find(11).execute().unwrap();
+        let mut rust = query!(db.blog.include(|b| b.owner)).single().execute().unwrap();
+        rust.owner_id = Some(22);
+        db.blog.update(&rust);
+        db.save_changes().unwrap();
+        let mut moved = Box::new(rust);
+        moved.name = "Changed".into();
+        db.blog.update(&*moved);
+        db.save_changes().unwrap();
+        assert_eq!(saved(&db).0, ["Changed of Bob in -"], "{finds_owner}");
+    }
+}
+
+/// The same for a blog that came with a post, together with its owner. Another one came with a post before or
+/// after it, but without the owner, so that this is not the one that the program has.
+#[test]
+fn what_only_came_with_an_entity_tells_which_one_it_is() {
+    for is_last in [false, true] {
+        let db = open_with(&[Blog { owner: Some(author("Ann")), ..blog("Rust", vec![post("First")]) }]);
+        db.author.add(&author("Bob"));
+        db.save_changes().unwrap();
+        db.source().discard_changes();
+        let with_blog = || query!(db.post.include(|p| p.blog)).single().execute().unwrap();
+        let with_owner = || query!(db.post.include(|p| p.blog).then_include(|b| b.owner)).single().execute().unwrap();
+        let other = is_last.then(with_blog);
+        let mut first = with_owner();
+        let other = other.unwrap_or_else(with_blog);
+        let rust = first.blog.as_mut().unwrap();
+        rust.owner_id = Some(22);
+        db.blog.update(rust);
+        db.save_changes().unwrap();
+        let mut moved = Box::new(*first.blog.take().unwrap());
+        moved.name = "Changed".into();
+        db.blog.update(&*moved);
+        db.save_changes().unwrap();
+        assert_eq!((other.id, saved(&db).0), (31, texts(&["Changed of Bob in -"])), "{is_last}");
+    }
+}
+
+/// The blog moves in memory, as from a list to a variable, and its owner gets another name. That came with it,
+/// so that this is not the blog without others that the program has found.
+#[test]
+fn an_owner_with_another_name_tells_which_blog_it_is() {
+    for is_first in [false, true] {
+        let db = open_with(&[Blog { owner: Some(author("Ann")), ..blog("Rust", Vec::new()) }]);
+        let find = || db.blog.find(11).execute().unwrap().unwrap();
+        let mut other = is_first.then(find);
+        let rust = query!(db.blog.include(|b| b.owner)).single().execute().unwrap();
+        let other = other.get_or_insert_with(find);
+        db.blog.update(&rust);
+        let mut moved = Box::new(rust);
+        moved.owner.as_mut().unwrap().name = "Changed".into();
+        db.blog.update(&*moved);
+        assert_eq!((db.save_changes().unwrap(), other.id, saved(&db).0), (1, 11, texts(&["Rust of Changed in -"])), "{is_first}");
+    }
+}
+
+/// A post is given alone, and then with its blog, which moves in memory. Its author gets another name before it is
+/// given alone once more. That is still this post, and not the one without an author that a query has returned.
+#[test]
+fn an_entity_is_known_after_its_holder_has_moved() {
+    for (is_first, lists_authors) in [(false, false), (false, true), (true, false), (true, true)] {
+        let db = open_with(&[blog("Rust", vec![Post { author: Some(author("Ann")), ..post("First") }])]);
+        let find = || db.post.find(31).execute().unwrap().unwrap();
+        let mut other = is_first.then(find);
+        let mut rust = load(&db, "Rust");
+        if lists_authors {
+            // The program may have put her into any post.
+            db.author.to_list().unwrap();
+        }
+        db.post.update(&rust.posts[0]);
+        rust.posts = rust.posts.clone();
+        db.blog.update(&rust);
+        rust.posts.reserve(20);
+        let other = other.get_or_insert_with(find);
+        rust.posts[0].author.as_mut().unwrap().name = "Anna".into();
+        db.post.update(&rust.posts[0]);
+        assert_eq!((db.save_changes().unwrap(), other.id), (1, 31), "{is_first}, {lists_authors}");
+        assert_eq!(saved(&db).1, ["First in Rust by Anna"], "{is_first}, {lists_authors}");
+    }
+}
+
+/// A post is given alone, and gets its new row version. The blog that holds it is still the same, and not the
+/// one without posts that the program has found.
+#[test]
+fn a_new_row_version_makes_no_other_copy() {
+    for number in 0..8 {
+        let [is_first, has_visit, lists_posts] = [1, 2, 4].map(|bit| number & bit != 0);
+        let context = format!("{is_first}, {has_visit}, {lists_posts}");
+        let visits = Vec::from_iter(has_visit.then(|| Visit { page: "/".into(), ..Visit::default() }));
+        let db = open_with(&[Blog { visits, ..blog("Rust", vec![post("First")]) }]);
+        let find = || db.blog.find(11).execute().unwrap().unwrap();
+        let mut other = is_first.then(find);
+        let mut rust = load(&db, "Rust");
+        let other = other.get_or_insert_with(find);
+        rust.posts[0].title = "Changed".into();
+        let updated = db.post.update(&rust.posts[0]);
+        db.save_changes().unwrap();
+        rust.posts[0].version = updated.row_version().unwrap();
+        if lists_posts {
+            // The program may have put it into any blog.
+            db.post.to_list().unwrap();
+        }
+        // The visit is no new one.
+        rust.name = "Other".into();
+        assert_eq!((update_and_save(&db, &mut rust), other.id), (1, 11), "{context}");
+        assert_eq!(saved(&db).1, ["Changed in Other by -"], "{context}");
+    }
+}
+
+/// Another program has changed the titles and one row version, and added a post, before the later copy was loaded.
+/// The older one gets the same titles, and still has the old version. So it is not the later one, and lacks
+/// nothing.
+#[test]
+fn an_old_row_version_tells_which_copy_it_is() {
+    let titles: Vec<String> = (0..7).map(|number| format!("Post {number}")).collect();
+    let db = open_with(&[blog("Rust", titles.iter().map(|title| post(title)).collect())]);
+    let mut rust = load(&db, "Rust");
+    db.source().lock().execute_batch("UPDATE posts SET title = title || '!' WHERE id > 31; UPDATE posts SET version = 2 WHERE id = 31; INSERT INTO posts (blog_id, title, version) VALUES (11, 'New', 1)").unwrap();
+    let later = load(&db, "Rust");
+    rust.posts = rust.posts.iter().cloned().map(|post| Post { title: if post.id > 31 { post.title.clone() + "!" } else { post.title.clone() }, ..post }).collect();
     db.blog.update(&rust);
     db.save_changes().unwrap();
-    let mut moved = Box::new(rust);
-    moved.name = "Changed".into();
-    db.blog.update(&*moved);
-    db.save_changes().unwrap();
-    assert_eq!(saved(&db).0, ["Changed of Bob in -"]);
+    assert_eq!((later.posts.len(), db.post.count().execute().unwrap()), (8, 8));
+}
+
+/// The program changes the foreign key of a post in the list, while a query has returned another copy of the blog
+/// without its posts since. The post goes to the other blog all the same.
+#[test]
+fn a_foreign_key_counts_beside_another_copy() {
+    let db = open_with(&[blog("Rust", vec![post("First")]), blog("Zig", Vec::new())]);
+    let mut rust = load(&db, "Rust");
+    db.post.to_list().unwrap();
+    let other = db.blog.find(11).execute().unwrap().unwrap();
+    rust.posts[0].blog_id = 12;
+    assert_eq!((update_and_save(&db, &mut rust), other.posts.len()), (1, 0));
+    assert_eq!(saved(&db).1, ["First in Zig by -"]);
+}
+
+/// Another program has moved the post to the other blog, which is loaded then. The program puts the post of that
+/// into the first blog, in the place of its own one, which had the right foreign key.
+#[test]
+fn a_post_comes_in_the_place_of_its_older_copy() {
+    for is_reversed in [false, true] {
+        let db = open_with(&[blog("Rust", vec![post("First")]), blog("Zig", Vec::new())]);
+        let mut rust = load(&db, "Rust");
+        db.source().lock().execute_batch("UPDATE posts SET blog_id = 12, version = version + 1").unwrap();
+        let mut zig = load(&db, "Zig");
+        rust.posts[0] = zig.posts.remove(0);
+        db.blog.update_range(if is_reversed { [&zig, &rust] } else { [&rust, &zig] });
+        db.save_changes().unwrap();
+        assert_eq!(saved(&db).1, ["First in Rust by -"], "{is_reversed}");
+    }
+}
+
+/// The program has found one of the posts itself, and puts it into a blog that it has loaded without them. The
+/// other blog keeps its new post.
+#[test]
+fn what_came_alone_does_not_tell_which_one_it_is() {
+    let titles: Vec<String> = (0..8).map(|number| format!("Post {number}")).collect();
+    let db = open_with(&[blog("Rust", titles.iter().map(|title| post(title)).collect())]);
+    let mut rust = load(&db, "Rust");
+    rust.posts.push(post("New"));
+    db.blog.update(&rust);
+    let mut other = db.blog.find(11).execute().unwrap().unwrap();
+    other.posts.push(db.post.find(31).execute().unwrap().unwrap());
+    db.blog.update(&other);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!((rust.posts.len(), db.post.count().execute().unwrap()), (9, 9));
+}
+
+/// A post goes to another blog, and is given alone before that is saved, with something else in it. The owner
+/// of that blog has another copy of it, which holds nothing. That cannot have come to its place, and it is no
+/// more like a post with another author.
+#[test]
+fn an_entity_is_not_the_copy_that_holds_nothing() {
+    type Change = fn(&mut Post);
+    let changes: [(bool, Change, &str); 5] = [
+        (true, |post| post.author = Some(author("Bob")), "First in Rust by Bob"),
+        (false, |post| post.author = Some(author("Bob")), "First in Rust by Bob"),
+        (true, |post| (post.author, post.title) = (None, "Changed".into()), "Changed in Rust by Ann"),
+        (true, |post| (post.author, post.author_id) = (None, None), "First in Rust by -"),
+        (true, |post| (post.author, post.comments, post.title) = (None, Vec::new(), "Changed".into()), "Changed in Rust by Ann"),
+    ];
+    for (is_in_its_place, change, expected) in changes {
+        // Comments would tell which one it is, wherever it is.
+        let comments = if is_in_its_place { vec![comment("One"), comment("Two")] } else { Vec::new() };
+        let first = Post { author_id: Some(21), comments, ..post("First") };
+        let db = open_with(&[Blog { owner: Some(author("Ann")), ..blog("Rust", Vec::new()) }]);
+        db.blog.add(&blog("Zig", vec![first, post("Second")]));
+        db.save_changes().unwrap();
+        db.source().discard_changes();
+        let mut rust = query!(db.blog.include(|b| b.owner).then_include(|a| a.written).include(|b| b.posts).where_(|b| b.name == "Rust")).single().execute().unwrap();
+        assert_eq!(rust.owner.as_ref().unwrap().written.len(), 1);
+        let mut zig = load(&db, "Zig");
+        rust.posts.push(zig.posts.remove(0));
+        db.blog.update(&rust);
+        db.blog.update(&zig);
+        let mut first = if is_in_its_place { Post::default() } else { rust.posts.remove(0) };
+        let post = if is_in_its_place { &mut rust.posts[0] } else { &mut first };
+        change(post);
+        db.post.update(post);
+        db.save_changes().unwrap();
+        assert_eq!(saved(&db).1, [expected, "Second in Zig by -"], "{is_in_its_place}");
+    }
 }
 
 /// An author from elsewhere becomes the owner of the blog, and another copy of it the author of a post. One
@@ -1805,6 +2012,17 @@ fn a_deleted_entity_stays_deleted() {
         db.save_changes().unwrap();
         let read = stored(&db, "Changed");
         assert_eq!((read.posts.len(), read.posts[0].tags.len(), read.posts[0].comments.len()), (1, 1, 1));
+    }
+    // The same for one that the context has added.
+    blog.posts[0].tags = vec![PostTag { tag_name: "rust".into(), rank: 3, ..PostTag::default() }];
+    let updated = db.blog.update(&blog);
+    db.save_changes().unwrap();
+    updated.assign_key(&mut blog);
+    db.post_tag.remove(&blog.posts[0].tags[0]);
+    for _ in 0..3 {
+        db.save_changes().unwrap();
+        db.blog.update(&blog);
+        assert!(!db.source().has_changes());
     }
     // It has no row that a change could be written to.
     blog.posts[1].title = "Changed".into();
@@ -2551,6 +2769,8 @@ struct Editor {
     random: Random,
     names: usize,
     known: Vec<Author>,
+    /// Whether it takes entities with a row out of the lists.
+    deletes: bool,
 }
 
 impl Editor {
@@ -2584,6 +2804,16 @@ impl Editor {
         Comment { text: self.name("comment"), writer: author(&self.name("author")), ..Comment::default() }
     }
 
+    /// Takes one out of `list`, or all of them. `is_new` tells which ones have no row.
+    fn take_out<T>(&mut self, list: &mut Vec<T>, is_new: fn(&T) -> bool) {
+        let position = self.random.below(list.len().max(1));
+        if self.one_in(6) && list.get(position).is_some_and(|entity| self.deletes || is_new(entity)) {
+            list.remove(position);
+        } else if self.one_in(20) && (self.deletes || list.iter().all(is_new)) {
+            list.clear();
+        }
+    }
+
     fn post(&mut self, post: &mut Post) {
         if self.one_in(3) {
             post.title = self.name("post");
@@ -2600,14 +2830,13 @@ impl Editor {
         if self.one_in(3) {
             post.comments.push(self.comment());
         }
-        if self.one_in(4) {
-            post.comments.pop_if(|comment| comment.id == 0);
-        }
+        self.take_out(&mut post.comments, |comment| comment.id == 0);
         for tag in &mut post.tags {
             if self.one_in(4) {
                 tag.rank += 1;
             }
         }
+        self.take_out(&mut post.tags, |tag| tag.post_id == 0);
         let name = ["a", "b", "c", "d"][self.random.below(4)];
         if self.one_in(3) && post.tags.iter().all(|tag| tag.tag_name != name && tag.tag.as_ref().is_none_or(|tag| tag.name != name)) {
             post.tags.push(PostTag { rank: 1, tag: Some(tag(name)), ..PostTag::default() });
@@ -2623,6 +2852,8 @@ impl Editor {
         let text = self.name("header");
         if self.one_in(3) {
             blog.header.get_or_insert_default().text = text;
+        } else if self.one_in(6) && self.deletes {
+            blog.header = Some(Header { text, ..Header::default() });
         }
         if self.one_in(4) {
             blog.visits.push(Visit { page: format!("{}", self.random.below(2)), ..Visit::default() });
@@ -2637,11 +2868,7 @@ impl Editor {
             self.post(&mut new);
             blog.posts.push(new);
         }
-        if self.one_in(5)
-            && let Some(position) = blog.posts.iter().position(|post| post.id == 0)
-        {
-            blog.posts.remove(position);
-        }
+        self.take_out(&mut blog.posts, |post| post.id == 0);
         if self.one_in(6) {
             blog.posts.reverse();
         }
@@ -2672,7 +2899,7 @@ fn random_changes_of_a_graph_are_saved() {
         db.save_changes().unwrap();
         let known = query!(db.author.where_(|a| a.name == "Ann" || a.name == "Bob" || a.name == "Cyd")).to_list().unwrap();
         assert_eq!(known.len(), 3);
-        let mut editor = Editor { random, names: 0, known };
+        let mut editor = Editor { random, names: 0, known, deletes: true };
         let mut blogs = ["Rust", "Zig"].map(|name| load(&db, name));
         for round in 0..6 {
             let context = format!("seed {seed}, round {round}");
@@ -2729,6 +2956,8 @@ fn random_changes_of_a_graph_are_saved() {
             if editor.one_in(4) {
                 db.source().discard_changes();
                 blogs = blogs.map(|blog| load(&db, &blog.name));
+                // One that no post has any more is no new one when it comes back.
+                db.tag.to_list().unwrap();
             }
         }
     }
@@ -2872,7 +3101,8 @@ fn random_changes_of_three_copies_are_saved() {
 }
 
 /// What an update writes does not depend on another copy of the graph that the context knows. Others have
-/// changed the rows between the two queries, and the program goes on with the older or the later copy.
+/// changed the rows between the two queries, and the program goes on with the older or the later copy. It takes
+/// nothing out, as a copy without one of its posts may be just as another one was.
 #[test]
 fn random_changes_do_not_depend_on_other_copies() {
     for seed in 1..=150u64 {
@@ -2881,7 +3111,7 @@ fn random_changes_do_not_depend_on_other_copies() {
             db.author.add_range(&["Ann", "Bob", "Cyd"].map(author));
             db.save_changes().unwrap();
             let known = query!(db.author.where_(|a| a.name == "Ann" || a.name == "Bob" || a.name == "Cyd")).to_list().unwrap();
-            let mut editor = Editor { random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)), names: 0, known };
+            let mut editor = Editor { random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)), names: 0, known, deletes: false };
             let is_older = editor.one_in(2);
             let older = (is_older || knows_other).then(|| load(&db, "Rust"));
             for number in 0..1 + editor.random.below(4) {

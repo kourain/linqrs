@@ -247,10 +247,11 @@ added.assign_key(&mut blog);       // every id and every foreign key
 
 ```rust
 let mut blog = query!(db.blog.include(|b| b.posts)).first().execute_async().await?;
+blog.posts.remove(1);
 blog.posts[0].title = "Changed".into();
 blog.posts.push(Post { id: 0, title: "New".into(), stars: 0, blog_id: 0, author_id: None, author: None });
 
-let updated = db.blog.update(&blog);    // one post changes, one is new
+let updated = db.blog.update(&blog);    // one post changes, one is new, and one is deleted
 db.save_changes_async().await?;
 updated.assign_key(&mut blog);          // the id and the blog_id of the new post
 ```
@@ -262,9 +263,13 @@ updated.assign_key(&mut blog);          // the id and the blog_id of the new pos
 | `post.Author = author` or `post.AuthorId = 2` | `post.author = Some(author)` or `post.author_id = Some(2)` | The one that has changed counts. When both have, the author does. In Entity Framework, that depends on whether it tracks the other author. |
 | `author.Name = "Ann"`, then `post.Author = author` | Also `db.author.update(&author)` | An author from elsewhere only gives its key, since an old copy, or one with nothing but the key, must not overwrite the row. |
 | `post.Author = null` | `post.author = None; post.author_id = None` | A `None` may only not have been loaded, so it changes nothing by itself. |
-| `blog.Posts.Remove(post)` | `db.post.remove(&post)` | Entity Framework deletes the post. An empty `Vec` may only not have been loaded. |
+| `blog.Posts.Remove(post)`, `blog.Posts.Clear()` | `blog.posts.remove(0)`, `blog.posts.clear()`, then `db.blog.update(&blog)` | The same: the post is deleted, or its foreign key becomes `NULL` when it is an `Option`. |
+| `blog.Posts = new List<Post>()` | `blog.posts.clear()` | `Vec::new()` deletes nothing, as the posts may only not have been loaded. A `Vec` without memory looks the same then. |
+| `db.Posts.Where(p => p.BlogId == 1).Load()`, which fills `blog.Posts` | `include(|b| b.posts)` for the blog | Only a list that a query loaded, or that was added with its blog, tells what you have taken out. One that you fill yourself only adds. |
+| `blog.Posts.Remove(post)` for a required key with `DeleteBehavior.Restrict` | The same on `blog.posts` | Entity Framework throws an `InvalidOperationException`, and `save_changes` returns `QueryError::Severed`. |
+| `author.Posts.Remove(post)`, then `post.AuthorId` is `null` | `post.author_id = None` for what you have of the post | The row gets the `NULL`. The context cannot reach your `post`, and its old key counts when you pass it to `update`. |
 | `db.Blogs.Update(blog)` for a graph that is not tracked, such as one from a client | `db.blog.update(&blog)` | The same for the blog and its posts: those with a key are updated, the others added. An author only gives its key. |
-| One instance for each row | A graph has copies | Each is compared with what it was, so an old copy takes nothing back that another one has saved, and takes out no new entity of another one. The context knows the copies by what is in them, and by where they are in memory. A row version makes that certain, and `discard_changes` forgets old ones. |
+| One instance for each row | A graph has copies | Each is compared with what it was, so an old copy takes nothing back that another one has saved, and takes out no entity of another one. The context knows the copies by the lists that a query has returned, by what is in them, and by where they are in memory. When it cannot tell which one it is given, it deletes nothing. A row version makes that certain, and `discard_changes` forgets old ones. |
 | One instance for each new entity | `update` again before the save: the context finds out which new post each one is | They have no keys yet. What is in them and their order in the list tell, so that as little as possible has changed. |
 | New keys appear in the entities | `updated.assign_key(&mut blog)` before the next `update` | Without its key, a saved post looks new. The next save says so with `QueryError::KeyNotAssigned`, and adds nothing twice. |
 
@@ -375,6 +380,7 @@ Values are stored as Entity Framework stores them on SQLite, so an ASP.NET Core 
 | A value that the property cannot hold, such as `NULL` in an `int` | `Conversion`, with the column, the type and the value |
 | A temporary key that cannot be replaced | `TemporaryKey` |
 | None, as the keys appear in the entities | `KeyNotAssigned`: call `assign_key` after a save, before you pass new entities to `update` again |
+| `InvalidOperationException` for a relationship that has been severed | `Severed`: put the entity into another list, or `remove` it |
 | `ExecuteUpdate` that sets nothing | `NothingToUpdate` |
 | A migration that fails | `Migration`, with its id and the cause |
 | `SqliteException`, `DbUpdateException` | `Database`, with the error of the driver |
@@ -386,7 +392,6 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Entity Framework | Instead |
 | --- | --- |
 | Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
-| `SaveChanges` that deletes a post taken out of `blog.Posts` | `db.post.remove(&post)`. |
 | Many-to-many relations without an entity for the table between | An entity for that table, then `include` and `then_include`. |
 | Lazy loading, `Entry(blog).Collection(b => b.Posts).Load()` | `include`, or a query on the other table. |
 | Migrations generated from the model, `dotnet ef` | SQL by hand. `TableSchema::of::<Post>()` shows the SQL of a table and its indexes. |

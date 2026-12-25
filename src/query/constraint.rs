@@ -180,6 +180,9 @@ impl ForeignKey {
 /// Entity Framework has more of them, for what a context does with the entities it tracks, such as
 /// `ClientSetNull`, its default when the foreign key can be `NULL`. In the database they are all
 /// `NoAction`. Here a context does not change the entities that it tracks.
+///
+/// As in Entity Framework, it also says what becomes of an entity that `update` finds missing in a list
+/// and whose foreign key cannot be `NULL`: `Cascade` deletes it, and with the others the save fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteBehavior {
     /// Deletes them too. The default of a foreign key without an `Option`.
