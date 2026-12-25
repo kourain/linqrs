@@ -8,14 +8,16 @@
 //! when the last call queued it at this place.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+
 use std::sync::Arc;
 
 use super::change::{Lineage, is_written, next_number};
 use super::copies::{Before, Graphs};
 use super::entity::assert_key;
+use super::matching::closest_pairs;
 use super::navigation::{Link, RelatedVisitor};
-use super::snapshot::{ByKey, ByValues, Distance, EntityType, Generated, Given, Key, KeySlot, Related, Slot, Snapshot, next_copy, next_time};
+use super::snapshot::{ByKey, ByValues, Distance, EntityType, Generated, Given, Key, KeySlot, Related, Snapshot, address_of, next_copy, next_time};
 use super::tracker::{RowId, Standing, Tracker, is_unnumbered};
 use super::value::{ValueKey, is_empty, is_same};
 use super::{Added, Change, EntityValues, Updated, Value};
@@ -72,7 +74,7 @@ impl Tracker {
             return Added::new(key, queued, values.map(|values| Arc::new(Snapshot::queued::<E>(values, keys))));
         }
         let row = RowId::of::<E>(&given.values).filter(|_| !is_unnumbered::<E>(&given.values));
-        let mut pass = Pass::new(self, row);
+        let mut pass = Pass::new(self, entity, row);
         pass.again.extend(replaced);
         let inserted = pass.insert(entity, given, replaced, false, None);
         pass.finish();
@@ -88,15 +90,15 @@ impl Tracker {
         // One without its key has no row, which the save finds out.
         let is_alone = is_unnumbered::<E>(&given.values) || (self.graphs.is_empty() && !holds_others(entity));
         if is_alone || !has_navigations(entity) {
-            self.graphs.closest_alone(entity, &mut given);
+            self.closest_alone(entity, &mut given);
             let Given { values, keys, .. } = given;
             let snapshot = (!keys.is_empty()).then(|| Arc::new(Snapshot::queued::<E>(values.clone().into(), keys)));
             return Updated::new(self.update_to::<E>(values, None, Lineage::default()), snapshot);
         }
         complete_key(self, entity, &mut given, None);
-        let before = self.graphs.closest_alone(entity, &mut given);
+        let before = self.closest_alone(entity, &mut given);
         let row = RowId::of::<E>(&given.values).expect("the entity has a key");
-        let mut pass = Pass::new(self, Some(row.clone()));
+        let mut pass = Pass::new(self, entity, Some(row.clone()));
         let (version, snapshot) = pass.update(entity, given, &row, before, None, false);
         pass.finish();
         Updated::new(version, Some(snapshot))
@@ -128,7 +130,7 @@ impl Tracker {
 }
 
 /// How the entities that wait to be added find the one that holds them.
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Copy)]
 enum Place<'a> {
     /// It is new itself, and its insert has this number.
     New(u64),
@@ -150,26 +152,6 @@ struct Stop<'a> {
     is_from_elsewhere: bool,
 }
 
-impl Stop<'_> {
-    /// The stops from this one back to the entity that the call was given.
-    fn back(&self) -> impl Iterator<Item = &Stop<'_>> {
-        std::iter::successors(Some(self), |stop| stop.step.map(|step| step.holder))
-    }
-
-    /// What stands for the way that leads here, from each of these stops on. A graph can hold more than one
-    /// copy of an entity with a row, and each has its own way.
-    fn ways(&self) -> Vec<u64> {
-        let mut hasher = DefaultHasher::new();
-        let mut ways = Vec::new();
-        for stop in self.back() {
-            stop.place.hash(&mut hasher);
-            ways.push(hasher.finish());
-            stop.step.map(|step| step.navigation).hash(&mut hasher);
-        }
-        ways
-    }
-}
-
 /// The way from one entity, the holder, over a navigation to the next one.
 struct Step<'a> {
     holder: &'a Stop<'a>,
@@ -185,6 +167,32 @@ impl Step<'_> {
     fn is_back<T: EntityValues>(&self, link: Link) -> bool {
         let is_same_key = (link.entity, link.related) == (self.link.related, self.link.entity) && link.on_dependent != self.link.on_dependent;
         link.single && is_same_key && T::TABLE == self.holder.table
+    }
+
+    /// Whether the entity of `snapshot` referred to the holder, in whose list it was.
+    fn is_holder_of(&self, snapshot: &Snapshot) -> bool {
+        *snapshot.holder_key == *self.link.related
+    }
+
+    /// Whether `entity`, in the list of the holder, says that it refers to another one: with its foreign
+    /// key, or with the navigation on its side.
+    fn is_moved<T: EntityValues>(&self, entity: &T, given: &Given) -> bool {
+        struct Back<'a>(&'a Step<'a>, Principal<'a>, bool);
+
+        impl RelatedVisitor for Back<'_> {
+            fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, link: Link, entities: impl Iterator<Item = &'e T>) {
+                let Back(step, holder, is_other) = self;
+                *is_other |= step.is_back::<T>(link) && entities.map(EntityValues::values).any(|values| !holder.has_key(&values));
+            }
+        }
+
+        let Some(holder) = self.principal else {
+            return false;
+        };
+        let is_other_key = |(&column, &position): (&usize, &usize)| !is_empty(given.own(column)) && !is_same(given.own(column), &holder.values[position]);
+        let mut back = Back(self, holder, self.link.related.iter().zip(holder.entity.key).any(is_other_key));
+        entity.visit_related(&mut back);
+        back.2
     }
 }
 
@@ -267,6 +275,9 @@ struct Held {
     is_written: bool,
     /// What the last call was given of a new one at the same place.
     last: Option<Arc<Snapshot>>,
+    /// Whether the entity that holds it is the copy that brought it, so that it may have changed since. One
+    /// that another copy has brought is only found as it is.
+    can_change: bool,
 }
 
 impl Held {
@@ -278,6 +289,7 @@ impl Held {
             moved: if change.is_insert() { None } else { change.queued_row().cloned() },
             is_written,
             last: None,
+            can_change: false,
         })
     }
 
@@ -298,7 +310,7 @@ fn others_than_keys<'a, T: EntityValues>(value: impl Fn(usize) -> &'a Value) -> 
 }
 
 /// How many pairs of new entities and those in the queue are compared to find out which is which.
-const MOST_PAIRS: usize = 4096;
+const MOST_PAIRS: usize = 1024;
 
 /// How many entities are remembered that a list held at some time.
 const MOST_EARLIER: usize = 1000;
@@ -325,6 +337,8 @@ struct Pass<'t> {
     tracker: &'t mut Tracker,
     /// The row of the entity that the call was given, when that has a key.
     row: Option<RowId>,
+    /// Where that is in memory.
+    root: Range<usize>,
     /// The first number of an entity that this call adds.
     first: u64,
     /// The number of changes that this call has found.
@@ -352,13 +366,14 @@ struct Inserted {
 }
 
 impl<'t> Pass<'t> {
-    fn new(tracker: &'t mut Tracker, row: Option<RowId>) -> Self {
+    fn new<E>(tracker: &'t mut Tracker, entity: &E, row: Option<RowId>) -> Self {
         tracker.graphs.forget_missing_key(&row);
         // Its snapshots are later than all others.
         next_time();
         Pass {
             tracker,
             row,
+            root: address_of(entity)..address_of(entity) + size_of::<E>(),
             first: next_number(),
             changes: 0,
             held: HashMap::new(),
@@ -395,7 +410,7 @@ impl<'t> Pass<'t> {
         self.changes += 1;
         // What the last call was given.
         let row = again.and_then(|_| RowId::of::<E>(&given.values));
-        let before = row.and_then(|row| self.tracker.graphs.closest(&row, entity));
+        let before = row.and_then(|row| self.tracker.closest(&row, entity, if step.is_none() { address_of(entity) } else { 0 }));
         let mut related = Vec::new();
         entity.visit_related(&mut Principals {
             pass: self,
@@ -447,16 +462,19 @@ impl<'t> Pass<'t> {
             before: before.as_ref(),
             related: &mut related,
         });
-        self.leave(&stop);
+        self.leave(&stop, before.as_ref());
         let snapshot = Snapshot {
             holder_key,
             copy: before.as_ref().map_or_else(next_copy, Before::copy),
-            number: if row.is_none() { number } else { 0 },
+            number,
+            address: self.address(entity, step.is_none()),
+            is_alone: step.is_none(),
             related,
             ..Snapshot::queued::<E>(values, keys)
         };
         let snapshot = Arc::new(snapshot.with_principals_of(before.as_ref().map(|before| &*before.snapshot)));
-        if !snapshot.related.is_empty() {
+        // One that holds no others takes the place of what it was when it did.
+        if !snapshot.related.is_empty() || before.is_some() {
             self.seen.extend(row.map(|row| (row, Arc::clone(&snapshot), before.map(|before| before.snapshot))));
         }
         Inserted { key, queued, snapshot }
@@ -517,12 +535,14 @@ impl<'t> Pass<'t> {
             before: before.as_ref(),
             related: &mut related,
         });
-        self.leave(&stop);
+        self.leave(&stop, before.as_ref());
         let earlier = before.as_ref().filter(|before| before.reset.is_none()).and_then(|before| before.snapshot.version.clone());
         let snapshot = Snapshot {
             holder_key,
             version: version.clone().or(earlier),
             copy: before.as_ref().map_or_else(next_copy, Before::copy),
+            address: self.address(entity, step.is_none()),
+            is_alone: step.is_none(),
             related,
             ..Snapshot::queued::<E>(values, keys)
         };
@@ -603,7 +623,7 @@ impl<'t> Pass<'t> {
         // One that moved to a new holder before is still there.
         let moved = self.held(step.holder.place).iter().find(|held| held.moved.as_ref() == Some(&row)).map(|held| held.lineage.number);
         self.again.extend(moved);
-        let before = here.flatten().or_else(|| self.tracker.graphs.closest(&row, entity));
+        let before = here.flatten().or_else(|| self.tracker.closest(&row, entity, 0));
         self.update(entity, given, &row, before, Some(step), is_linked).1
     }
 
@@ -612,7 +632,13 @@ impl<'t> Pass<'t> {
     fn each<'e, T: EntityValues + 'e>(&mut self, step: &Step<'_>, before: Option<&Before>, entities: impl Iterator<Item = &'e T>, mut visit: impl FnMut(&mut Self, &'e T, Given, Found)) -> Vec<Related> {
         let mut candidates = Candidates::of(before, step.navigation);
         // One without a key that waits in the queue is found there.
-        candidates.held.related.retain(|Related { snapshot, .. }| snapshot.number == 0 || self.tracker.graphs.is_written(snapshot.number));
+        candidates.held.related.retain(|Related { snapshot, .. }| {
+            let is_waiting = T::KEY.is_empty() && snapshot.number != 0 && !self.tracker.graphs.is_written(snapshot.number);
+            if is_waiting {
+                candidates.waiting.insert(snapshot.number, snapshot);
+            }
+            !is_waiting
+        });
         let is_old_copy = step.holder.is_from_elsewhere && !candidates.held.related.is_empty();
         if !is_old_copy && self.held(step.holder.place).is_empty() {
             for entity in entities {
@@ -667,7 +693,7 @@ impl<'t> Pass<'t> {
             principal.refer(step.link.related, &mut given);
         }
         let found = if complete_key(self.tracker, entity, &mut given, Some(step)) {
-            candidates.find(entity, &given, &self.tracker.graphs)
+            candidates.find(entity, &given, &self.tracker.graphs, self.address(entity, false))
         } else {
             match candidates.unassigned(&given).filter(|saved| self.is_saved(saved)) {
                 Some(saved) => Found::Saved(Arc::clone(saved)),
@@ -677,60 +703,26 @@ impl<'t> Pass<'t> {
         (given, found)
     }
 
-    /// Finds the new ones among `items`, the entities of the navigation of `step`, in the queue: first
-    /// those with the same values, and then those that have changed or taken the places of others.
+    /// Finds the new ones among `items`, the entities of the navigation of `step`, in the queue.
     fn find_held<T: EntityValues>(&mut self, step: &Step<'_>, items: &mut [(&T, Given, Found)], candidates: &mut Candidates<'_>) {
-        let held = self.held(step.holder.place).iter().filter(|held| held.lineage.navigation == Some(step.navigation) && held.moved.is_none());
-        let mut held: Vec<Option<Held>> = held.cloned().map(Some).collect();
         // Those that the program has given their temporary keys are found by these.
         let keys: HashSet<i64> = items.iter().filter_map(|(_, given, _)| given.generated_at(*T::GENERATED.first()?)).map(|generated| generated.temporary).collect();
+        let is_unknown = |held: &&Held| held.generated.as_ref().is_none_or(|generated| !keys.contains(&generated.temporary));
+        let held = self.held(step.holder.place).iter().filter(|held| held.lineage.navigation == Some(step.navigation) && held.moved.is_none());
+        let mut held: Vec<Held> = held.filter(is_unknown).cloned().collect();
+        let mut last = std::mem::take(&mut candidates.waiting);
+        last.extend(candidates.held.related.iter().map(|related| (related.snapshot.number, &related.snapshot)));
         for held in &mut held {
-            held.take_if(|held| held.generated.as_ref().is_some_and(|generated| keys.contains(&generated.temporary)));
+            held.last = last.get(&held.lineage.number).map(|last| Arc::clone(last));
+            held.can_change = held.last.is_some() && held.generated.is_some() && !self.is_given(held.lineage.number);
         }
-        let snapshots = candidates.held.related.iter().map(|related| &related.snapshot);
-        let last: HashMap<*const Slot, &Arc<Snapshot>> = snapshots.filter_map(|snapshot| Some((Arc::as_ptr(&snapshot.generated_key()?.slot), snapshot))).collect();
-        for held in held.iter_mut().flatten() {
-            held.last = held.generated.as_ref().and_then(|generated| last.get(&Arc::as_ptr(&generated.slot))).map(|last| Arc::clone(last));
-        }
+
         let is_missing = |found: &Found| matches!(found, Found::New) || (T::KEY.is_empty() && matches!(found, Found::Elsewhere));
-        let mut next = 0;
-        let mut by_values: Option<ByValues> = None;
-        for (_, given, found) in items.iter_mut().filter(|(.., found)| is_missing(found)) {
-            // A list mostly keeps its order.
-            let is_like = |held: &Held| held.last.as_ref().map_or_else(|| held.own_values::<T>() == without_keys::<T>(given), |last| last.is_like(given));
-            let position = if held.get(next).is_some_and(|held| held.as_ref().is_some_and(is_like)) {
-                Some(next)
-            } else {
-                let values = |held: &Held| held.last.as_ref().map_or_else(|| held.own_values::<T>(), |last| last.own_values());
-                let by_values = by_values.get_or_insert_with(|| held.iter().enumerate().filter_map(|(position, held)| Some((values(held.as_ref()?), position))).collect());
-                let is_left = |position: usize| held[position].is_some();
-                by_values.take(&given.own_values(), is_left).or_else(|| by_values.take(&without_keys::<T>(given), is_left))
-            };
-            if let Some(position) = position {
-                *found = held[position].take().map_or(Found::New, Found::Waiting);
-                next = position + 1;
-            }
-        }
-        let is_replaced = |held: &Held| held.generated.is_some() && !self.is_given(held.lineage.number) && self.is_same_copy(step.holder, held);
-        let mut rest: Vec<Option<Held>> = held.into_iter().flatten().filter(is_replaced).map(Some).collect();
-        let new: Vec<usize> = (0..items.len()).filter(|&position| matches!(items[position].2, Found::New)).collect();
-        // Each is the one that it is most like, and of those that are alike, the first one. Of many, only
-        // their order tells.
-        let mut pairs: Vec<((usize, usize), usize, usize)> = if rest.len() * new.len() > MOST_PAIRS {
-            (0..rest.len()).zip(new).map(|(held, item)| ((0, 0), held, item)).collect()
-        } else {
-            let distance = |held: &Option<Held>, item: usize| {
-                let Distance { changed, new, gone } = held.as_ref().and_then(|held| held.last.as_ref()).map_or_else(Distance::default, |last| last.distance(items[item].0));
-                (changed + gone, new)
-            };
-            let pairs = rest.iter().enumerate().flat_map(|(position, held)| new.iter().map(move |&item| (position, held, item)));
-            pairs.map(|(position, held, item)| (distance(held, item), position, item)).collect()
-        };
-        pairs.sort_unstable();
-        for (_, held, item) in pairs {
-            if matches!(items[item].2, Found::New)
-                && let Some(held) = rest[held].take()
-            {
+        let new: Vec<usize> = (0..items.len()).filter(|&item| is_missing(&items[item].2)).collect();
+        let which = which_waits(step, &new.iter().map(|&item| (items[item].0, &items[item].1)).collect::<Vec<_>>(), &held);
+        let mut held: Vec<Option<Held>> = held.into_iter().map(Some).collect();
+        for (item, position) in new.into_iter().zip(which) {
+            if let Some(held) = position.and_then(|position| held[position].take()) {
                 items[item].2 = Found::Waiting(held);
             }
         }
@@ -745,7 +737,7 @@ impl<'t> Pass<'t> {
             {
                 self.again.insert(lineage.number);
                 given.take_key(T::GENERATED[0], generated.clone());
-                *found = candidates.find(*entity, given, &self.tracker.graphs);
+                *found = candidates.find(*entity, given, &self.tracker.graphs, self.address(*entity, false));
             }
         }
     }
@@ -763,29 +755,25 @@ impl<'t> Pass<'t> {
         self.held.get(&number).map_or(&[], Vec::as_slice)
     }
 
-    /// Records what the entity at `stop` held before, once this call has gone through its navigations.
-    fn leave(&mut self, stop: &Stop<'_>) {
+    /// Records the entities in the queue that the one at `stop` held before, once this call has gone through
+    /// its navigations. Of one with a row, the program can have more copies than one, which need not hold the
+    /// same: `before` is what this one was.
+    fn leave(&mut self, stop: &Stop<'_>, before: Option<&Before>) {
         let first = self.first;
         let held = self.held(stop.place).iter().filter(|held| !held.is_written && held.lineage.number < first);
-        let held: Vec<Held> = held.cloned().collect();
-        let left: Vec<u64> = held.iter().filter(|held| self.is_same_copy(stop, held)).map(|held| held.lineage.number).collect();
-        self.before.extend(left);
+        let mut held: HashSet<u64> = held.map(|held| held.lineage.number).collect();
+        if !held.is_empty() && matches!(stop.place, Place::Row(_)) {
+            let known: HashSet<u64> = before.into_iter().flat_map(|before| &before.snapshot.related).map(|related| related.snapshot.number).collect();
+            held.retain(|number| known.contains(number));
+        }
+        self.before.extend(held);
     }
 
-    /// Whether the entity at `stop` is the copy that brought `held` into the queue: the one that the call
-    /// was given, or the one at the same place of its graph. The program can have others of an entity with a
-    /// row, which need not hold the same.
-    fn is_same_copy(&self, stop: &Stop<'_>, held: &Held) -> bool {
-        if matches!(stop.place, Place::New(_)) {
-            return true;
-        }
-        // Once a query has returned the entity again, the call may have been given that one.
-        if self.row.as_ref().is_some_and(|row| self.tracker.graphs.is_loaded(row)) {
-            return false;
-        }
-        // This call may have been given an entity of the graph of that one. When it is the other way around,
-        // the entity may be another copy.
-        stop.step.is_none() || stop.ways().last().is_some_and(|way| self.tracker.graphs.has_way(held.lineage.number, *way))
+    /// Where `entity` is in memory. `0` when it is a part of the one that the call was given, as the one in an
+    /// `Option` is: then another graph in the same variable has another one there.
+    fn address<T>(&self, entity: &T, is_root: bool) -> usize {
+        let address = address_of(entity);
+        if is_root || !self.root.contains(&address) { address } else { 0 }
     }
 
     /// Whether this call was given the entity with this number already.
@@ -803,19 +791,80 @@ impl<'t> Pass<'t> {
         let Some(step) = step else {
             return Lineage { number, ..Lineage::default() };
         };
-        if let Place::Row(_) = step.holder.place {
-            let rows = step.holder.back().filter_map(|stop| match stop.place {
-                Place::Row(row) => Some(row),
-                Place::New(_) => None,
-            });
-            self.tracker.graphs.add_way(number, step.holder.ways(), rows);
-        }
         Lineage {
             number,
             holder: self.tracker.number_for(step.holder.place),
             navigation: Some(step.navigation),
         }
     }
+}
+
+/// Finds out which of `held`, the entities that wait in the queue for the navigation of `step`, each of the
+/// `new` ones there is, and returns their positions. They have no keys, so only what is in them and their
+/// order tell: as little as possible has changed since the last call.
+fn which_waits<T: EntityValues>(step: &Step<'_>, new: &[(&T, &Given)], held: &[Held]) -> Vec<Option<usize>> {
+    let is_moved: Vec<bool> = new.iter().map(|(entity, given)| step.is_moved(*entity, given)).collect();
+    let is_unchanged = |position: usize, place: usize| {
+        let (held, (entity, given)) = (&held[position], new[place]);
+        let Some(last) = &held.last else {
+            return held.own_values::<T>() == without_keys::<T>(given);
+        };
+        // That one refers to another entity than its holder, its values may not tell. One without a key keeps
+        // its insert, unless it refers to others by now. Once a save writes that, nothing can change it.
+        let is_told = !is_moved[place] && step.is_holder_of(last) && (!T::KEY.is_empty() || held.is_written);
+        last.is_unchanged(given) && (is_told || last.distance(entity) == Distance::default())
+    };
+    // Most are as they were, from the start of the list on. They are too from its end back, unless there are
+    // more by now: those at the end are the new ones then.
+    let mut which: Vec<Option<usize>> = vec![None; new.len()];
+    let start = (0..held.len().min(new.len())).take_while(|&place| is_unchanged(place, place)).count();
+    (0..start).for_each(|place| which[place] = Some(place));
+    if new.len() <= held.len() {
+        let more = held.len() - new.len();
+        let end = (start..new.len()).rev().take_while(|&place| is_unchanged(place + more, place)).count();
+        (new.len() - end..new.len()).for_each(|place| which[place] = Some(place + more));
+    }
+
+    let left = |which: &[Option<usize>]| {
+        let is_found: HashSet<usize> = which.iter().flatten().copied().collect();
+        let waiting: Vec<usize> = (0..held.len()).filter(|position| !is_found.contains(position)).collect();
+        (waiting, (0..which.len()).filter(|&place| which[place].is_none()).collect::<Vec<usize>>())
+    };
+    let (mut waiting, mut others) = left(&which);
+    if waiting.len() * others.len() > MOST_PAIRS {
+        // Of many, those come first that are only somewhere else.
+        let values = |held: &Held| held.last.as_ref().map_or_else(|| held.own_values::<T>(), |last| last.own_values());
+        let mut by_values: ByValues = waiting.iter().map(|&position| (values(&held[position]), position)).collect();
+        for place in others {
+            let (given, is_it) = (new[place].1, |position: usize| is_unchanged(position, place));
+            which[place] = by_values.take(&given.own_values(), is_it).or_else(|| by_values.take(&without_keys::<T>(given), is_it));
+        }
+        (waiting, others) = left(&which);
+    }
+    if waiting.len() * others.len() > MOST_PAIRS {
+        // Only their order is left to tell.
+        waiting.retain(|&position| held[position].can_change);
+        others.into_iter().zip(waiting).for_each(|(place, position)| which[place] = Some(position));
+        return which;
+    }
+
+    let holder_key: &[usize] = step.principal.map_or(&[], |_| step.link.related);
+    let cost = |one: usize, other: usize| {
+        let (position, place) = (waiting[one], others[other]);
+        if !held[position].can_change && !is_unchanged(position, place) {
+            return None;
+        }
+        let distance = held[position].last.as_ref().map_or_else(Distance::default, |last| last.distance_in(holder_key, new[place].0));
+        // What it says of its holder tells less than its values do. A new one refers to its holder, so that one
+        // says something else is as odd when it is new.
+        let moved = i64::from(distance.has_moved) - i64::from(is_moved[place]);
+        let places = position.abs_diff(place) as i64;
+        Some([(distance.changes() + distance.gone) as i64, moved, places * places])
+    };
+    for (one, other) in closest_pairs(waiting.len(), others.len(), cost) {
+        which[others[other]] = Some(waiting[one]);
+    }
+    which
 }
 
 /// The snapshot of an entity that this call does not go through.
@@ -826,6 +875,8 @@ fn only<E: EntityValues>(given: Given) -> Arc<Snapshot> {
 /// The entities that a navigation held when the context last saw it.
 struct Candidates<'a> {
     held: ByKey<'a>,
+    /// Those without a key that wait in the queue, by their numbers there.
+    waiting: HashMap<u64, &'a Arc<Snapshot>>,
     /// The positions of those that were found.
     found: HashSet<usize>,
     /// Those that a save has added, and whose key no entity has yet.
@@ -841,6 +892,7 @@ impl<'a> Candidates<'a> {
         let related = before.into_iter().flat_map(|before| &before.snapshot.related);
         Candidates {
             held: ByKey::new(related.filter(|related| related.navigation == navigation).collect()),
+            waiting: HashMap::new(),
             found: HashSet::new(),
             unassigned: None,
             ignored: None,
@@ -849,7 +901,7 @@ impl<'a> Candidates<'a> {
     }
 
     /// Finds `entity`, which has the values `given`, by its key when it has one.
-    fn find<T: EntityValues>(&mut self, entity: &T, given: &Given, graphs: &Graphs) -> Found {
+    fn find<T: EntityValues>(&mut self, entity: &T, given: &Given, graphs: &Graphs, address: usize) -> Found {
         if T::KEY.is_empty() {
             // Another one with the same values is another entity.
             let next = self.held.find(&given.values).filter(|&next| !self.found.contains(&next) && self.held.related[next].snapshot.is_like(given));
@@ -860,7 +912,7 @@ impl<'a> Candidates<'a> {
             return Found::Elsewhere;
         };
         self.found.insert(position);
-        Found::Here(RowId::of::<T>(&given.values).and_then(|row| graphs.closest_here(self.held.related[position], &row, entity)))
+        Found::Here(RowId::of::<T>(&given.values).and_then(|row| graphs.closest_here(self.held.related[position], &row, entity, address)))
     }
 
     /// The entity that was like `given` before a save added it, unless it was found already. One without a
@@ -1008,7 +1060,10 @@ impl RelatedVisitor for Dependents<'_, '_> {
             // Without a key in it, the foreign key is none that the program has set.
             let is_unset = |before: &Before| link.related.iter().all(|&column| matches!(given.own(column), Value::Int(0)) && !before.had(column, &given));
             let is_moved = |before: &Before| before.comes_back(link.related, &given) || before.is_undone(link.related, principal, &given);
-            let has_other_key = |held: &Held| held.last.as_ref().is_some_and(|last| last.has_other_key(link.related, &given));
+            // One that no longer refers to another entity, and has changed otherwise too, is rather a new one in
+            // the place of that.
+            let is_new = |last: &Snapshot| !step.is_moved(entity, &given) && !last.is_like_without(link.related, &given) && last.distance_in(link.related, entity).has_moved;
+            let has_other_key = |held: &Held| held.last.as_ref().is_some_and(|last| last.has_other_key(link.related, &given) && !is_new(last));
             let is_linked = match &found {
                 Found::Here(Some(before)) if !is_moved(before) && !is_unset(before) => {
                     before.keep(link.related, &mut given);

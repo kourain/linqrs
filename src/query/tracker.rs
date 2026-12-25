@@ -11,9 +11,9 @@ use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Weak};
 
 use super::change::Lineage;
-use super::copies::Graphs;
+use super::copies::{Before, Graphs};
 use super::order::{Ties, in_write_order};
-use super::snapshot::{Generated, Given, KeySlot, Snapshot};
+use super::snapshot::{Generated, Given, KeySlot, Snapshot, address_of, next_time};
 use super::temporary::Reference;
 use super::value::ValueKey;
 use super::{Change, EntityValues, QueryError, Sqlite, Value};
@@ -376,7 +376,7 @@ impl Tracker {
             let row_version = snapshot.entity.row_version;
             if self.graphs.needs(&row, &snapshot) {
                 changed_pending |= self.load_row(row.clone(), Arc::clone(&snapshot.values), row_version);
-                self.graphs.load(row, Arc::new(snapshot.into_copy()));
+                self.graphs.load(row, Arc::new(Snapshot { time: next_time(), ..snapshot }));
             } else {
                 changed_pending |= self.load_row(row, snapshot.values, row_version);
             }
@@ -393,16 +393,21 @@ impl Tracker {
         let Some(row) = RowId::of_snapshot(snapshot) else {
             return changed_pending;
         };
-        if self.graphs.needs(&row, snapshot) {
-            self.graphs.load(row.clone(), Arc::clone(snapshot));
+        let seen = self.graphs.needs(&row, snapshot).then(|| row.clone());
+        let changed_pending = self.load_row(row, Arc::clone(&snapshot.values), snapshot.entity.row_version) | changed_pending;
+        if let Some(row) = seen {
+            self.graphs.load(row, Arc::clone(snapshot));
         }
-        self.load_row(row, Arc::clone(&snapshot.values), snapshot.entity.row_version) | changed_pending
+        changed_pending
     }
 
     /// Records the row of an entity with `values`, and returns whether pending changes start from it.
     fn load_row(&mut self, row: RowId, values: Arc<[Value]>, row_version: Option<usize>) -> bool {
         let known = match self.rows.get(&row) {
-            Some(known) => known.reloaded(&values, row_version),
+            Some(known) => {
+                self.graphs.repeat(&row);
+                known.reloaded(&values, row_version)
+            }
             None => Some(KnownRow::new(values, row_version)),
         };
         let Some(known) = known else {
@@ -411,6 +416,23 @@ impl Tracker {
         let changed_pending = self.pending.contains_key(&row);
         self.rows.insert(row, known);
         changed_pending
+    }
+
+    /// What the program had of `entity`, which has the row `row` and is at `address` in memory, when the
+    /// context last saw that copy.
+    pub(crate) fn closest<E: EntityValues>(&self, row: &RowId, entity: &E, address: usize) -> Option<Before> {
+        self.graphs.closest(row, entity, address, self.rows.get(row).map(|known| &known.values))
+    }
+
+    /// The same for an entity that is given on its own. It keeps the foreign key to its last holder, when the
+    /// program has not received that.
+    pub(crate) fn closest_alone<E: EntityValues>(&self, entity: &E, given: &mut Given) -> Option<Before> {
+        if !self.graphs.has_seen_any() {
+            return None;
+        }
+        let before = self.closest(&RowId::of::<E>(&given.values)?, entity, address_of(entity))?;
+        before.keep(before.snapshot.holder_key, given);
+        Some(before)
     }
 
     /// What is known of `row` once the pending changes are written.

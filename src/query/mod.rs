@@ -50,6 +50,8 @@ pub mod functions;
 mod graph;
 mod group;
 mod joins;
+#[cfg(feature = "dbctx")]
+mod matching;
 #[doc(hidden)]
 pub mod macro_support;
 mod model;

@@ -670,6 +670,23 @@ fn a_copy_is_known_when_new_entities_leave_it() {
     assert_eq!(stored(&db, "Rust").header.unwrap().text, "Changed elsewhere");
 }
 
+/// The blog of a post is given on its own, and then another copy of it with a new owner. The one that is
+/// still in the post never had that one, and does not take it away.
+#[test]
+fn a_copy_does_not_lose_what_another_one_got() {
+    let db = open_with(&[blog("Rust", vec![post("First")])]);
+    let mut first = query!(db.post.include(|p| p.blog)).single().execute().unwrap();
+    first.blog.as_mut().unwrap().name = "Changed".into();
+    db.blog.update(first.blog.as_ref().unwrap());
+    db.save_changes().unwrap();
+    let mut copy = db.blog.find(11).execute().unwrap().unwrap();
+    copy.owner = Some(author("Eve"));
+    db.blog.update(&copy);
+    db.post.update(&first);
+    assert_eq!(db.save_changes().unwrap(), 2);
+    assert_eq!(saved(&db).0, ["Changed of Eve in -"]);
+}
+
 /// Two copies of the blog are given in turns, and only the older one has a post that has moved since.
 #[test]
 fn copies_are_given_in_turns() {
@@ -1113,6 +1130,149 @@ fn a_new_entity_does_not_get_the_foreign_key_of_another() {
     assert_eq!(posts, ["Changed in Rust by Bob", "Second in Rust by Ann"]);
 }
 
+/// The same with a new one behind it, which is as much like what the first one was. A list mostly keeps its
+/// order, and that the first one now refers to another author does not make it a new one.
+#[test]
+fn a_new_entity_leaves_the_author_whose_list_it_is_in() {
+    let give: [fn(&mut Post); 3] = [|post| post.author_id = Some(22), |post| post.author = Some(author("Cyd")), |post| post.author = Some(Author { id: 22, ..author("Bob") })];
+    for (index, give) in give.into_iter().enumerate() {
+        let db = open_with(&[blog("Rust", Vec::new())]);
+        db.author.add_range(&["Ann", "Bob"].map(author));
+        db.save_changes().unwrap();
+        let mut ann = db.author.find(21).execute().unwrap().unwrap();
+        ann.written.push(Post { blog_id: 11, ..post("First") });
+        db.author.update(&ann);
+        ann.written[0].title = "Changed".into();
+        give(&mut ann.written[0]);
+        ann.written.push(Post { blog_id: 11, ..post("Second") });
+        db.author.update(&ann);
+        db.save_changes().unwrap();
+        let author = if index == 1 { "Cyd" } else { "Bob" };
+        assert_eq!(saved(&db).1, [format!("Changed in Rust by {author}"), "Second in Rust by Ann".into()], "author {index}");
+    }
+}
+
+/// A copy of a comment of another post comes into the list, before or behind one that waits and has changed.
+/// The copy is new there, so that it belongs to this post, whatever its foreign key says.
+#[test]
+fn a_copy_of_another_entity_is_new_in_a_list() {
+    for position in [0, 1] {
+        let db = open_with(&[blog("Rust", vec![post("First"), Post { comments: vec![comment("Old")], ..post("Second") }])]);
+        db.author.add(&author("Bob"));
+        db.save_changes().unwrap();
+        let mut rust = load(&db, "Rust");
+        rust.posts[0].comments.push(Comment { writer_id: 22, text: "New".into(), ..Comment::default() });
+        db.blog.update(&rust);
+        rust.posts[0].comments[0].text = "Changed".into();
+        let copy = Comment { id: 0, writer: Author::default(), ..rust.posts[1].comments[0].clone() };
+        rust.posts[0].comments.insert(position, copy);
+        assert_eq!(update_and_save(&db, &mut rust), 2);
+        assert_eq!(query!(db.comment.order_by(|c| c.id).select(|c| c.post_id)).to_list().unwrap(), [32, 31, 31], "position {position}");
+    }
+}
+
+/// A new post gets an author, loses that one again, gets the foreign key of another one, and then the first
+/// author once more. That is a change of the navigation, so it counts.
+#[test]
+fn a_new_entity_gets_the_same_author_again() {
+    let db = open_with(&[blog("Rust", Vec::new())]);
+    db.author.add_range(&["Ann", "Bob"].map(author));
+    db.save_changes().unwrap();
+    let ann = db.author.find(21).execute().unwrap().unwrap();
+    let mut rust = load(&db, "Rust");
+    rust.posts.push(post("First"));
+    for (author_id, author) in [(None, Some(ann.clone())), (None, None), (Some(22), None), (Some(22), Some(ann))] {
+        (rust.posts[0].author_id, rust.posts[0].author) = (author_id, author);
+        db.blog.update(&rust);
+    }
+    assert_eq!(update_and_save(&db, &mut rust), 1);
+    assert_eq!(saved(&db).1, ["First in Rust by Ann"]);
+}
+
+/// A new comment is just what the one before it was, which now has the foreign key of another post.
+#[test]
+fn a_new_entity_is_what_another_one_was() {
+    let db = open_with(&[blog("Rust", vec![post("First"), post("Second")])]);
+    db.author.add(&author("Ann"));
+    db.save_changes().unwrap();
+    let mut rust = load(&db, "Rust");
+    let same = Comment { writer_id: 21, text: "Same".into(), ..Comment::default() };
+    rust.posts[0].comments.push(same.clone());
+    db.blog.update(&rust);
+    rust.posts[0].comments[0].post_id = 32;
+    rust.posts[0].comments.push(same);
+    assert_eq!(update_and_save(&db, &mut rust), 2);
+    assert_eq!(query!(db.comment.order_by(|c| c.id).select(|c| c.post_id)).to_list().unwrap(), [32, 31]);
+}
+
+/// New nodes have no keys, so the context finds out which one each is: as little as possible has changed.
+#[test]
+fn a_new_entity_is_known_by_what_it_was() {
+    /// Its name, its foreign key, the name of a new node in its navigation, and that of a new one below it.
+    type Child = (&'static str, Option<i64>, Option<&'static str>, Option<&'static str>);
+    /// The lists of the calls, and the parents after the save.
+    type Case = (&'static str, Vec<Vec<Child>>, &'static [Option<&'static str>]);
+    let one = |name: &'static str| -> Child { (name, None, None, None) };
+    let with = |name: &'static str, parent_id: i64| -> Child { (name, Some(parent_id), None, None) };
+    let new = |name: &'static str, parent_id: Option<i64>| -> Child { (name, parent_id, Some("New"), None) };
+    let above = |name: &'static str, parent_id: Option<i64>| -> Child { (name, parent_id, None, Some("Below")) };
+    let cases: [Case; 9] = [
+        ("the name tells more than the foreign key", vec![vec![with("a", 1)], vec![with("b", 1), one("a")]], &[Some("Root"), None]),
+        ("without a parent, it gets another name", vec![vec![with("a", 1)], vec![one("a")], vec![one("b")]], &[None]),
+        ("another one for one with a foreign key", vec![vec![one("a")], vec![with("a", 2)], vec![one("b")]], &[Some("Root")]),
+        ("another one for one with a navigation", vec![vec![one("a")], vec![new("a", None)], vec![one("b")]], &[Some("Root")]),
+        ("one leaves, and the other one gets another name", vec![vec![one("a"), with("b", 1)], vec![with("a", 2), one("b")], vec![one("c")]], &[None]),
+        ("only the navigation tells the two apart", vec![vec![with("a", 2), one("a")], vec![with("a", 2), new("a", None)], vec![with("a", 2), new("a", Some(2))], vec![new("a", Some(2))]], &[Some("Second")]),
+        ("only the order tells the two apart", vec![vec![with("a", 1), one("a")], vec![one("a"), one("a")], vec![one("c"), one("a"), one("b")]], &[None, Some("Root"), Some("Root")]),
+        ("a new one comes behind", vec![vec![one("a")], vec![with("a", 2)], vec![with("b", 2), one("c")]], &[Some("Second"), Some("Root")]),
+        ("a new one comes before one with another below it", vec![vec![above("a", Some(1))], vec![above("a", None)], vec![one("c"), above("b", None)]], &[Some("Root"), None]),
+    ];
+    for (case, calls, expected) in cases {
+        let db = open();
+        let node = |name: &str| Node { name: name.into(), ..Node::default() };
+        db.node.add_range(&["Root", "Second"].map(node));
+        db.save_changes().unwrap();
+        let mut root = Node { id: 1, ..node("Root") };
+        let updated = calls.iter().map(|children| {
+            let child = |&(name, parent_id, parent, below): &Child| Node { parent_id, parent: parent.map(|parent| Box::new(node(parent))), children: below.into_iter().map(node).collect(), ..node(name) };
+            root.children = children.iter().map(child).collect();
+            db.node.update(&root)
+        });
+        let updated = updated.last().unwrap();
+        db.save_changes().unwrap();
+        updated.assign_key(&mut root);
+        let parent = |child: &Node| query!(db.node.where_(|n| n.id == child.id).select(|n| Some(n.parent.name))).single().execute().unwrap();
+        assert_eq!(root.children.iter().map(parent).collect::<Vec<_>>(), expected.iter().map(|name| name.map(str::to_owned)).collect::<Vec<_>>(), "{case}");
+    }
+}
+
+/// The same in a long list, where not each is compared with each: they turn around, and then all get other
+/// names.
+#[test]
+fn new_entities_are_known_in_a_long_list() {
+    let db = open();
+    let node = |name: &str| Node { name: name.into(), ..Node::default() };
+    db.node.add_range(&["Root", "Second"].map(node));
+    db.save_changes().unwrap();
+    let mut root = Node { id: 1, ..node("Root") };
+    root.children = (0..60).map(|number| Node { parent_id: Some(1), ..node(&format!("{number}")) }).collect();
+    db.node.update(&root);
+    for (number, child) in root.children.iter_mut().enumerate() {
+        child.parent_id = [Some(1), Some(2), None][number % 3];
+    }
+    db.node.update(&root);
+    root.children.reverse();
+    db.node.update(&root);
+    root.children.iter_mut().for_each(|child| child.name = format!("{} again", child.name));
+    let updated = db.node.update(&root);
+    assert_eq!(db.save_changes().unwrap(), 60);
+    updated.assign_key(&mut root);
+    for (number, child) in root.children.iter().rev().enumerate() {
+        let read = query!(db.node.where_(|n| n.id == child.id).select(|n| (n.name, n.parent_id))).single().execute().unwrap();
+        assert_eq!(read, (format!("{number} again"), [Some(1), Some(2), None][number % 3]));
+    }
+}
+
 /// The last call counts: it takes the place of the new entities that the one before it added.
 #[test]
 fn an_update_takes_the_place_of_the_last_one() {
@@ -1189,30 +1349,423 @@ fn a_temporary_key_finds_an_entity_of_a_list() {
     assert_eq!(keys, ["Changed", "First"]);
 }
 
-/// What an earlier call queued stays when it was given another copy.
+/// What an earlier call queued stays when it was given another copy, one new post or many.
 #[test]
 fn another_copy_does_not_take_out_what_waits() {
+    for count in [1, 40] {
+        let db = open_with(&[blog("Rust", vec![post("First")])]);
+        let new = |title: &str| (0..count).map(|number| post(&format!("{title} {number}"))).collect::<Vec<_>>();
+        let mut rust = load(&db, "Rust");
+        rust.posts.extend(new("Second"));
+        rust.posts[0].comments.push(comment("New"));
+        rust.visits.push(Visit { page: "/".into(), ..Visit::default() });
+        let updated = db.blog.update(&rust);
+        // A query returns the blog as the database has it, and the post.
+        let mut found = query!(db.blog.include(|b| b.posts)).single().execute().unwrap();
+        found.name = "Changed".into();
+        found.posts.extend(new("Third"));
+        db.blog.update(&found);
+        let mut first = db.post.find(31).execute().unwrap().unwrap();
+        first.title = "First again".into();
+        db.post.update(&first);
+        // The first copy still has its own new entities, behind another one.
+        let mut again = Blog { name: "Changed".into(), ..rust.clone() };
+        again.posts.insert(1, post("Fourth"));
+        db.blog.update(&again);
+        assert_eq!(db.save_changes().unwrap(), 6 + 2 * count);
+        assert!(updated.assign_key(&mut rust));
+        let (_, mut posts) = saved(&db);
+        posts.sort_unstable();
+        let titles = ["First again", "Fourth"].map(str::to_owned).into_iter().chain([new("Second"), new("Third")].into_iter().flatten().map(|post| post.title));
+        let mut titles: Vec<String> = titles.map(|title| format!("{title} in Changed by -")).collect();
+        titles.sort_unstable();
+        assert_eq!(posts, titles);
+        assert_eq!((rust.posts[1].id > 31, rust.posts[0].comments[0].id), (true, 41));
+    }
+}
+
+/// Two copies of the blog get a new post each. Both posts are added, whether the second copy was there before
+/// the first one was given or not.
+#[test]
+fn new_entities_of_two_copies_are_added() {
+    for is_there in [true, false] {
+        let db = open_with(&[blog("Rust", vec![post("First")])]);
+        let mut one = load(&db, "Rust");
+        let before = is_there.then(|| load(&db, "Rust"));
+        one.posts.push(post("Second"));
+        db.blog.update(&one);
+        let mut other = before.unwrap_or_else(|| load(&db, "Rust"));
+        other.posts.push(post("Third"));
+        db.blog.update(&other);
+        db.save_changes().unwrap();
+        let mut posts = saved(&db).1;
+        posts.sort_unstable();
+        assert_eq!(posts, ["First in Rust by -", "Second in Rust by -", "Third in Rust by -"], "there before: {is_there}");
+    }
+}
+
+/// A handler loads the blog, without its posts. A function that it calls loads the blog too, and adds a post.
+/// Then the handler changes its own copy. That never had the post, so the post stays.
+#[test]
+fn a_plain_copy_takes_out_no_new_entity() {
+    for posts in [Vec::new(), vec![post("First")]] {
+        for name in ["Rust", "Changed"] {
+            let db = open_with(&[blog("Rust", posts.clone())]);
+            let mut plain = db.blog.find(11).execute().unwrap().unwrap();
+            let mut whole = load(&db, "Rust");
+            whole.posts.push(post("Second"));
+            db.blog.update(&whole);
+            plain.name = name.into();
+            db.blog.update(&plain);
+            db.save_changes().unwrap();
+            let titles: Vec<String> = stored(&db, name).posts.into_iter().map(|post| post.title).collect();
+            assert_eq!(titles.last().map(String::as_str), Some("Second"), "{} posts, {name}", posts.len());
+        }
+    }
+}
+
+/// Another copy of a post gets a comment, and then the post in the blog another author, title and tag. That
+/// post never had the comment, and does not take it out, however much it has changed.
+#[test]
+fn a_changed_copy_takes_out_no_new_entity() {
+    let changes: [fn(&mut Post); 3] = [|post| post.author = Some(author("Eve")), |post| post.title = "Changed".into(), |post| post.tags = tagged("", &["new"]).tags];
+    for (in_blog, comments) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
+        for number in 1..8 {
+            let db = open_with(&[blog("Rust", vec![Post { author: Some(author("Ann")), comments: vec![comment("Old"); comments], ..tagged("First", &["rust"]) }])]);
+            let mut rust = load(&db, "Rust");
+            let mut found = query!(db.post.include(|p| p.comments)).single().execute().unwrap();
+            found.comments.push(comment("New"));
+            db.post.update(&found);
+            let post = &mut rust.posts[0];
+            changes.iter().enumerate().filter(|(index, _)| number >> index & 1 == 1).for_each(|(_, change)| change(post));
+            if in_blog {
+                db.blog.update(&rust);
+            } else {
+                db.post.update(&rust.posts[0]);
+            }
+            db.save_changes().unwrap();
+            let texts = query!(db.comment.order_by(|c| c.id).select(|c| c.text)).to_list().unwrap();
+            assert_eq!(texts.last().map(String::as_str), Some("New"), "{comments} comments, changes {number:b}, in the blog: {in_blog}");
+        }
+    }
+}
+
+/// A post of the blog gets a comment on its own, and is saved. Another copy of it gets an author then. The one
+/// in the blog never had that, and does not take it away.
+#[test]
+fn a_copy_does_not_lose_the_author_of_another_one() {
     let db = open_with(&[blog("Rust", vec![post("First")])]);
+    db.author.add(&author("Ann"));
+    db.save_changes().unwrap();
     let mut rust = load(&db, "Rust");
-    rust.posts.push(post("Second"));
+    rust.posts[0].comments.push(Comment { writer_id: 21, text: "New".into(), ..Comment::default() });
+    let updated = db.post.update(&rust.posts[0]);
+    db.save_changes().unwrap();
+    updated.assign_key(&mut rust.posts[0]);
+    let mut found = query!(db.post.include(|p| p.comments)).single().execute().unwrap();
+    found.author = db.author.find(21).execute().unwrap();
+    db.post.update(&found);
+    db.blog.update(&rust);
+    assert_eq!(db.save_changes().unwrap(), 1);
+    assert_eq!(saved(&db).1, ["First in Rust by Ann"]);
+}
+
+/// A post of the blog is given on its own, with the blog, and on its own again. It is the same one each time,
+/// so the comment that it had in between is taken out.
+#[test]
+fn an_entity_is_the_same_on_its_own_and_in_its_graph() {
+    let db = open_with(&[blog("Rust", vec![post("First"), post("Second")])]);
+    let mut rust = load(&db, "Rust");
+    rust.posts[1].title = "One".into();
+    let updated = db.post.update(&rust.posts[1]);
+    db.save_changes().unwrap();
+    updated.assign_key(&mut rust.posts[1]);
+    rust.posts[1].title = "Two".into();
+    rust.posts[1].comments.push(comment("New"));
+    db.blog.update(&rust);
+    rust.posts[1].title = "Three".into();
+    rust.posts[1].comments.clear();
+    db.post.update(&rust.posts[1]);
+    db.save_changes().unwrap();
+    assert_eq!((saved(&db).1, db.comment.count().execute().unwrap()), (texts(&["First in Rust by -", "Three in Rust by -"]), 0));
+}
+
+/// A post gets the foreign key of another author on its own, and moves to another blog. It is not the same
+/// place in memory, and yet the same post, whose navigation still has the author from before.
+#[test]
+fn an_entity_moves_with_what_it_got_on_its_own() {
+    let db = open_with(&[blog("Rust", vec![Post { author: Some(author("Ann")), ..post("First") }]), blog("Zig", vec![post("Second")])]);
+    db.author.add(&author("Bob"));
+    db.save_changes().unwrap();
+    let [mut rust, mut zig] = ["Rust", "Zig"].map(|name| load(&db, name));
+    db.post.find(31).execute().unwrap();
+    (rust.posts[0].author_id, rust.posts[0].title) = (Some(22), "Changed".into());
+    let updated = db.post.update(&rust.posts[0]);
+    db.save_changes().unwrap();
+    updated.assign_key(&mut rust.posts[0]);
+    zig.posts.push(rust.posts.remove(0));
+    db.blog.update_range([&rust, &zig]);
+    db.save_changes().unwrap();
+    assert_eq!(saved(&db).1, ["Changed in Zig by Bob", "Second in Zig by -"]);
+}
+
+/// A post gets a new author with its blog, and then that has another name when the post is given on its own.
+/// It is the same author, although the context has another copy of the post.
+#[test]
+fn an_entity_of_a_graph_goes_on_alone() {
+    let db = open_with(&[blog("Rust", vec![post("First")])]);
+    db.post.find(31).execute().unwrap();
+    let mut rust = load(&db, "Rust");
+    rust.posts[0].author = Some(author("Eve"));
+    db.blog.update(&rust);
+    rust.posts[0].author = Some(author("Eva"));
+    db.post.update(&rust.posts[0]);
+    db.save_changes().unwrap();
+    assert_eq!((saved(&db).1, db.author.count().execute().unwrap()), (texts(&["First in Rust by Eva"]), 1));
+}
+
+/// The list turns around after a save, so that a post is somewhere else in memory when it is given on its
+/// own. It is the same one, of which nothing has changed since.
+#[test]
+fn an_entity_of_a_list_moves_and_goes_on_alone() {
+    let texts = ["A", "B", "C", "D"];
+    let db = open_with(&[blog("Rust", vec![Post { comments: texts.map(comment).to_vec(), ..post("First") }, post("Second")])]);
+    let [mut rust, _other] = [load(&db, "Rust"), load(&db, "Rust")];
+    rust.posts[0].comments.iter_mut().for_each(|comment| comment.text += " again");
+    assert_eq!(update_and_save(&db, &mut rust), 4);
+    rust.posts.reverse();
+    db.post.update(&rust.posts[1]);
+    assert_eq!(db.save_changes().unwrap(), 0);
+}
+
+/// The blog of a post gets a name on its own, and is somewhere else in memory then. Another copy of the blog
+/// gets an owner or a header. The one of the post never had these, and does not take them away.
+#[test]
+fn an_entity_moves_and_takes_nothing_away() {
+    for gets_owner in [false, true] {
+        let db = open_with(&[blog("Rust", vec![post("First")])]);
+        db.author.add(&author("Ann"));
+        db.save_changes().unwrap();
+        let mut first = query!(db.post.include(|p| p.blog)).single().execute().unwrap();
+        let mut rust = first.blog.take().unwrap();
+        rust.name = "Changed".into();
+        db.blog.update(&*rust);
+        db.save_changes().unwrap();
+        let mut found = db.blog.find(11).execute().unwrap().unwrap();
+        if gets_owner {
+            found.owner = db.author.find(21).execute().unwrap();
+        } else {
+            found.header = Some(Header { text: "New".into(), ..Header::default() });
+        }
+        db.blog.update(&found);
+        first.blog = Some(rust.clone());
+        db.post.update(&first);
+        assert_eq!(db.save_changes().unwrap(), 1);
+        let owner = if gets_owner { "Ann" } else { "-" };
+        assert_eq!((saved(&db).0, db.header.count().execute().unwrap()), (vec![format!("Changed of {owner} in -")], usize::from(!gets_owner)));
+    }
+}
+
+/// A post of the blog gets a title and a comment on its own. The comment is taken out again and the list
+/// turns around before the blog is given. The title tells that it is the same post.
+#[test]
+fn an_entity_of_a_list_moves_without_its_new_one() {
+    let db = open_with(&[blog("Rust", vec![post("First"), post("Second")])]);
+    let mut rust = load(&db, "Rust");
+    rust.posts[0].title = "Changed".into();
     rust.posts[0].comments.push(comment("New"));
-    let updated = db.blog.update(&rust);
-    // A query returns the blog as the database has it, and the post.
-    let mut found = query!(db.blog.include(|b| b.posts)).single().execute().unwrap();
-    found.name = "Changed".into();
-    found.posts.push(post("Third"));
-    db.blog.update(&found);
-    let mut first = db.post.find(31).execute().unwrap().unwrap();
-    first.title = "First again".into();
+    db.post.update(&rust.posts[0]);
+    rust.posts[0].comments.clear();
+    rust.posts.reverse();
+    db.blog.update(&rust);
+    db.save_changes().unwrap();
+    assert_eq!((saved(&db).1, db.comment.count().execute().unwrap()), (texts(&["Changed in Rust by -", "Second in Rust by -"]), 0));
+}
+
+/// The blog of a post gets a header, which is saved. The blog goes to another variable then, without the key
+/// of the header. That is known all the same, although the context has another copy of the blog.
+#[test]
+fn an_entity_of_a_graph_moves_without_its_keys() {
+    let db = open_with(&[blog("Rust", vec![post("First")])]);
+    let [mut first, _other] = [(); 2].map(|()| query!(db.post.include(|p| p.blog).then_include(|b| b.posts)).single().execute().unwrap());
+    first.blog.as_mut().unwrap().header = Some(Header { text: "New".into(), ..Header::default() });
     db.post.update(&first);
-    // The first copy still has its own new entities.
-    db.blog.update(&Blog { name: "Changed".into(), ..rust.clone() });
-    assert_eq!(db.save_changes().unwrap(), 6);
-    assert!(updated.assign_key(&mut rust));
-    let (_, mut posts) = saved(&db);
-    posts.sort_unstable();
-    assert_eq!(posts, ["First again in Changed by -", "Second in Changed by -", "Third in Changed by -"]);
-    assert_eq!((rust.posts[1].id > 31, rust.posts[0].comments[0].id), (true, 41));
+    db.save_changes().unwrap();
+    let blog = *first.blog.unwrap();
+    db.blog.update(&blog);
+    assert!(matches!(db.save_changes(), Err(QueryError::KeyNotAssigned { table: "headers" })));
+}
+
+/// A blog gets the foreign key of another owner, and goes to another variable. It is still that one and not
+/// the one that `find` has returned, so that the foreign key counts and not the owner from before.
+#[test]
+fn an_entity_moves_to_another_variable() {
+    let db = open_with(&[Blog { owner: Some(author("Ann")), ..blog("Rust", Vec::new()) }]);
+    db.author.add(&author("Bob"));
+    db.save_changes().unwrap();
+    db.blog.find(11).execute().unwrap();
+    let mut rust = query!(db.blog.include(|b| b.owner)).single().execute().unwrap();
+    rust.owner_id = Some(22);
+    db.blog.update(&rust);
+    db.save_changes().unwrap();
+    let mut moved = Box::new(rust);
+    moved.name = "Changed".into();
+    db.blog.update(&*moved);
+    db.save_changes().unwrap();
+    assert_eq!(saved(&db).0, ["Changed of Bob in -"]);
+}
+
+/// An author from elsewhere becomes the owner of the blog, and another copy of it the author of a post. One
+/// of them gets a new post, and the other one another name. They are two copies, and both changes are saved.
+#[test]
+fn two_copies_from_elsewhere_are_not_one() {
+    let db = open_with(&[blog("Rust", vec![post("First")])]);
+    db.author.add(&author("Ann"));
+    db.save_changes().unwrap();
+    let ann = db.author.find(21).execute().unwrap().unwrap();
+    let mut rust = load(&db, "Rust");
+    (rust.owner, rust.posts[0].author) = (Some(ann.clone()), Some(ann));
+    update_and_save(&db, &mut rust);
+    rust.owner.as_mut().unwrap().written.push(Post { blog_id: 11, ..post("Second") });
+    db.blog.update(&rust);
+    rust.posts[0].author.as_mut().unwrap().name = "Changed".into();
+    db.blog.update(&rust);
+    assert_eq!(db.save_changes().unwrap(), 2);
+    assert_eq!(saved(&db).1, ["First in Rust by Changed", "Second in Rust by Changed"]);
+}
+
+/// Two blogs have a copy of their owner each, and are in the same variable one after the other. So both copies
+/// have been at the same address, and the second one does not take out what the first one has got, whether
+/// each is given with its blog or on its own.
+#[test]
+fn copies_take_turns_in_one_variable() {
+    for (alone, name) in [[false, false], [false, true], [true, false], [true, true]].into_iter().flat_map(|alone| [(alone, "Ann"), (alone, "Changed")]).filter(|(alone, _)| *alone != [true, true]) {
+        let db = open_with(&[Blog { owner: Some(author("Ann")), ..blog("Rust", Vec::new()) }, blog("Zig", Vec::new())]);
+        db.source().lock().execute_batch("UPDATE blogs SET owner_id = 21").unwrap();
+        let blogs = query!(db.blog.include(|b| b.owner).then_include(|a| a.written).order_by(|b| b.id)).to_list().unwrap();
+        for mut blog in blogs {
+            let owner = blog.owner.as_mut().unwrap();
+            if blog.id == 11 {
+                owner.written.push(Post { blog_id: 11, ..post("First") });
+            } else {
+                owner.name = name.into();
+            }
+            if alone[usize::from(blog.id != 11)] {
+                db.author.update(owner);
+            } else {
+                db.blog.update(&blog);
+            }
+        }
+        db.save_changes().unwrap();
+        assert_eq!(saved(&db).1, [format!("First in Rust by {name}")], "alone: {alone:?}");
+    }
+}
+
+/// The first of two copies changes a comment, adds a post, and goes. The posts of the other one come to where
+/// those of the first one were in memory, as they can when lists grow. It is another copy all the same, and
+/// takes nothing back.
+#[test]
+fn a_copy_may_come_to_the_address_of_another_one() {
+    let db = open_with(&[blog("Rust", vec![Post { comments: vec![comment("Old")], ..post("First") }, post("Second")])]);
+    let [mut one, mut other] = [load(&db, "Rust"), load(&db, "Rust")];
+    one.posts[0].comments[0].text = "Changed".into();
+    one.posts[1].comments.push(comment("New"));
+    one.posts.reserve(10);
+    one.posts.push(post("Third"));
+    db.blog.update(&one);
+    let mut place = std::mem::take(&mut one.posts);
+    let address = place.as_ptr();
+    place.clear();
+    place.append(&mut other.posts);
+    other.posts = place;
+    other.posts.push(post("Fourth"));
+    assert_eq!(other.posts.as_ptr(), address);
+    db.blog.update(&other);
+    db.save_changes().unwrap();
+    let read = stored(&db, "Rust");
+    let titles: Vec<&str> = read.posts.iter().map(|post| post.title.as_str()).collect();
+    assert_eq!((titles, read.posts[0].comments[0].text.as_str()), (vec!["First", "Second", "Third", "Fourth"], "Changed"));
+    assert_eq!(read.posts[1].comments.len(), 1);
+}
+
+/// One copy of the blog gets a name, and another one a post. A query returns a third one before the first
+/// one gets another name. The first one is not mistaken for that, which gets a post then.
+#[test]
+fn a_copy_is_not_mistaken_for_one_that_came_later() {
+    let db = open_with(&[blog("Rust", vec![post("First")])]);
+    let [mut one, mut other] = [load(&db, "Rust"), load(&db, "Rust")];
+    one.name = "One".into();
+    db.blog.update(&one);
+    other.posts.push(post("Second"));
+    db.blog.update(&other);
+    let mut third = load(&db, "Rust");
+    one.name = "Two".into();
+    db.blog.update(&one);
+    third.posts.push(post("Third"));
+    db.blog.update(&third);
+    db.save_changes().unwrap();
+    let titles: Vec<String> = stored(&db, "Rust").posts.into_iter().map(|post| post.title).collect();
+    assert_eq!(titles, ["First", "Second", "Third"]);
+}
+
+/// The program changes the same blog in steps, and passes it on after each. Another copy that it has does not
+/// matter, though that is as much like the blog without its new post.
+#[test]
+fn another_copy_does_not_keep_what_is_taken_out() {
+    for loads in 1..=3 {
+        let db = open_with(&[blog("Rust", Vec::new())]);
+        let copies: Vec<Blog> = (1..loads).map(|_| db.blog.find(11).execute().unwrap().unwrap()).collect();
+        let mut rust = load(&db, "Rust");
+        rust.posts.push(post("First"));
+        db.blog.update(&rust);
+        rust.posts[0].title = "Changed".into();
+        db.blog.update(&rust);
+        assert_eq!(update_and_save(&db, &mut rust), 1, "{loads} loads");
+        rust.posts.push(post("Second"));
+        db.blog.update(&rust);
+        rust.posts.pop();
+        assert_eq!(update_and_save(&db, &mut rust), 0, "{loads} loads");
+        assert_eq!((copies.len(), saved(&db).1), (loads - 1, texts(&["Changed in Rust by -"])));
+    }
+}
+
+/// Each function loads the blog itself, and may have it at the same address as the one before.
+#[test]
+fn functions_with_copies_of_their_own_add_to_one_list() {
+    #[inline(never)]
+    fn add(db: &Db<Blocking>, title: &str) {
+        let mut rust = load(db, "Rust");
+        rust.posts.push(post(title));
+        db.blog.update(&rust);
+    }
+
+    for posts in [Vec::new(), vec![post("First")]] {
+        let db = open_with(&[blog("Rust", posts.clone())]);
+        for title in ["Second", "Third", "Fourth"] {
+            add(&db, title);
+        }
+        assert_eq!(db.save_changes().unwrap(), 3, "{} posts", posts.len());
+    }
+}
+
+/// Two copies of the blog get the same new post, and another one before it. It is one for the context, also
+/// when that sees that they are two copies, as the first post is another one by then.
+#[test]
+fn the_same_new_entity_of_two_copies_is_one() {
+    for change in ["", "UPDATE posts SET title = 'Changed', version = 2 WHERE id = 31"] {
+        let db = open_with(&[blog("Rust", vec![post("First")])]);
+        let mut one = load(&db, "Rust");
+        one.posts.push(post("Second"));
+        db.blog.update(&one);
+        db.source().lock().execute_batch(change).unwrap();
+        let mut other = load(&db, "Rust");
+        other.posts.extend([post("Third"), post("Second")]);
+        db.blog.update(&other);
+        assert_eq!(db.save_changes().unwrap(), 2);
+        let mut posts = saved(&db).1;
+        posts.sort_unstable();
+        assert_eq!(posts[1..], ["Second in Rust by -", "Third in Rust by -"]);
+    }
 }
 
 /// It belongs to the entity that holds it, whether that is updated with others or on its own.
@@ -1605,6 +2158,109 @@ fn entities_without_a_key_are_added_once() {
     let mut pages = query!(db.visit.select(|v| v.page)).to_list().unwrap();
     pages.sort_unstable();
     assert_eq!((pages, blog.visits.iter().all(|visit| visit.blog_id == 11)), (texts(&["/", "/", "/", "/new"]), true));
+}
+
+#[derive(Entity, Debug, Clone, PartialEq, Default)]
+#[entity(table = "pages")]
+struct Page {
+    id: i64,
+    views: Vec<View>,
+}
+
+/// It has no key, and refers to two others.
+#[derive(Entity, Debug, Clone, PartialEq, Default)]
+#[entity(table = "views")]
+struct View {
+    #[entity(foreign_key = Page)]
+    page_id: i64,
+    #[entity(foreign_key = Author)]
+    reader_id: Option<i32>,
+    reader: Option<Author>,
+}
+
+#[derive(DbContext)]
+struct Site<S: DataSource> {
+    author: Table<Author, S>,
+    page: Table<Page, S>,
+    view: Table<View, S>,
+}
+
+fn read_by(reader_id: i32) -> View {
+    View { reader_id: Some(reader_id), ..View::default() }
+}
+
+/// One without a key that waits gets another foreign key, or another entity in its navigation.
+#[test]
+fn an_entity_without_a_key_refers_to_another_one() {
+    let db = Site::new(SharedConnection::new(rusqlite::Connection::open_in_memory().unwrap()));
+    db.ensure_created().unwrap();
+    db.author.add_range(&["Ann", "Bob"].map(author));
+    let mut page = Page::default();
+    let added = db.page.add(&page);
+    db.save_changes().unwrap();
+    added.assign_key(&mut page);
+    let read_by_new = |name: &str| View { reader: Some(author(name)), ..View::default() };
+    for view in [read_by(1), read_by(2), read_by_new("Cyd"), read_by_new("Dan"), View::default()] {
+        page.views = vec![view];
+        db.page.update(&page);
+    }
+    page.views.insert(0, read_by(2));
+    db.page.update(&page);
+    page.views[0] = read_by_new("Eve");
+    let updated = db.page.update(&page);
+    assert_eq!(db.save_changes().unwrap(), 3);
+    updated.assign_key(&mut page);
+    assert_eq!(query!(db.author.order_by(|a| a.id).select(|a| a.name)).to_list().unwrap(), ["Ann", "Bob", "Eve"]);
+    assert_eq!(page.views.iter().map(|view| (view.page_id, view.reader_id)).collect::<Vec<_>>(), [(1, Some(3)), (1, None)]);
+    db.page.update(&page);
+    assert_eq!(db.save_changes().unwrap(), 0);
+}
+
+/// While a save writes it, it is still the same one, also when the entity in its navigation changes. With
+/// another foreign key, it is another one.
+#[tokio::test]
+async fn an_entity_without_a_key_is_written_once() {
+    at_every_wait(async |polls| {
+        let db = Site::new(SharedConnection::connect("sqlite::memory:").await.unwrap());
+        db.ensure_created_async().await.unwrap();
+        db.author.add_range(&["Ann", "Bob"].map(author));
+        let mut page = Page::default();
+        let added = db.page.add(&page);
+        db.save_changes_async().await.unwrap();
+        added.assign_key(&mut page);
+        page.views = vec![read_by(1), View { reader: Some(author("Cyd")), ..View::default() }];
+        db.page.update(&page);
+        let mut save = std::pin::pin!(db.save_changes_async());
+        let ended = cancel_after(polls, save.as_mut()).await;
+        if !ended {
+            page.views[1].reader.as_mut().unwrap().name = "Dan".into();
+            page.views.insert(0, read_by(2));
+            db.page.update(&page);
+            save.await.unwrap();
+            db.save_changes_async().await.unwrap();
+            let readers = query!(db.view.order_by(|v| v.reader_id).select(|v| v.reader_id)).to_list_async().await.unwrap();
+            assert_eq!(readers, [Some(1), Some(2), Some(3)], "after {polls} polls");
+        }
+        ended
+    })
+    .await;
+}
+
+/// A graph has the blog twice, and both have the new visit. It is one visit, however often they are given.
+#[test]
+fn an_entity_without_a_key_is_one_in_two_copies_of_its_holder() {
+    let db = open_with(&[blog("Rust", vec![Post { author: Some(author("Ann")), ..post("First") }, post("Second")])]);
+    db.source().lock().execute_batch("UPDATE posts SET author_id = 21").unwrap();
+    let mut ann = query!(db.author.include(|a| a.written).then_include(|p| p.blog).where_(|a| a.id == 21)).single().execute().unwrap();
+    for calls in 1..=3 {
+        for post in &mut ann.written {
+            post.blog.as_mut().unwrap().visits.push(Visit { page: format!("/{calls}"), ..Visit::default() });
+        }
+        for _ in 0..calls {
+            db.author.update(&ann);
+        }
+        assert_eq!(db.save_changes().unwrap(), 1, "{calls} calls");
+    }
 }
 
 /// Its key is made of those of two others, which may be new.
@@ -2075,6 +2731,143 @@ fn random_changes_of_a_graph_are_saved() {
                 blogs = blogs.map(|blog| load(&db, &blog.name));
             }
         }
+    }
+}
+
+/// A new node that waits, as Entity Framework knows it: by the object that it is.
+struct Waiting {
+    node: Node,
+    /// What it was when the context last saw it, and the name of its parent then.
+    seen: Option<(Node, Option<String>)>,
+}
+
+impl Waiting {
+    /// What the context makes of it.
+    fn see(&mut self, names: &[&str]) {
+        let by_key = || self.node.parent_id.map(|id| names[id as usize - 1].to_owned());
+        let parent = match self.seen.take() {
+            // It is new, and belongs to the node in whose list it is.
+            None => Some(names[0].to_owned()),
+            Some((seen, _)) if seen.parent != self.node.parent => self.node.parent.as_ref().map(|parent| parent.name.clone()).or_else(by_key),
+            Some((seen, _)) if seen.parent_id != self.node.parent_id => by_key(),
+            Some((_, parent)) => parent,
+        };
+        self.seen = Some((self.node.clone(), parent));
+    }
+
+    /// Whether the two were the same, but have other parents: nobody can tell which one is left when the other
+    /// one goes.
+    fn is_mistaken_for(&self, other: &Waiting) -> bool {
+        self.seen.as_ref().zip(other.seen.as_ref()).is_some_and(|(seen, other)| seen.0 == other.0 && seen.1 != other.1)
+    }
+}
+
+/// Between two calls, new nodes in a list get another name or another parent, and others come. Or some leave,
+/// or their order changes. All belong to the right parent after the save. Either they have few names, so that
+/// many are alike, and one of them changes at a time. Or each has a name of its own, and many change at once.
+#[test]
+fn random_changes_of_new_entities_are_saved() {
+    let node = |id: i64, name: &str| Node { id, name: name.into(), ..Node::default() };
+    for (seed, are_alike) in (1..=200u64).flat_map(|seed| [(seed, true), (seed, false)]) {
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let db = open();
+        let names = ["Root", "Second", "Third"];
+        db.node.add_range(&names.map(|name| node(0, name)));
+        db.save_changes().unwrap();
+        let mut children: Vec<Waiting> = Vec::new();
+        let (mut root, mut updated) = (node(1, "Root"), None);
+        let (mut steps, mut number) = (Vec::new(), 0);
+        for _ in 0..2 + random.below(5) {
+            let mut name = |random: &mut Random| {
+                number += 1;
+                if are_alike { ["a", "b"][random.below(2)].to_owned() } else { format!("n{number}") }
+            };
+            let (kind, one) = (random.below(4), random.below(children.len().max(1)));
+            if kind == 0 && !children.is_empty() {
+                if !children.iter().any(|child| child.is_mistaken_for(&children[one])) {
+                    children.remove(one);
+                }
+                if !are_alike && random.below(2) == 0 {
+                    children.reverse();
+                }
+            } else if kind == 1 || children.is_empty() || !are_alike {
+                for _ in 0..1 + random.below(2) {
+                    let parent_id = (random.below(4) == 0).then_some(1);
+                    children.push(Waiting { node: Node { parent_id, ..node(0, &name(&mut random)) }, seen: None });
+                }
+            }
+            for child in children.iter_mut().enumerate().filter(|(position, child)| child.seen.is_some() && if are_alike { kind > 1 && *position == one } else { kind > 0 }).map(|(_, child)| &mut child.node) {
+                let id = 2 + random.below(2) as i64;
+                match random.below(if are_alike { 6 } else { 12 }) {
+                    0 => child.name = name(&mut random),
+                    1 => child.parent_id = Some(id),
+                    2 => child.parent_id = None,
+                    3 => child.parent = Some(Box::new(node(id, names[id as usize - 1]))),
+                    4 => child.parent = Some(Box::new(node(0, &format!("new {}", name(&mut random))))),
+                    5 => child.parent = None,
+                    _ => {}
+                }
+            }
+            let parent = |node: &Node| node.parent.as_ref().map_or_else(String::new, |parent| format!(" in {}", parent.name));
+            steps.push(children.iter().map(|child| format!("{} {:?}{}", child.node.name, child.node.parent_id, parent(&child.node))).collect::<Vec<_>>().join(", "));
+            root.children = children.iter().map(|child| child.node.clone()).collect();
+            updated = Some(db.node.update(&root));
+            children.iter_mut().for_each(|child| child.see(&names));
+        }
+        db.save_changes().unwrap();
+        updated.unwrap().assign_key(&mut root);
+        let mut read = query!(db.node.select(|n| (n.id, n.name, Some(n.parent.name)))).to_list().unwrap();
+        read.retain(|(_, name, _)| !names.contains(&name.as_str()) && !name.starts_with("new"));
+        let expected = root.children.iter().zip(children).map(|(node, child)| (node.id, child.node.name, child.seen.unwrap().1));
+        let mut expected: Vec<(i64, String, Option<String>)> = expected.collect();
+        // Which one of those that are alike has which key does not matter.
+        read.iter_mut().chain(&mut expected).filter(|_| are_alike).for_each(|(id, ..)| *id = 0);
+        read.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(read, expected, "seed {seed}, alike: {are_alike}: {}", steps.join(" | "));
+    }
+}
+
+/// Three copies of the blog add new posts, change and take out their own, and change the name, in turns. All
+/// posts are there after the save, as if there was one list. One of the copies has no list. Another one comes
+/// from a query in between: since then, nobody can tell whether one of the others has lost its new post, or
+/// is just the one from the query, so they only add.
+#[test]
+fn random_changes_of_three_copies_are_saved() {
+    for seed in 1..=300u64 {
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let posts = if random.below(2) == 0 { Vec::new() } else { vec![post("Old")] };
+        let db = open_with(&[blog("Rust", posts.clone())]);
+        let mut copies = [db.blog.find(11).execute().unwrap().unwrap(), load(&db, "Rust"), load(&db, "Rust")];
+        let (mut steps, last) = (Vec::new(), random.below(6));
+        for number in 0..2 + random.below(6) {
+            if number == last {
+                let before = std::mem::replace(&mut copies[2], load(&db, "Rust"));
+                // What the one before brought is no longer in the hands of the program.
+                steps.push(format!("load, without {}", before.posts.len()));
+                copies[2].visits.extend(before.posts.iter().filter(|post| post.id == 0).map(|post| Visit { page: post.title.clone(), ..Visit::default() }));
+            }
+            let position = random.below(3);
+            let copy = &mut copies[position];
+            let new = copy.posts.iter().position(|post| post.id == 0).filter(|_| number < last || position == 2);
+            match (random.below(4), new) {
+                (0, Some(new)) => copy.posts[new].title = format!("Changed {number}"),
+                (1, Some(new)) => drop(copy.posts.remove(new)),
+                (2, _) => copy.name = format!("Name {number}"),
+                _ => copy.posts.push(post(&format!("New {number}"))),
+            }
+            let visits = std::mem::take(&mut copy.visits);
+            db.blog.update(copy);
+            copy.visits = visits;
+            steps.push(format!("{position}: {} with {:?}", copy.name, copy.posts.iter().map(|post| post.title.as_str()).collect::<Vec<_>>()));
+        }
+        db.save_changes().unwrap();
+        let mut read = query!(db.post.select(|p| p.title)).to_list().unwrap();
+        let of_copies = copies.iter().flat_map(|copy| copy.posts.iter().filter(|post| post.id == 0).map(|post| post.title.clone()).chain(copy.visits.iter().map(|visit| visit.page.clone())));
+        let mut expected: Vec<String> = posts.into_iter().map(|post| post.title).chain(of_copies).collect();
+        read.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(read, expected, "seed {seed}: {}", steps.join(" | "));
     }
 }
 

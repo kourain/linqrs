@@ -264,7 +264,8 @@ updated.assign_key(&mut blog);          // the id and the blog_id of the new pos
 | `post.Author = null` | `post.author = None; post.author_id = None` | A `None` may only not have been loaded, so it changes nothing by itself. |
 | `blog.Posts.Remove(post)` | `db.post.remove(&post)` | Entity Framework deletes the post. An empty `Vec` may only not have been loaded. |
 | `db.Blogs.Update(blog)` for a graph that is not tracked, such as one from a client | `db.blog.update(&blog)` | The same for the blog and its posts: those with a key are updated, the others added. An author only gives its key. |
-| One instance for each row | A graph has copies | Each is compared with what it was, so an old copy takes nothing back that another one has saved. The context knows the copies by what is in them. A row version makes that certain, and `discard_changes` forgets old ones. |
+| One instance for each row | A graph has copies | Each is compared with what it was, so an old copy takes nothing back that another one has saved, and takes out no new entity of another one. The context knows the copies by what is in them, and by where they are in memory. A row version makes that certain, and `discard_changes` forgets old ones. |
+| One instance for each new entity | `update` again before the save: the context finds out which new post each one is | They have no keys yet. What is in them and their order in the list tell, so that as little as possible has changed. |
 | New keys appear in the entities | `updated.assign_key(&mut blog)` before the next `update` | Without its key, a saved post looks new. The next save says so with `QueryError::KeyNotAssigned`, and adds nothing twice. |
 
 The database generates a key that is a single integer, when it is `0`. `[Key]` is `#[entity(key)]`, and without it the key is the field `id`, or `user_id` for a `User`. Entity Framework also generates `Guid` keys: here, set one yourself, with `Uuid::new_v4()`.

@@ -152,15 +152,25 @@ pub struct Snapshot {
     pub(crate) is_assigned: Option<Arc<AtomicBool>>,
     /// Where its new row version will be.
     pub(crate) version: Option<KeySlot>,
-    /// The number of the insert of an entity without a key, by which the queue and the saves know it.
+    /// The number of the insert that the last call queued for the entity, by which the queue and the saves
+    /// know it. `0` for one with a row.
     pub(crate) number: u64,
     /// When it was taken, by `now`.
     pub(crate) time: u64,
     /// The number of the copy of the entity, since the program can have more than one: a query returns a new
     /// one, and `add` and `update` are given one that the context has seen before.
     pub(crate) copy: u64,
+    /// Where the program had it in memory when `add` or `update` was given it. `0` when that does not tell.
+    pub(crate) address: usize,
+    /// Whether it was given on its own then, and not in the graph of another one.
+    pub(crate) is_alone: bool,
     /// The entities that its navigations hold.
     pub(crate) related: Vec<Related>,
+}
+
+/// Where the program has `entity` in memory. Two that are there at the same time have two addresses.
+pub(crate) fn address_of<E>(entity: &E) -> usize {
+    std::ptr::from_ref(entity).addr()
 }
 
 /// An entity in a navigation of another one, the holder.
@@ -217,14 +227,6 @@ impl Snapshot {
         })
     }
 
-    /// The same as that of a copy of its own, which is later than all others.
-    pub(crate) fn into_copy(self) -> Self {
-        Snapshot {
-            copy: next_copy(),
-            time: next_time(),
-            ..self
-        }
-    }
 
     /// The snapshot of an entity that another one refers to, and that is not looked into.
     pub(crate) fn of_reference<E: EntityValues>(entity: &E, given: Given) -> Self {
@@ -255,7 +257,9 @@ impl Snapshot {
             version: None,
             number: 0,
             time: now(),
-            copy: 0,
+            copy: next_copy(),
+            address: 0,
+            is_alone: false,
             related: Vec::new(),
         }
     }
@@ -270,7 +274,6 @@ impl RelatedVisitor for Loaded {
             let mut related = Loaded(Vec::new());
             entity.visit_related(&mut related);
             let snapshot = Snapshot {
-                copy: next_copy(),
                 related: related.0,
                 ..Snapshot::queued::<T>(entity.values().into(), Vec::new())
             };
@@ -364,13 +367,27 @@ impl Snapshot {
 
     /// Whether the program had the values of `given` in every column.
     pub(crate) fn is_like(&self, given: &Given) -> bool {
-        (0..self.values.len()).all(|position| self.had(position, given.own(position)))
+        self.is_like_without(&[], given)
     }
 
-    /// The values that the program had before the entity got its keys.
+    /// The same without those in `columns`.
+    pub(crate) fn is_like_without(&self, columns: &[usize], given: &Given) -> bool {
+        (0..self.values.len()).all(|position| columns.contains(&position) || self.had(position, given.own(position)))
+    }
+
+    /// What the program had in the column at `position` before the entity got its keys.
+    fn own(&self, position: usize) -> &Value {
+        self.key_at(position).map_or(&self.values[position], |key| &key.own)
+    }
+
+    /// The same for all columns.
     pub(crate) fn own_values(&self) -> Vec<ValueKey> {
-        let own = |position: usize| self.key_at(position).map_or(&self.values[position], |key| &key.own);
-        (0..self.values.len()).map(|position| ValueKey(own(position).clone())).collect()
+        (0..self.values.len()).map(|position| ValueKey(self.own(position).clone())).collect()
+    }
+
+    /// Whether the entity is just as it was, without the keys that it has got since.
+    pub(crate) fn is_unchanged(&self, given: &Given) -> bool {
+        (0..self.values.len()).all(|position| is_same(self.own(position), given.own(position)))
     }
 
     /// The values that the program has once the entity has got its keys.
@@ -420,14 +437,25 @@ impl Snapshot {
 
     /// How much `entity` is unlike what the program had.
     pub(crate) fn distance<E: EntityValues>(&self, entity: &E) -> Distance {
+        self.distance_in(&[], entity)
+    }
+
+    /// The same for one in the list of its holder, to which it refers with the foreign key in `columns`:
+    /// whether that or the navigation beside it has changed is told apart.
+    pub(crate) fn distance_in<E: EntityValues>(&self, columns: &[usize], entity: &E) -> Distance {
         let values = entity.values();
-        let others = (0..values.len()).filter(|&position| !self.had(position, &values[position]));
+        let others = (0..values.len()).filter(|&position| !columns.contains(&position) && !self.had(position, &values[position]));
         // The program does not change the row version, so another one tells more than all the rest.
-        let changed = others.map(|position| if self.entity.row_version == Some(position) { 1000 } else { 1 }).sum();
+        let own = others.map(|position| if self.entity.row_version == Some(position) { 1000 } else { 1 }).sum();
         let mut measure = Measure {
             snapshot: self,
             values: &values,
-            distance: Distance { changed, ..Distance::default() },
+            holder_key: columns,
+            distance: Distance {
+                own,
+                has_moved: columns.iter().any(|&position| !self.had(position, &values[position])),
+                ..Distance::default()
+            },
         };
         entity.visit_related(&mut measure);
         measure.distance
@@ -435,27 +463,52 @@ impl Snapshot {
 }
 
 /// How much an entity is unlike a snapshot, together with those that its navigations hold.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Distance {
-    /// The number of the columns with other values, and of the entities that are no longer there. Of one
-    /// with a key that was not there, all columns count: it could have as many other values if it was.
+    /// The number of its own columns with other values.
+    pub(crate) own: usize,
+    /// The number of those of the others in its navigations. Of one with a key that was not there, all
+    /// columns count: it could have as many other values if it was.
     pub(crate) changed: usize,
     /// The number of all columns of the new entities that were not there. The program adds these, so they
     /// tell less.
     pub(crate) new: usize,
+    /// The number of the entities with a key that are no longer there, and have none in their place.
+    pub(crate) left: usize,
     /// The number of the new entities that are no longer there, which tells as little.
     pub(crate) gone: usize,
+    /// Whether what it says of its holder is something else.
+    pub(crate) has_moved: bool,
+}
+
+impl Distance {
+    /// The number of the changes, without the new entities that came or left.
+    pub(crate) fn changes(&self) -> usize {
+        self.own + self.changed + self.left
+    }
 }
 
 struct Measure<'a> {
     snapshot: &'a Snapshot,
     /// Those of the entity.
     values: &'a [Value],
+    /// The columns of the foreign key to its holder.
+    holder_key: &'a [usize],
     distance: Distance,
 }
 
 impl RelatedVisitor for Measure<'_> {
     fn visit<'e, T: EntityValues + 'e>(&mut self, position: usize, link: Link, entities: impl Iterator<Item = &'e T>) {
+        if link.on_dependent && *link.entity == *self.holder_key {
+            let mut measure = Measure {
+                holder_key: &[],
+                distance: Distance::default(),
+                ..*self
+            };
+            measure.visit(position, link, entities);
+            self.distance.has_moved |= measure.distance != Distance::default();
+            return;
+        }
         let mut held = ByKey::new(self.snapshot.related.iter().filter(|related| related.navigation == position).collect());
         let related = held.related.clone();
         let mut is_left: Vec<bool> = related.iter().map(|related| !related.is_earlier).collect();
@@ -478,15 +531,16 @@ impl RelatedVisitor for Measure<'_> {
                 *if has_key { &mut others } else { &mut all.new } += size_of(entity);
                 continue;
             };
-            let Distance { changed, new, gone } = related[position].snapshot.distance(entity);
-            all.new += new;
-            all.gone += gone;
+            let distance = related[position].snapshot.distance(entity);
+            all.new += distance.new;
+            all.gone += distance.gone;
             is_left[position] = false;
             if related[position].is_earlier {
-                // To come back is a change as well, and it may have changed elsewhere.
-                others += 1 + changed.min(size_of(entity));
+                // It may have changed elsewhere.
+                others += distance.changes().min(size_of(entity));
             } else {
-                all.changed += changed;
+                all.changed += distance.own + distance.changed;
+                all.left += distance.left;
             }
         }
         // It is one change to take out an entity, and none more to put another one in its place. When the
@@ -495,7 +549,8 @@ impl RelatedVisitor for Measure<'_> {
         let left = related.iter().zip(is_left).filter(|(_, is_left)| *is_left && !is_counted);
         let (gone, left): (Vec<_>, Vec<_>) = left.partition(|(related, _)| related.snapshot.has_no_key());
         all.gone += gone.len();
-        all.changed += others.max(left.len());
+        all.changed += others;
+        all.left += left.len().saturating_sub(others);
     }
 }
 
