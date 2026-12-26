@@ -33,6 +33,8 @@ mod dialect;
 mod dbctx;
 #[cfg(feature = "dbctx")]
 mod change;
+#[cfg(feature = "dbctx")]
+mod compiled;
 mod constraint;
 #[cfg(feature = "dbctx")]
 mod copies;
@@ -98,6 +100,8 @@ mod snapshot;
 #[cfg(feature = "db-sqlite")]
 mod sqlite;
 #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+mod strategy;
+#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
 mod sqlite_functions;
 #[cfg(any(feature = "time", feature = "uuid", feature = "rust_decimal"))]
 mod types;
@@ -118,7 +122,11 @@ pub use scaffold::NewMigration;
 #[cfg(feature = "dbctx")]
 pub use schema::{Migration, TableSchema};
 #[cfg(feature = "dbctx")]
+pub use compiled::{CompiledQuery, Param, Params};
+#[cfg(feature = "dbctx")]
 pub use interceptor::Interceptor;
+#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+pub use strategy::ExecutionStrategy;
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
 pub use constraint::{DeleteBehavior, ForeignKey, Index};

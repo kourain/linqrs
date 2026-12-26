@@ -14,8 +14,10 @@ Queries run on SQLite. For PostgreSQL and MySQL, the crate writes the SQL and yo
 | [Bulk updates and deletes](#bulk-updates-and-deletes) | `ExecuteUpdate`, `ExecuteDelete` |
 | [Query filters](#query-filters) | `HasQueryFilter`, for soft deletion and tenants |
 | [SQL by hand](#sql-by-hand) | `FromSql`, `SqlQuery<T>`, `ExecuteSql` |
-| [Tables and migrations](#tables-and-migrations) | `EnsureCreated`, `Migrate`, indexes, foreign keys |
-| [Column types](#column-types) | Dates, GUIDs, decimals, enums, flags |
+| [Tables and migrations](#tables-and-migrations) | `EnsureCreated`, `Migrate`, `dotnet ef`, indexes, foreign keys, defaults, checks |
+| [Column types](#column-types) | Dates, GUIDs, decimals, enums, flags, owned types, inheritance |
+| [Locks, retries and compiled queries](#locks-retries-and-compiled-queries) | `SetCommandTimeout`, `EnableRetryOnFailure`, `EF.CompileQuery` |
+| [Logging and interceptors](#logging-and-interceptors) | `LogTo`, `AddInterceptors` |
 | [Errors](#errors) | What an exception becomes |
 | [What is missing](#what-is-missing) | Parts of Entity Framework that are not there, and what to use instead |
 
@@ -315,6 +317,14 @@ The database generates a key that is a single integer, when it is `0`. `[Key]` i
 | `CancellationToken` | Drop the future, for example with a timeout | What the operation had begun is rolled back on the next use of the connection. Its changes stay queued. |
 | Several queries in a transaction, to read one state of the database | `db.source().batch((db.user.count(), db.order.count()))`, `batch_async` | One call for a tuple of up to eight queries, or a `Vec`. It adds consistency, not speed: SQLite runs inside your program, so there are no round trips to save. |
 
+## Locks, retries and compiled queries
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `SetCommandTimeout(5)` | `db.source().set_command_timeout(Duration::from_secs(5))`, `set_command_timeout_async` | The same: how long a statement waits for a lock, 30 seconds on a connection from `open` or `connect`. |
+| `EnableRetryOnFailure()`, `CreateExecutionStrategy().Execute(...)` | `ExecutionStrategy::retry_on_failure().execute(\|\| ...)`, `execute_async` | Entity Framework has none for SQLite. The waits are the same as for SQL Server. |
+| `EF.CompileQuery((Db db, int age) => ...)` | `CompiledQuery::new(\|(age,): (Param<i32>,)\| query!(...))`, then `to_list(&db, (18,))` | It starts from `User::query()`, without the query filters of a context. It saves only microseconds, as the closure is compiled anyway. |
+
 ## Logging and interceptors
 
 | Entity Framework | linqrs | Difference and reason |
@@ -434,9 +444,11 @@ Values are stored as Entity Framework stores them on SQLite, so an ASP.NET Core 
 | A value that the property cannot hold, such as `NULL` in an `int` | `Conversion`, with the column, the type and the value |
 | A temporary key that cannot be replaced | `TemporaryKey` |
 | None, as the keys appear in the entities | `KeyNotAssigned`: call `assign_key` after a save, before you pass new entities to `update` again |
+| None, as the values appear in the entities | `DefaultsNotAssigned`: call `assign_key` after a save of an entity with [defaults](../README.md#defaults-computed-columns-and-checks) whose key you set |
 | `InvalidOperationException` for a relationship that has been severed | `Severed`: put the entity into another list, or `remove` it |
 | `ExecuteUpdate` that sets nothing | `NothingToUpdate` |
 | A migration that fails | `Migration`, with its id and the cause |
+| A migration that `dotnet ef` warns about | `MigrationNotAdded`, which says what to tell `add_migration` |
 | `SqliteException`, `DbUpdateException` | `Database`, with the error of the driver |
 
 After a save fails, its changes stay queued. Correct the entity and pass it to `update` again, or drop its changes with `detach`.
@@ -449,4 +461,4 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |
-| Compiled queries, retries on failure | Nothing yet. |
+

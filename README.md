@@ -801,6 +801,40 @@ db.source().add_interceptor(Audit);
 - `update_instead` makes a delete an update. A [query filter](#query-filters) then leaves the row out.
 - It does not see what begins and ends transactions and savepoints, creates tables or runs migrations, and it must not use the connection itself. A pool has none: use a `SharedConnection`.
 
+### Locks, retries and compiled queries
+
+SQLite has one writer at a time. A statement on a connection from `open` or `connect` waits up to 30 seconds for another one, as in Entity Framework, and then fails with "database is locked":
+
+```rust
+db.source().set_command_timeout_async(Duration::from_secs(5)).await?;
+
+let strategy = ExecutionStrategy::retry_on_failure();                              // 6 retries, 30 seconds between two at most
+strategy.execute_async(async || {
+    let transaction = db.begin_transaction_async().await?;
+    db.save_changes_async().await?;
+    transaction.commit_async().await
+}).await?;
+```
+
+A query that runs very often can be translated once:
+
+```rust
+static OLDER_THAN: LazyLock<CompiledQuery<(i32,), User>> =
+    LazyLock::new(|| CompiledQuery::new(|(age,): (Param<i32>,)| query!(User::query().where_(|u| u.age > age))));
+
+let users = OLDER_THAN.to_list_async(&db, (18,)).await?;
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `CommandTimeout(5)`, `db.Database.SetCommandTimeout(5)` | `db.source().set_command_timeout(Duration::from_secs(5))`, `set_command_timeout_async` |
+| `EnableRetryOnFailure(6, TimeSpan.FromSeconds(30))`, `CreateExecutionStrategy().Execute(...)` | `ExecutionStrategy::retry_on_failure()` with `max_retry_count` and `max_retry_delay`, `execute(...)`, `execute_async(...)` |
+| `EF.CompileQuery((Db db, int age) => ...)`, `EF.CompileAsyncQuery` | `CompiledQuery::new(\|(age,): (Param<i32>,)\| ...)`, `to_list`, `first_or_default` and their `_async` forms |
+
+- A strategy tries again after an error for which `QueryError::is_transient()` holds: the database or a table was locked. Entity Framework has no such strategy for SQLite. What it repeats has to be one transaction or one `save_changes`, or half of it may be done twice.
+- The timeout is about waiting for a lock, not about how long a statement runs. For that, drop the future.
+- A compiled query saves a few microseconds for each run. Rust reads the closures when it compiles the program, and the drivers keep their prepared statements, so that few programs need it. It has no query filters of a context, and a `Param` is no `Option`, since a comparison with `NULL` is another one in SQL.
+
 ### Batches of queries
 
 `batch` and `batch_async` on a `SharedConnection` run several queries together and return their results as a tuple. The queries run under one lock and in one savepoint, so they all see the same state of the database and no other query on the connection runs between them. Pass a tuple of up to eight queries, `Queryable`s for their rows and `Scalar`s for one value, by value or by reference, or a `Vec` of one kind.

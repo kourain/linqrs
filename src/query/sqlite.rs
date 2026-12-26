@@ -154,6 +154,7 @@ impl ToSql for Param<'_> {
 mod shared {
     use std::path::Path;
     use std::sync::{Mutex, MutexGuard};
+    use std::time::Duration;
 
     use rusqlite::{Connection, ErrorCode, Transaction};
 
@@ -163,7 +164,7 @@ mod shared {
     use crate::query::row::read_rows;
     use crate::query::change::next_number;
     use crate::query::interceptor::Running;
-    use crate::query::shared::{SavepointStatement, Scope, Sealed, row_of};
+    use crate::query::shared::{COMMAND_TIMEOUT, SavepointStatement, Scope, Sealed, row_of};
     use crate::query::tracker::TransactionEnd;
     use crate::query::{Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, TableSchema, Value};
 
@@ -210,7 +211,21 @@ mod shared {
         /// let users: Table<User, _> = Table::from_source(conn.clone());
         /// ```
         pub fn open(path: impl AsRef<Path>) -> Result<Self, QueryError> {
-            Connection::open(path).map(Self::new).map_err(QueryError::database)
+            let connection = Connection::open(path).map_err(QueryError::database)?;
+            connection.busy_timeout(COMMAND_TIMEOUT).map_err(QueryError::database)?;
+            Ok(Self::new(connection))
+        }
+
+        /// How long a statement waits from now on while another connection writes, before it fails with "database
+        /// is locked", like `SetCommandTimeout`. It is 30 seconds on a connection from [`open`](Self::open), as in
+        /// Entity Framework, and what the driver has chosen on any other: 5 seconds. The time in which a
+        /// statement runs does not count.
+        ///
+        /// ```ignore
+        /// db.source().set_command_timeout(Duration::from_secs(5))?;
+        /// ```
+        pub fn set_command_timeout(&self, timeout: Duration) -> Result<(), QueryError> {
+            self.lock().busy_timeout(timeout).map_err(QueryError::database)
         }
 
         /// Locks the connection for direct use, such as creating tables. Queries on the

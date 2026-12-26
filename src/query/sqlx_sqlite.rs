@@ -141,6 +141,8 @@ mod shared {
     use std::ops::{Deref, DerefMut};
     use std::str::FromStr;
 
+    use std::time::Duration;
+
     use sqlx::pool::PoolConnection;
     use sqlx::sqlite::SqliteConnectOptions;
     use sqlx::{AssertSqlSafe, Connection as _, SqliteConnection, SqlitePool};
@@ -154,7 +156,7 @@ mod shared {
     use crate::query::change::next_number;
     use crate::query::interceptor::{Interceptors, Running};
     use crate::query::tracker::Save;
-    use crate::query::shared::{SavepointStatement, Scope, Sealed, row_of};
+    use crate::query::shared::{COMMAND_TIMEOUT, SavepointStatement, Scope, Sealed, row_of};
     use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
     use crate::query::{AsyncContext, AsyncDatabase, AsyncExecutor, AsyncStreamExecutor, Batch, EntityValues, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, TableSchema, Value};
@@ -305,11 +307,24 @@ mod shared {
         /// let conn = SharedConnection::connect("sqlite:app.db").await?;
         /// ```
         pub async fn connect(url: &str) -> Result<Self, QueryError> {
-            let mut options = SqliteConnectOptions::from_str(url).map_err(QueryError::database)?;
+            let mut options = SqliteConnectOptions::from_str(url).map_err(QueryError::database)?.busy_timeout(COMMAND_TIMEOUT);
             if !has_mode(url) {
                 options = options.create_if_missing(true);
             }
             SqliteConnection::connect_with(&options).await.map(Self::new).map_err(QueryError::database)
+        }
+
+        /// How long a statement waits from now on while another connection writes, before it fails with "database
+        /// is locked", like `SetCommandTimeout`. It is 30 seconds on a connection from [`connect`](Self::connect),
+        /// as in Entity Framework, and what the pool or the options say on any other: 5 seconds by default. The time
+        /// in which a statement runs does not count.
+        ///
+        /// ```ignore
+        /// db.source().set_command_timeout_async(Duration::from_secs(5)).await?;
+        /// ```
+        pub async fn set_command_timeout_async(&self, timeout: Duration) -> Result<(), QueryError> {
+            let milliseconds = timeout.as_millis().min(i32::MAX as u128);
+            run_text(&mut *self.lock().await?, format!("PRAGMA busy_timeout = {milliseconds}")).await
         }
 
         /// Takes a connection from `pool` and shares it, like a `DbContext` scoped to one

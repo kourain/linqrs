@@ -277,7 +277,9 @@ impl Parts {
             let inside = plain(&sql[pieces[position].end..pieces[end].start]);
             if is_word(position - 1, "check") {
                 let is_named = position > 2 && is_word(position - 3, "constraint");
-                found.checks.push(Check { name: is_named.then(|| name(position - 2)).flatten(), condition: inside });
+                // The name as it is written, for messages.
+                let written = |piece: &Piece| sql[piece.start..piece.end].trim_matches(['"', '`', '[', ']', '\'']).to_owned();
+                found.checks.push(Check { name: is_named.then(|| written(&pieces[position - 2])), condition: inside });
             } else if is_word(position - 1, "as") {
                 found.computed.extend(column.clone().map(|column| (column, inside)));
             }

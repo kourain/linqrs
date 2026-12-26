@@ -9,6 +9,7 @@ use std::fmt;
 #[cfg(feature = "db-sqlite-async")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use super::interceptor::{Interceptor, Interceptors, Log};
 use super::many_to_many::Between;
@@ -43,6 +44,10 @@ pub trait SharedDriver: sealed::Sealed + Sized {
 }
 
 pub(crate) use sealed::Sealed;
+
+/// How long a statement waits for another connection that writes, on a connection that `open` or `connect` makes:
+/// the default of Microsoft.Data.Sqlite. The drivers wait 5 seconds.
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The statements around a group of statements that are all written or none is.
 pub(crate) struct Scope {
