@@ -186,6 +186,26 @@ struct Post {
 
 Without `include`, a `Vec` is empty, as in Entity Framework. It does not tell whether there are posts.
 
+### Loading them later
+
+```rust
+let mut blog = db.blog.find_async(1).await?.unwrap();
+db.blog.entry(&mut blog).collection(|b| b.posts).load_async().await?;              // blog.posts
+db.post.entries(&mut blog.posts).reference(|p| p.author).load_async().await?;      // the author of each post
+```
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `db.Blogs.Entry(blog).Collection(b => b.Posts).Load()` | `db.blog.entry(&mut blog).collection(\|b\| b.posts).load()`, `db.blog.entry(&mut blog).collection(\|b\| b.posts).load_async()` | The posts go into `blog.posts`, so the blog is passed with `&mut`. As in Entity Framework, what is in the list stays, and the others follow it. |
+| `db.Posts.Entry(post).Reference(p => p.Author).Load()` | `db.post.entry(&mut post).reference(\|p\| p.author).load()` | The same, also after `post.author_id` has changed: then the other author comes. |
+| `Collection(b => b.Posts).Query().Where(p => p.Stars > 3).Load()` | `db.blog.entry(&mut blog).collection(\|b\| b.posts.where_(\|p\| p.stars > 3)).load()` | The operators are in the closure, as for `include`. |
+| `Collection(b => b.Posts).Query().Count()` | `db.blog.entry(&mut blog).collection(\|b\| b.posts).query().count_async()` | The same. |
+| `Collection(b => b.Posts).IsLoaded` | `db.blog.entry(&mut blog).collection(\|b\| b.posts).is_loaded()` | The same. `load` runs no query then, also after a filtered `include`. To read the list once more, assign `Vec::new()` first. |
+| `foreach (var post in posts) db.Entry(post).Reference(p => p.Author).Load();` | `db.post.entries(&mut posts).reference(\|p\| p.author).load()` | One query for all posts, and not one for each. |
+| `Load()` twice for an entity that is not tracked | The same | No post comes twice, as it does in Entity Framework. |
+| `db.Entry(newPost).Reference(p => p.Author).Load()`, then `db.Add(newPost)` | `db.post.entry(&mut new_post).reference(\|p\| p.author).load()`, then `db.post.add(&new_post)` | The author is not added again. In Entity Framework, it is when the post was not tracked. |
+| `blog.Posts = newPosts` after `Load()` | `db.post.remove_range(&blog.posts)`, then `blog.posts = new_posts` | After `load`, another list only adds: the blog may be a clone from before, which has no posts. After `include`, the old posts are deleted, as in Entity Framework. |
+
 ### Navigations in closures
 
 | Entity Framework | linqrs | Difference and reason |
@@ -260,12 +280,12 @@ updated.assign_key(&mut blog);          // the id and the blog_id of the new pos
 | --- | --- | --- |
 | `blog.Posts.Add(post)`, `blog.Posts[0].Stars++` | The same on `blog.posts`, then `db.blog.update(&blog)` | The same rows are written, on every level. |
 | `other.Posts.Add(post)` | `other.posts.push(blog.posts.remove(0))`, then `db.blog.update_range([&blog, &other])` | The same: the post moves. The blog that it leaves is passed too, so that the context sees when the post comes back. |
-| `post.Author = author` or `post.AuthorId = 2` | `post.author = Some(author)` or `post.author_id = Some(2)` | The one that has changed counts. When both have, the author does. In Entity Framework, that depends on whether it tracks the other author. |
+| `post.Author = author` or `post.AuthorId = 2` | `post.author = Some(author)` or `post.author_id = Some(2)` | The one that has changed counts. When both have, the author does. As in Entity Framework, it is no change to put the author there whose key the post has already, when the context knows that. |
 | `author.Name = "Ann"`, then `post.Author = author` | Also `db.author.update(&author)` | An author from elsewhere only gives its key, since an old copy, or one with nothing but the key, must not overwrite the row. |
 | `post.Author = null` | `post.author = None; post.author_id = None` | A `None` may only not have been loaded, so it changes nothing by itself. |
 | `blog.Posts.Remove(post)`, `blog.Posts.Clear()` | `blog.posts.remove(0)`, `blog.posts.clear()`, then `db.blog.update(&blog)` | The same: the post is deleted, or its foreign key becomes `NULL` when it is an `Option`. |
 | `blog.Posts = new List<Post>()` | `blog.posts.clear()` | `Vec::new()` deletes nothing, as the posts may only not have been loaded. A `Vec` without memory looks the same then. |
-| `db.Posts.Where(p => p.BlogId == 1).Load()`, which fills `blog.Posts` | `include(|b| b.posts)` for the blog | Only a list that a query loaded, or that was added with its blog, tells what you have taken out. One that you fill yourself only adds. |
+| `db.Posts.Where(p => p.BlogId == 1).Load()`, which fills `blog.Posts` | [`load`](#loading-them-later) for `blog.posts` | A query does not reach the entities that you have. Only a list that a query loaded into the blog, or that was added with it, tells what you have taken out. One that you fill yourself only adds. |
 | `blog.Posts.Remove(post)` for a required key with `DeleteBehavior.Restrict` | The same on `blog.posts` | Entity Framework throws an `InvalidOperationException`, and `save_changes` returns `QueryError::Severed`. |
 | `author.Posts.Remove(post)`, then `post.AuthorId` is `null` | `post.author_id = None` for what you have of the post | The row gets the `NULL`. The context cannot reach your `post`, and its old key counts when you pass it to `update`. |
 | `db.Blogs.Update(blog)` for a graph that is not tracked, such as one from a client | `db.blog.update(&blog)` | The same for the blog and its posts: those with a key are updated, the others added. An author only gives its key. |
@@ -393,7 +413,7 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | --- | --- |
 | Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
 | Many-to-many relations without an entity for the table between | An entity for that table, then `include` and `then_include`. |
-| Lazy loading, `Entry(blog).Collection(b => b.Posts).Load()` | `include`, or a query on the other table. |
+| Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | Migrations generated from the model, `dotnet ef` | SQL by hand. `TableSchema::of::<Post>()` shows the SQL of a table and its indexes. |
 | Parts of a date, such as `p.CreatedAt.Year` | [SQL by hand](#sql-by-hand), or do it in Rust after the query. |
 | Owned and complex types, table inheritance, shadow properties | Fields of the entity itself. |

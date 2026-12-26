@@ -422,6 +422,7 @@ if let Err(QueryError::RowNotFound { .. }) = db.save_changes_async().await {
 | `DetectChanges()` at `SaveChanges` | `update(&entity)`, which compares with the tracked values, also [in the navigations](#saving-a-changed-graph) |
 | `ChangeTracker.Clear()`, `ChangeTracker.Entries()` | `discard_changes()`, `tracked_count()` |
 | `Entry(user).Reload()`, `ReloadAsync()` | `db.user.reload(&mut user)`, `reload_async` |
+| `Entry(blog).Collection(b => b.Posts).Load()`, `Entry(post).Reference(p => p.Author).Load()` | [`db.blog.entry(&mut blog).collection(\|b\| b.posts).load()`](#loading-related-rows-later), and `reference` |
 | `Entry(user).State = EntityState.Detached` | `db.user.detach(&user)` |
 | `[ConcurrencyCheck]` | `#[entity(concurrency_token)]` |
 | `[Timestamp]`, `IsRowVersion()` | `#[entity(row_version)]` on an integer field |
@@ -502,6 +503,39 @@ for blog in &blogs {
 - `add` and `update` save the entities in the navigations too: see [new rows that refer to each other](#new-rows-that-refer-to-each-other) and [saving a changed graph](#saving-a-changed-graph). `remove` deletes the row of the entity alone.
 - The closures of the other operators use these fields too, as in `where_(|p| p.blog.name == "Rust")`: see [navigations in closures](#navigations-in-closures). They need no `include`.
 - Rows that no declared foreign key relates come with a `join` or `left_join`.
+
+### Loading related rows later
+
+When only some of your code needs the related rows, load them into the entity that you have, like `Entry(blog).Collection(b => b.Posts).Load()` in Entity Framework. `collection` chooses a `Vec` of the entity, and `reference` one related entity:
+
+```rust
+let mut blog = db.blog.find_async(1).await?.unwrap();
+let good = query!(db.blog.entry(&mut blog).collection(|b| b.posts).query().where_(|p| p.stars > 3)).count_async().await?;
+
+if good > 0 {
+    db.blog.entry(&mut blog).collection(|b| b.posts).load_async().await?;              // blog.posts
+    db.post.entries(&mut blog.posts).reference(|p| p.author).load_async().await?;      // the author of each post, with one query
+}
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `db.Blogs.Entry(blog).Collection(b => b.Posts).Load()`, `LoadAsync()` | `db.blog.entry(&mut blog).collection(\|b\| b.posts).load()?`, `load_async().await?` |
+| `db.Posts.Entry(post).Reference(p => p.Author).Load()` | `db.post.entry(&mut post).reference(\|p\| p.author).load()?` |
+| `Collection(b => b.Posts).Query().Where(p => p.Stars > 3).Load()` | `collection(\|b\| b.posts.where_(\|p\| p.stars > 3)).load()?`, in `query!` |
+| `Collection(b => b.Posts).Query().Count()` | `collection(\|b\| b.posts).query().count().execute()?` |
+| `Collection(b => b.Posts).Query().Include(p => p.Author).Load()` | `load` for the posts, then `db.post.entries(&mut blog.posts).reference(\|p\| p.author).load()?` |
+| `Collection(b => b.Posts).IsLoaded` | `collection(\|b\| b.posts).is_loaded()` |
+| `Load()` for each of several blogs, with a query for each | `db.blog.entries(&mut blogs).collection(\|b\| b.posts).load()?`, one query for all, with 500 keys at a time |
+
+- What is in the list stays there, with your changes, and the others follow it. A post that you have taken out of a list that was loaded does not come back.
+- `load` runs no query for what is there already: a list that a query has loaded, or an author whose key is that in `author_id`. As in Entity Framework, a list of a filtered `include` counts as loaded, while a `load` with `where_`, `order_by`, `skip` or `take` in its closure always runs. To read a list once more, assign `Vec::new()` first.
+- After you have changed `post.author_id`, `load` puts the author with that key in the place of the other one, or `None` when there is none. A field without `Option` follows its foreign key too, and `load` fails with `QueryError::NoElements` when it finds nothing for it. An author that you have put there yourself stays.
+- From then on, the context knows the posts like those of an `include`: `update(&blog)` [saves what you change](#saving-a-changed-graph) in them, and deletes those that you take out of the list. An author that you load into a new post only gives its key, like one from elsewhere, until `add` or `update` was given the post.
+- `load` needs `&mut blog`, so a function that only borrows the blog loads the posts into a clone. The blog itself stays without them, and `update(&blog)` only adds what is in its list. When this is another list than the loaded one, the context cannot see which of the two blogs it is given. So `blog.posts = vec![..]` deletes no posts after a `load`, as it does after an `include`: pass the old ones to `db.post.remove_range(&blog.posts)` first, or change the list that was loaded.
+- An entity that the context does not track, such as one of an `as_no_tracking` query, gets entities that are not tracked either, as in Entity Framework. Nobody knows then what is loaded, so that a list is read each time, but nothing comes into it twice.
+- As in Entity Framework, a post that waits to be deleted, or to move to another blog, does not come into the list. Otherwise, `load` finds what is saved, like any query, so a new post is not there before `save_changes`. The [query filters](#query-filters) of the related table apply, unless you start from `db.blog.ignore_query_filters()`.
+- Without a context, `Blog::query().entry(&mut blog).collection(|b| b.posts)` runs with `load_on(&connection)` or `load_on_async(&pool)`.
 
 ### Streaming rows
 
@@ -831,7 +865,7 @@ updated.assign_key(&mut blog);      // the id and the blog_id of the new post
 | `blog.Posts[0].Title = "Changed"`, `blog.Posts.Add(post)` | the same on `blog.posts`, then `db.blog.update(&blog)` |
 | `blog.Posts.Remove(post)`, `blog.Posts.Clear()` | `blog.posts.remove(0)`, `blog.posts.clear()`, then `update`, which deletes the posts |
 | `other.Posts.Add(blog.Posts[0])` | `other.posts.push(blog.posts.remove(0))`, then `update` for both blogs, in any order |
-| `post.Author = author`, `post.AuthorId = 2` | `post.author = Some(author)`, `post.author_id = Some(2)`: what has changed counts, and the navigation when both have |
+| `post.Author = author`, `post.AuthorId = 2` | `post.author = Some(author)`, `post.author_id = Some(2)`: what has changed counts, and the navigation when both have. It is no change to put the author there whose key the post has already |
 | `post.Author = null` | `post.author_id = None`, and `post.author = None` |
 
 - An entity has changed when it is not as the same place of the graph was when the context last saw it: when a query returned the graph, or `add` or `update` was given it. So a graph can be older than what another copy of a row has saved since, and it takes nothing back. The entity that you pass itself is compared with its row, as [above](#tracking-and-concurrency).
@@ -845,8 +879,8 @@ updated.assign_key(&mut blog);      // the id and the blog_id of the new post
 - An entity that another one refers to, such as an author, only gives its key when it comes from elsewhere: another query, or a value with the key and nothing else. Call `update` for its own changes. Entity Framework saves these too, and overwrites the whole row of one that it does not know.
 - An entity that you take out of a list is deleted, and the database deletes what refers to it, as for `remove`. When its foreign key is an `Option`, the entity stays, and the key becomes `NULL`. Both are as in Entity Framework, whatever `on_delete` says about the key. Only when that is `Restrict` or `NoAction`, and the key cannot be `NULL`, nothing can become of the entity: `save_changes` fails with `QueryError::Severed`, where Entity Framework throws. An `Option` such as `blog.header` holds one entity, so another one in its place deletes it.
 - It stays when it comes into another list before the save, or into the same one again, or when you pass it to `update` itself. What you have of it still has the old foreign key, which counts then.
-- `update` deletes only what a list surely held: a query loaded it with `include`, or the context added the blog with it. The list of a blog that was loaded without its posts only adds, and so does an empty `Vec` that nobody has filled, such as `Vec::new()` or what `std::mem::take` leaves. A `None` says nothing either. A `Vec` that you empty with `clear`, `remove`, `retain` or `drain` has still its memory, which tells the context that all is taken out.
-- A list that a query has returned is known by its memory, until you have put two or more into it. When another query has returned the blog too, a list that you have made anew, or that has grown so, may also be one for that copy. So the context may delete nothing when such a list has only new posts, or posts that a query has returned on their own, or when it is just as the list of that copy. Load what you do not give back with `as_no_tracking()`.
+- `update` deletes only what a list surely held: a query loaded it with `include` or [`load`](#loading-related-rows-later), or the context added the blog with it. The list of a blog that was loaded without its posts only adds, and so does an empty `Vec` that nobody has filled, such as `Vec::new()` or what `std::mem::take` leaves. A `None` says nothing either. A `Vec` that you empty with `clear`, `remove`, `retain` or `drain` has still its memory, which tells the context that all is taken out.
+- A list that a query has returned is known by its memory, until you have put two or more into it. When another query has returned the blog too, a list that you have made anew, or that has grown so, may also be one for that copy. So the context may delete nothing when such a list has only new posts, or posts that a query has returned on their own, or when it is just as the list of that copy. Load what you do not give back with `as_no_tracking()`. After a `load`, the blog as it was before counts as another copy, since a clone is still so. The list has room for twice as many posts then, and 16 more.
 - A blog from elsewhere, such as the body of a request, is taken for the one that the context has loaded, so that the posts that it lacks are deleted. So is another copy of the blog into which you put some of the posts that have come with the loaded one. Entity Framework refuses a second instance. A context that has loaded nothing deletes nothing.
 - Before the save, `update` can be called again: its new entities take the place of those that the last call added. They have no keys yet, so the context finds out which one each is by what is in them and by their order: as little as possible has changed. When you change so much that nobody could tell them apart, save in between. After a save that failed, correct the graph and pass it once more.
 - After the save, call `assign_key`. A new entity that was saved, and that `update` is given again without its key, would be added twice: the save fails with `QueryError::KeyNotAssigned` instead. `assign_key` also writes the new row versions of the entities in the navigations. It writes into the graph that you give it, so call it for a clone from before too, or clone the graph afterwards.

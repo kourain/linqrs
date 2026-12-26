@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::tracker::{Tracker, TransactionEnd};
-use super::{Added, Change, DataSource, EntityValues, Queryable, RawSql, Scalar, Snapshot, SqlRow, SqlRows, Unordered, Updated, Value};
+use super::{Added, Change, DataSource, EntityValues, Lookup, Queryable, RawSql, Scalar, Snapshot, SqlRow, SqlRows, Unordered, Updated, Value};
 
 mod sealed {
     pub trait Sealed {}
@@ -285,6 +285,19 @@ impl<C: SharedDriver> DataSource for SharedConnection<C> {
 
     fn track(&self, snapshots: Vec<Snapshot>) {
         self.tracker().load(snapshots);
+    }
+
+    fn look_up<E: EntityValues>(&self, entity: &E, position: usize, is_whole: bool) -> Lookup {
+        self.tracker().look_up(entity, position, is_whole)
+    }
+
+    fn leaving<T: EntityValues>(&self, rows: &[Vec<Value>], columns: &[usize]) -> Vec<bool> {
+        let tracker = self.tracker();
+        rows.iter().map(|values| tracker.is_leaving::<T>(values, columns)).collect()
+    }
+
+    fn track_loaded<E: EntityValues>(&self, entity: &E, lookup: Lookup) {
+        self.tracker().load_more(entity, lookup);
     }
 }
 

@@ -13,6 +13,7 @@ use std::sync::{Arc, Weak};
 use super::change::{Lineage, next_number};
 use super::copies::{Before, Graphs, Others, Outcome, Severed};
 use super::graph::Taken;
+use super::navigation::is_unnumbered;
 use super::order::{Ties, in_write_order};
 use super::snapshot::{Generated, Given, KeySlot, Lists, Snapshot, address_of, next_time};
 use super::temporary::Reference;
@@ -305,11 +306,6 @@ pub(crate) enum Standing {
     Deleted,
 }
 
-/// Whether the database has yet to generate the key of an entity with `values`.
-pub(crate) fn is_unnumbered<E: EntityValues>(values: &[Value]) -> bool {
-    E::GENERATED.first().is_some_and(|&key| values[key] == Value::Int(0))
-}
-
 #[derive(Default)]
 pub(crate) struct Tracker {
     /// The changes waiting for `save_changes`, in the order they were queued. A second change of
@@ -416,7 +412,7 @@ impl Tracker {
 
     /// Records an entity in a navigation, and those that its own ones hold. Returns whether pending changes
     /// start from one of their rows.
-    fn load_graph(&mut self, snapshot: &Arc<Snapshot>) -> bool {
+    pub(crate) fn load_graph(&mut self, snapshot: &Arc<Snapshot>) -> bool {
         let changed_pending = snapshot.related.iter().fold(false, |changed, related| self.load_graph(&related.snapshot) | changed);
         let Some(row) = RowId::of_snapshot(snapshot) else {
             return changed_pending;
@@ -486,10 +482,14 @@ impl Tracker {
         self.rows.get(row).is_none_or(|known| known.is_alone)
     }
 
-    /// The lists that the program got as a whole of the entity of `row`, when the context has not seen this copy
-    /// with others yet.
-    pub(crate) fn whole_lists(&self, row: &RowId) -> Lists {
-        if self.rows.get(row).is_some_and(|known| known.is_added) { Lists::ALL } else { Lists::default() }
+    /// The lists that the program got as a whole of the entity of `row`, which was `before` when the context last saw
+    /// this copy with others.
+    pub(crate) fn whole_lists(&self, row: &RowId, before: Option<&Snapshot>) -> Lists {
+        match before.filter(|before| !before.is_partial) {
+            Some(before) => before.whole_lists(),
+            None if self.rows.get(row).is_some_and(|known| known.is_added) => Lists::ALL,
+            None => before.map_or_else(Lists::default, Snapshot::whole_lists),
+        }
     }
 
     /// What is known of `row` once the pending changes are written.
@@ -527,7 +527,7 @@ impl Tracker {
     }
 
     /// Computes the rows as the pending changes leave them.
-    fn refresh_pending(&mut self) {
+    pub(crate) fn refresh_pending(&mut self) {
         self.pending.clear();
         let changes = std::mem::take(&mut self.changes);
         for (position, change) in changes.iter().enumerate() {
@@ -647,6 +647,23 @@ impl Tracker {
     /// Whether the row of an entity that a save added is still there, as far as the context knows.
     pub(crate) fn has_row(&self, row: &RowId) -> bool {
         self.known(row).is_some()
+    }
+
+    /// Whether the row of `T` with `values` leaves the one to which it refers with the foreign key in `columns`: the
+    /// pending changes delete it, or give it another one, or the next save finds that it cannot be without it.
+    pub(crate) fn is_leaving<T: EntityValues>(&self, values: &[Value], columns: &[usize]) -> bool {
+        if self.pending.is_empty() && self.graphs.severed.is_empty() {
+            return false;
+        }
+        RowId::of::<T>(values).is_some_and(|row| {
+            let leaves = |known: &Option<KnownRow>| known.as_ref().is_none_or(|known| !known.has_same(columns, values));
+            self.severed_from(&row) == Some(columns) || self.pending.get(&row).is_some_and(leaves)
+        })
+    }
+
+    /// The values of `row` once the pending changes are written.
+    pub(crate) fn values_of_row(&self, row: &RowId) -> Option<Arc<[Value]>> {
+        self.known(row).map(|known| Arc::clone(&known.values))
     }
 
     /// The last changes of `row` when they insert it and the running save does not write them.

@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use super::expr::{BinaryOp, Node};
 use super::joins::{Hop, Origin, column};
 use super::required;
-use super::value::ValueKey;
+use super::value::{ValueKey, is_empty};
 use super::{Entity, EntityValues, Expr, FromRow, IntoExpr, Ordered, QueryError, QueryModel, QueryOperand, Queryable, RowReader, Unordered, Value};
 
 /// Which columns relate an entity to the entities of one of its navigations.
@@ -584,7 +584,7 @@ impl<T: Entity, O> FilteredNavigation<T, O> {
 /// The orders that a condition can follow: not [`Paged`], since the page would count what the
 /// condition leaves out.
 #[diagnostic::on_unimplemented(
-    message = "`skip` and `take` end the closure of an `include`",
+    message = "`skip` and `take` end the closure that chooses a navigation",
     label = "called after `skip` or `take`",
     note = "call `where_` and `order_by` before `skip` and `take`"
 )]
@@ -709,6 +709,48 @@ impl<T: Entity + FromRow> IncludedNavigation for RequiredNavigation<T> {
     }
 }
 
+/// What the closure of `collection` returns: a navigation to a list, such as `b.posts`, also with
+/// `where_`, `order_by`, `skip` or `take`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is no list of related entities, so `collection` cannot load it",
+    label = "expected a field such as `posts: Vec<Post>`",
+    note = "`reference` loads a field that holds one entity, such as `author: Option<Author>`"
+)]
+pub trait CollectionNavigation: IncludedNavigation {}
+
+impl<T: Entity + FromRow> CollectionNavigation for Navigation<T, Vec<T>> {}
+
+impl<T: Entity + FromRow, O> CollectionNavigation for FilteredNavigation<T, O> {}
+
+/// What the closure of `reference` returns: a navigation to one entity, such as `p.author`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is no navigation to one entity, so `reference` cannot load it",
+    label = "expected a field such as `author: Option<Author>`",
+    note = "`collection` loads a field that holds a list, such as `posts: Vec<Post>`"
+)]
+pub trait ReferenceNavigation: IncludedNavigation {
+    /// What a query of its own reads, also for an entity that is in the rows of the one that refers to it.
+    #[doc(hidden)]
+    fn into_query(self) -> Related;
+}
+
+impl<T: Entity + FromRow> ReferenceNavigation for Navigation<T, Option<T>> {
+    fn into_query(self) -> Related {
+        self.into_related()
+    }
+}
+
+impl<T: Entity + FromRow> ReferenceNavigation for RequiredNavigation<T> {
+    fn into_query(self) -> Related {
+        let navigation = FilteredNavigation {
+            position: self.position,
+            link: self.hop.link,
+            query: T::query(),
+        };
+        navigation.into_related()
+    }
+}
+
 /// The values of the columns that relate a row to others.
 pub(crate) type RowKey = Vec<ValueKey>;
 
@@ -740,7 +782,7 @@ pub(crate) struct LoadedStep {
 
 impl Loaded {
     /// The rows of `step` that relate to the row `parent` of the step before it.
-    fn related(&self, step: usize, parent: usize) -> Vec<usize> {
+    pub(crate) fn related(&self, step: usize, parent: usize) -> Vec<usize> {
         let step = &self.steps[step];
         step.groups.get(&step.parent_keys[parent]).cloned().unwrap_or_default()
     }
@@ -766,10 +808,28 @@ impl Loaded {
                 && parent == step
             {
                 let rows = if self.steps[child].is_within { vec![row] } else { self.related(child, row) };
-                entity.set_related(navigation, RelatedRows { loaded: self, step: child, rows })?;
+                let rows = RelatedRows {
+                    loaded: self,
+                    step: child,
+                    rows,
+                    is_added: false,
+                };
+                entity.set_related(navigation, rows)?;
             }
         }
         Ok(())
+    }
+
+    /// Reads the entities of `rows`, those of the only step, into the navigation at `position` of `entity`, which
+    /// the program has already.
+    pub(crate) fn add_to<E: Entity>(&mut self, entity: &mut E, position: usize, rows: Vec<usize>) -> Result<(), QueryError> {
+        let rows = RelatedRows {
+            loaded: self,
+            step: 1,
+            rows,
+            is_added: true,
+        };
+        entity.set_related(position, rows)
     }
 }
 
@@ -779,26 +839,67 @@ pub struct RelatedRows<'l> {
     loaded: &'l mut Loaded,
     step: usize,
     rows: Vec<usize>,
+    /// Whether the program has the entity already, and only this navigation is loaded.
+    is_added: bool,
 }
 
 impl RelatedRows<'_> {
-    pub fn many<T: Entity + FromRow>(self) -> Result<Vec<T>, QueryError> {
+    /// Adds the entities to `list`, after those that are there.
+    pub fn many<T: Entity + FromRow>(self, list: &mut Vec<T>) -> Result<(), QueryError> {
         // One without entities has memory too, which tells that it was loaded. There is room for more, also when
         // the program adds one: a list that it makes itself is full, so that this is no such one when it gets the
-        // same memory. Neither is a `Vec` that grows, which doubles its room: that is never odd.
-        let mut entities = Vec::with_capacity((self.rows.len() + 2) | 1);
+        // same memory. Neither is a `Vec` that grows, which doubles its room: that is never odd. Nothing but its
+        // memory may tell a list that was added from one of a copy without it, so that it gets more room.
+        let count = list.len() + self.rows.len();
+        let room = if self.is_added { count + 16 } else { 2 };
+        let mut entities = Vec::with_capacity((count + room) | 1);
         for row in self.rows {
             entities.push(self.loaded.read(self.step, row)?);
         }
-        Ok(entities)
+        let there = list.len();
+        entities.append(list);
+        entities.rotate_right(there);
+        *list = entities;
+        Ok(())
     }
 
     pub fn one<T: Entity + FromRow>(self) -> Result<Option<T>, QueryError> {
         self.rows.first().map(|row| self.loaded.read(self.step, *row)).transpose()
     }
 
-    /// Goes on with the navigations of an entity that its row had already.
-    pub fn fill<T: Entity>(self, entity: &mut T) -> Result<(), QueryError> {
-        self.rows.into_iter().try_for_each(|row| self.loaded.fill(self.step, row, entity))
+    /// Goes on with the navigations of an entity that its row had already. One of a row of its own takes its place.
+    pub fn fill<T: Entity + FromRow>(self, entity: &mut T) -> Result<(), QueryError> {
+        let is_within = self.loaded.steps[self.step].is_within;
+        for row in self.rows {
+            if is_within {
+                self.loaded.fill(self.step, row, entity)?;
+            } else {
+                *entity = self.loaded.read(self.step, row)?;
+            }
+        }
+        Ok(())
     }
+}
+
+/// Whether the database has yet to generate the key of an entity with `values`.
+pub(crate) fn is_unnumbered<E: EntityValues>(values: &[Value]) -> bool {
+    E::GENERATED.first().is_some_and(|&key| values[key] == Value::Int(0))
+}
+
+/// Whether an entity has neither a key nor other values, and holds none that has: one that only fills a
+/// field without `Option`, such as `Blog::default()` beside the `blog_id` that counts.
+pub(crate) fn is_blank<E: EntityValues>(entity: &E, values: &[Value]) -> bool {
+    struct Blank(bool);
+
+    impl RelatedVisitor for Blank {
+        fn visit<'e, T: EntityValues + 'e>(&mut self, _: usize, _: Link, _: Memory, mut entities: impl Iterator<Item = &'e T>) {
+            self.0 = self.0 && entities.all(|entity| is_blank(entity, &entity.values()));
+        }
+    }
+
+    let mut related = Blank(values.iter().all(is_empty));
+    if related.0 {
+        entity.visit_related(&mut related);
+    }
+    related.0
 }

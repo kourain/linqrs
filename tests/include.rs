@@ -334,6 +334,22 @@ fn a_key_of_several_columns_relates_entities() {
     let reserved = Reserved::query().to_list_on(&connection).unwrap();
     assert_eq!(reserved.iter().map(|booking| (booking.id, booking.seat.hall.as_str(), booking.seat.number)).collect::<Vec<_>>(), [(1, "A", 1), (2, "B", 1), (3, "A", 1)]);
     assert!(reserved.iter().all(|booking| booking.hall == booking.seat.hall && booking.number == booking.seat.number));
+
+    // The same for entities that are there already.
+    let mut seats = Seat::query().to_list_on(&connection).unwrap();
+    Seat::query().entries(&mut seats).collection(|s| s.bookings).load_on(&connection).unwrap();
+    assert_eq!(seats.iter().map(|seat| seat.bookings.iter().map(|booking| booking.id).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![1, 3], vec![], vec![2]]);
+    let related = Seat::query().entries(&mut seats[..2]).collection(|s| s.bookings).query();
+    assert_eq!(related.to_sql(&Postgres).sql, r#"SELECT "id", "hall", "number" FROM "bookings" WHERE "hall" = $1 AND "number" = $2 OR "hall" = $3 AND "number" = $4"#);
+    assert_eq!(related.to_list_on(&connection).unwrap().len(), 2);
+    let mut bookings = Booking::query().to_list_on(&connection).unwrap();
+    Booking::query().entries(&mut bookings).reference(|b| b.seat).load_on(&connection).unwrap();
+    assert_eq!(bookings.iter().map(|booking| booking.seat.as_ref().map(|seat| (seat.hall.as_str(), seat.number))).collect::<Vec<_>>(), [Some(("A", 1)), Some(("B", 1)), Some(("A", 1)), None, None]);
+    // Only a part of the key is there.
+    assert_eq!(Booking::query().entry(&mut bookings[3]).reference(|b| b.seat).query().to_sql(&Postgres).sql, r#"SELECT "hall", "number" FROM "seats" WHERE 1 = 0"#);
+    (bookings[0].hall, bookings[1].number) = ("B".into(), None);
+    Booking::query().entries(&mut bookings[..2]).reference(|b| b.seat).load_on(&connection).unwrap();
+    assert_eq!(bookings[..2].iter().map(|booking| booking.seat.as_ref().map(|seat| (seat.hall.as_str(), seat.number))).collect::<Vec<_>>(), [Some(("B", 1)), None]);
 }
 
 // The queries
@@ -756,6 +772,28 @@ fn navigations_have_the_query_filters_of_their_table() {
     db.on_model_creating();
     assert_eq!(posts(&db)[0], [1]);
     assert_eq!(ids(&query!(before.include(|b| b.posts)).first().execute().unwrap().posts), [1, 2, 3]);
+}
+
+/// `load` is a query of the related table, like any other one.
+#[test]
+fn a_load_has_the_query_filters_of_the_related_table() {
+    let db = Filtered::new(open().source().clone(), 4);
+    let mut blog = db.blog.find(1).execute().unwrap().unwrap();
+    db.blog.entry(&mut blog).collection(|b| b.posts).load().unwrap();
+    assert_eq!(ids(&blog.posts), [1, 3]);
+    db.post.entries(&mut blog.posts).reference(|p| p.author).load().unwrap();
+    assert_eq!(blog.posts.iter().map(|post| post.author.is_some()).collect::<Vec<_>>(), [true, false]);
+    assert_eq!(db.blog.entry(&mut blog).collection(|b| b.posts).query().count().execute().unwrap(), 2);
+    let ignored = db.blog.ignore_query_filters();
+    assert_eq!(ignored.entry(&mut blog).collection(|b| b.posts).query().count().execute().unwrap(), 3);
+    query!(ignored.entry(&mut blog).collection(|b| b.posts.order_by(|p| p.id))).load().unwrap();
+    assert_eq!(ids(&blog.posts), [1, 3, 2]);
+    // Nothing takes the place of one that must be there.
+    let mut comment = db.comment.find(2).execute().unwrap().unwrap();
+    comment.writer_id = 2;
+    assert!(matches!(db.comment.entry(&mut comment).reference(|c| c.writer).load(), Err(QueryError::NoElements)));
+    db.comment.ignore_query_filters().entry(&mut comment).reference(|c| c.writer).load().unwrap();
+    assert_eq!(comment.writer.name, "Tom");
 }
 
 #[test]

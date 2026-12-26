@@ -262,6 +262,8 @@ fn one_that_nothing_deletes_needs_a_holder() {
     let (db, mut shelf) = open_shelves();
     shelf.left.clear();
     db.shelf.update(&shelf);
+    query!(db.shelf.entry(&mut shelf).collection(|s| s.left.where_(|l| l.id > 0))).load().unwrap();
+    assert!(shelf.left.is_empty(), "a load does not bring it back");
     let error = db.save_changes().unwrap_err();
     assert!(matches!(error, QueryError::Severed { table: "left_alone", principal: "shelves" }));
     assert!(error.to_string().starts_with("an entity of `left_alone` was taken out of its entity of `shelves`"), "{error}");

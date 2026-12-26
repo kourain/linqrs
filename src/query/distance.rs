@@ -1,38 +1,39 @@
 //! How much an entity is unlike a snapshot of it. A context finds out with this which copy of a row it is given,
 //! and which of the new entities each one is.
 
-use std::collections::HashMap;
-
+use super::copies::Overview;
 use super::navigation::{Link, Memory, RelatedVisitor};
 use super::snapshot::{ByKey, ByValues, Snapshot};
-use super::tracker::{KnownRow, RowId};
+use super::tracker::RowId;
 use super::value::{ValueKey, is_empty, is_same};
 use super::{EntityValues, Value};
 
 impl Snapshot {
     /// How much `entity` is unlike what the program had.
     pub(crate) fn distance<E: EntityValues>(&self, entity: &E) -> Distance {
-        self.measure(&[], entity, None)
+        self.measure(&[], entity, None, false)
     }
 
-    /// The same for one in the list of its holder, to which it refers with the foreign key in `columns`:
-    /// whether that or the navigation beside it has changed is told apart.
+    /// The same for one without a row in the list of its holder, to which it refers with the foreign key in
+    /// `columns`: whether that or the navigation beside it has changed is told apart. It is no change that an entity
+    /// is there to which it referred already, as nobody knows what `load` has put into it.
     pub(crate) fn distance_in<E: EntityValues>(&self, columns: &[usize], entity: &E) -> Distance {
-        self.measure(columns, entity, None)
+        self.measure(columns, entity, None, true)
     }
 
-    /// How much `entity` is unlike this one of several copies. What is known of the `rows` tells which entities
-    /// have come into its lists from elsewhere.
-    pub(crate) fn distance_among<E: EntityValues>(&self, entity: &E, rows: &HashMap<RowId, KnownRow>) -> Distance {
-        self.measure(&[], entity, Some(rows))
+    /// How much `entity` is unlike this one of several copies. The `overview` tells which entities have come into its
+    /// lists from elsewhere, and which `load` has filled.
+    pub(crate) fn distance_among<E: EntityValues>(&self, entity: &E, overview: Overview<'_>) -> Distance {
+        self.measure(&[], entity, Some(overview), false)
     }
 
-    fn measure<E: EntityValues>(&self, columns: &[usize], entity: &E, rows: Option<&HashMap<RowId, KnownRow>>) -> Distance {
+    fn measure<E: EntityValues>(&self, columns: &[usize], entity: &E, overview: Option<Overview<'_>>, is_new: bool) -> Distance {
         let values = entity.values();
         let mut measure = Measure {
             snapshot: self,
             values: &values,
-            rows,
+            overview,
+            is_new,
             holder_key: columns,
             distance: Distance {
                 own: self.own_distance(columns, &values),
@@ -78,8 +79,8 @@ pub(crate) struct Distance {
     /// Whether one of its own is in the memory in which a query returned it, without room for more. One that the
     /// program makes has as much as it needs too.
     pub(crate) is_full: bool,
-    /// The same with room for more, so that it is surely that list.
-    pub(crate) is_loaded: bool,
+    /// The number of those with room for more, so that they are surely these lists.
+    pub(crate) loaded: usize,
     /// The number of those among them in whose place a new one came, when there can only be one.
     pub(crate) replaced: usize,
     /// The number of the new entities that are no longer there, which tells as little.
@@ -110,7 +111,9 @@ struct Measure<'a> {
     snapshot: &'a Snapshot,
     /// Those of the entity.
     values: &'a [Value],
-    rows: Option<&'a HashMap<RowId, KnownRow>>,
+    overview: Option<Overview<'a>>,
+    /// Whether it has no row.
+    is_new: bool,
     /// The columns of the foreign key to its holder.
     holder_key: &'a [usize],
     distance: Distance,
@@ -118,9 +121,9 @@ struct Measure<'a> {
 
 /// Whether `entity`, one of those in the navigations of another one, has the last version of its row. The program
 /// can have got that in any copy, by an update of the entity alone or by another query.
-fn has_last_version<T: EntityValues>(entity: &T, rows: Option<&HashMap<RowId, KnownRow>>) -> bool {
+fn has_last_version<T: EntityValues>(entity: &T, overview: Option<Overview<'_>>) -> bool {
     let values = entity.values();
-    let known = RowId::of::<T>(&values).and_then(|row| rows?.get(&row));
+    let known = RowId::of::<T>(&values).and_then(|row| overview?.rows.get(&row));
     known.zip(T::ROW_VERSION).is_some_and(|(known, version)| known.has_same(&[version], &values))
 }
 
@@ -146,8 +149,8 @@ impl RelatedVisitor for Measure<'_> {
         // One that refers to another entity, as its row does, comes from that, also when it was here before.
         let comes_from_elsewhere = |values: &[Value]| {
             let is_linked = || link.entity.iter().zip(link.related).all(|(&own, &other)| is_same(&self.values[own], &values[other]));
-            let is_saved = |rows: &HashMap<RowId, KnownRow>| RowId::of::<T>(values).and_then(|row| rows.get(&row)).is_some_and(|known| known.has_same(link.related, values));
-            !link.on_dependent && !is_linked() && self.rows.is_some_and(is_saved)
+            let is_saved = |overview: Overview<'_>| RowId::of::<T>(values).and_then(|row| overview.rows.get(&row)).is_some_and(|known| known.has_same(link.related, values));
+            !link.on_dependent && !is_linked() && self.overview.is_some_and(is_saved)
         };
         for entity in entities {
             count += 1;
@@ -171,13 +174,24 @@ impl RelatedVisitor for Measure<'_> {
                 new.take(&values.into_iter().map(ValueKey).collect::<Vec<_>>(), |position| is_left[position])
             };
             let Some(position) = position else {
+                let values = entity.values();
+                let referred = |(&column, &key): (&usize, &usize)| is_same(&self.snapshot.values[column], &values[key]);
+                if self.is_new && link.on_dependent && link.entity.iter().zip(T::KEY).all(referred) {
+                    continue;
+                }
                 all.foreign += usize::from(has_key);
                 has_new |= !has_key;
                 *if has_key { &mut others } else { &mut all.new } += size_of(entity);
                 continue;
             };
-            let mut distance = related[position].snapshot.measure(&[], entity, self.rows);
-            if distance.own >= OTHER_VERSION && has_last_version(entity, self.rows) {
+            let snapshot = &related[position].snapshot;
+            let mut distance = snapshot.measure(&[], entity, self.overview, self.is_new);
+            if let Some(overview) = self.overview.filter(|_| distance.foreign > 0) {
+                // `load` may have put them there, which was given this one on its own.
+                let loaded = overview.with_loads(entity, snapshot).map(|loaded| loaded.measure(&[], entity, self.overview, false));
+                distance = loaded.chain([distance]).min_by_key(Distance::changes).expect("there is the first one");
+            }
+            if distance.own >= OTHER_VERSION && has_last_version(entity, self.overview) {
                 distance.own = T::COLUMNS.len();
             }
             all.new += distance.new;
@@ -206,7 +220,8 @@ impl RelatedVisitor for Measure<'_> {
         let place = self.snapshot.place_in(position, memory);
         all.is_in_place |= place.is_some();
         if place.is_some_and(|place| place.is_loaded) {
-            *if memory.has_room(count) { &mut all.is_loaded } else { &mut all.is_full } = true;
+            all.loaded += usize::from(memory.has_room(count));
+            all.is_full |= !memory.has_room(count);
         }
         if place.is_some() {
             all.in_place += left;

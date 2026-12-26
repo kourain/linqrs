@@ -230,7 +230,7 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
         expansion.items.extend(navigation.warning(owner));
         let is_boxed = navigation.shape.is_boxed;
         let load = match navigation.shape.kind {
-            Kind::Many => quote!(self.#name = rows.many()?),
+            Kind::Many => quote!(rows.many(&mut self.#name)?),
             Kind::One if is_boxed => quote!(self.#name = rows.one()?.map(::std::boxed::Box::new)),
             Kind::One => quote!(self.#name = rows.one()?),
             Kind::Required if is_boxed => quote!(rows.fill(&mut *self.#name)?),

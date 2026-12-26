@@ -9,7 +9,7 @@ use super::entity::assert_key;
 use super::graph::{untracked_add, untracked_update};
 use super::row::read_rows;
 use super::{Migration, TableSchema};
-use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Ordered, QueryError, QueryModel, QuerySource, Queryable, RawSql, Scalar, Snapshot, SqlQuery, SqlRow, SqlRows, SqlValue, Unordered, Updated};
+use super::{Added, Assignments, AsyncExecutor, Change, EntityValues, Executor, Expr, FromRow, KeyValue, Lookup, Ordered, QueryError, QueryModel, QuerySource, Queryable, RawSql, Scalar, Snapshot, SqlQuery, SqlRow, SqlRows, SqlValue, Unordered, Updated, Value};
 
 /// A query over the whole table of `E` that runs on `S`, like `DbSet<E>`. It is a
 /// [`Queryable`], so every operator applies to it, and operators take `&self`, so a table
@@ -54,6 +54,28 @@ pub trait DataSource: Clone {
     #[doc(hidden)]
     fn track(&self, snapshots: Vec<Snapshot>) {
         let _ = snapshots;
+    }
+
+    /// What `load` has to look up for the navigation at `position` of `entity`, as far as the source knows what is
+    /// loaded and what the program has changed since. `is_whole` tells whether it loads all rows.
+    #[doc(hidden)]
+    fn look_up<E: EntityValues>(&self, entity: &E, position: usize, is_whole: bool) -> Lookup {
+        let _ = is_whole;
+        Lookup::untracked(entity, position)
+    }
+
+    /// Which of the `rows` that `load` has read leave the entity to which they refer with the foreign key in `columns`,
+    /// once the source writes what the program has changed: it deletes them, or they come to another one.
+    #[doc(hidden)]
+    fn leaving<T: EntityValues>(&self, rows: &[Vec<Value>], columns: &[usize]) -> Vec<bool> {
+        let _ = columns;
+        vec![false; rows.len()]
+    }
+
+    /// Records what `load` has put into the navigation of `entity` for this `lookup`.
+    #[doc(hidden)]
+    fn track_loaded<E: EntityValues>(&self, entity: &E, lookup: Lookup) {
+        let _ = (entity, lookup);
     }
 }
 

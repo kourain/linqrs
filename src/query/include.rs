@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::filters::Ignored;
+use super::filters::{ContextFilters, Ignored};
 use super::navigation::{Link, Loaded, LoadedStep, Related, RowKey, Rows};
 use super::value::ValueKey;
 use super::{
@@ -19,24 +19,31 @@ const KEYS_PER_QUERY: usize = 500;
 
 /// The related entities that an include loads.
 #[derive(Debug, Clone)]
-struct Step {
+pub(super) struct Step {
     /// The step of the entities that have the navigation: 0 for the entities of the query, which
     /// come before the steps of an [`Include`].
-    parent: usize,
+    pub(super) parent: usize,
     /// The position of the navigation in them.
-    navigation: usize,
-    rows: Rows,
-    columns: &'static [&'static str],
+    pub(super) navigation: usize,
+    pub(super) rows: Rows,
+    pub(super) columns: &'static [&'static str],
+}
+
+/// Gives the query of the rows of a navigation the filters that its table has in the `context`.
+pub(super) fn in_context(context: &ContextFilters, mut model: QueryModel) -> Box<QueryModel> {
+    model.filter_as(context);
+    context.share_with(&mut model);
+    Box::new(model)
 }
 
 /// Runs the queries of an include one after the other: `next_query` and `receive` take turns.
-struct Loader<'i> {
-    /// The query of the entities, until it runs.
+pub(super) struct Loader<'i> {
+    /// The query of the entities, until it runs. `None` when the program has them.
     entities: Option<&'i QueryModel>,
     steps: &'i [Step],
     /// For the entities of each step, the step whose rows have their columns, and where these begin.
     places: Vec<(usize, usize)>,
-    loaded: Loaded,
+    pub(super) loaded: Loaded,
     /// The step being read.
     step: usize,
     /// The keys of the step that are still to be looked up.
@@ -44,7 +51,15 @@ struct Loader<'i> {
 }
 
 impl<'i> Loader<'i> {
-    fn new(entities: &'i QueryModel, steps: &'i [Step]) -> Self {
+    /// Loads the navigation of `step` for entities that the program has. Each finds its rows by one of the
+    /// `keys`, and none by one with `NULL`.
+    pub(super) fn of_entities(step: &'i Step, keys: Vec<RowKey>) -> Self {
+        let mut loader = Self::new(None, std::slice::from_ref(step));
+        loader.loaded.steps[1].parent_keys = keys;
+        loader
+    }
+
+    fn new(entities: Option<&'i QueryModel>, steps: &'i [Step]) -> Self {
         let related = steps.iter().map(|step| LoadedStep {
             parent: Some((step.parent, step.navigation)),
             is_within: matches!(step.rows, Rows::Within(_)),
@@ -58,7 +73,7 @@ impl<'i> Loader<'i> {
             });
         }
         Loader {
-            entities: Some(entities),
+            entities,
             steps,
             places,
             loaded: Loaded {
@@ -70,7 +85,7 @@ impl<'i> Loader<'i> {
     }
 
     /// The next query to run, or `None` when every row is there.
-    fn next_query<D: Dialect + ?Sized>(&mut self, dialect: &D) -> Option<SqlQuery> {
+    pub(super) fn next_query<D: Dialect + ?Sized>(&mut self, dialect: &D) -> Option<SqlQuery> {
         if let Some(entities) = self.entities.take() {
             return Some(dialect.translate(Statement::Select(&entities.with_required())));
         }
@@ -91,7 +106,7 @@ impl<'i> Loader<'i> {
     }
 
     /// Takes the rows of the query that `next_query` returned.
-    fn receive(&mut self, rows: Vec<Vec<Value>>) {
+    pub(super) fn receive(&mut self, rows: Vec<Vec<Value>>) {
         let link = self.step.checked_sub(1).and_then(|step| self.link(step));
         // The steps that find their rows by a key in these ones, and where the key's entity begins.
         let is_child = |step: &usize| self.places[self.steps[*step].parent].0 == self.step;
@@ -144,12 +159,12 @@ impl<'i> Loader<'i> {
 
 /// The values of the columns at `positions` of the entity whose columns begin at `first`. A row that
 /// lacks one fails when it is read.
-fn key_of(row: &[Value], first: usize, positions: &[usize]) -> RowKey {
+pub(super) fn key_of(row: &[Value], first: usize, positions: &[usize]) -> RowKey {
     positions.iter().map(|&position| ValueKey(row.get(first + position).cloned().unwrap_or(Value::Null))).collect()
 }
 
 /// The keys to look up: each once, and none that is `NULL` in a column.
-fn distinct(keys: &[RowKey]) -> Vec<Vec<Value>> {
+pub(super) fn distinct(keys: &[RowKey]) -> Vec<Vec<Value>> {
     let mut seen = HashSet::new();
     let known = keys.iter().filter(|key| key.iter().all(|value| value.0 != Value::Null));
     known.filter(|&key| seen.insert(key)).map(|key| key.iter().map(|value| value.0.clone()).collect()).collect()
@@ -253,15 +268,10 @@ impl<E: Entity + FromRow, N, O, S: Clone> Include<E, N, O, S> {
     /// Panics when the navigation is there already with another condition, order or page.
     #[track_caller]
     fn add<T: Entity>(&self, parent: usize, related: Related) -> Include<E, T, O, S> {
-        let context = self.query.model_ref().relations.first().map(|relations| relations.filters.clone()).unwrap_or_default();
-        let of_context = |mut model: QueryModel| {
-            model.filter_as(&context);
-            context.share_with(&mut model);
-            Box::new(model)
-        };
+        let context = sql::context_of(self.query.model_ref());
         let Related { navigation, rows } = related;
         let rows = match rows {
-            Rows::Query { link, model } => Rows::Query { link, model: of_context(*model) },
+            Rows::Query { link, model } => Rows::Query { link, model: in_context(&context, *model) },
             within => within,
         };
 
@@ -270,7 +280,7 @@ impl<E: Entity + FromRow, N, O, S: Clone> Include<E, N, O, S> {
         let last = match known {
             Some(index) => {
                 if let (Rows::Query { model: known, .. }, Rows::Query { model, .. }) = (&mut steps[index].rows, rows) {
-                    let whole = of_context(T::query().model().clone());
+                    let whole = in_context(&context, T::query().model().clone());
                     if *known == whole {
                         *known = model;
                     } else {
@@ -542,7 +552,7 @@ impl<E: Entity + FromRow, N, O, S: Clone> Include<E, N, O, S> {
     /// let blogs = query!(Blog::query().include(|b| b.posts)).to_list_on(&connection)?;
     /// ```
     pub fn to_list_on<X: Executor + ?Sized>(&self, executor: &X) -> Result<Vec<E>, QueryError> {
-        let mut loader = Loader::new(self.query.model_ref(), &self.steps);
+        let mut loader = Loader::new(Some(self.query.model_ref()), &self.steps);
         while let Some(query) = loader.next_query(executor.dialect()) {
             loader.receive(executor.fetch(&query)?);
         }
@@ -556,7 +566,7 @@ impl<E: Entity + FromRow, N, O, S: Clone> Include<E, N, O, S> {
     /// let blogs = query!(Blog::query().include(|b| b.posts)).to_list_on_async(&pool).await?;
     /// ```
     pub async fn to_list_on_async<X: AsyncExecutor + Copy>(&self, executor: X) -> Result<Vec<E>, QueryError> {
-        let mut loader = Loader::new(self.query.model_ref(), &self.steps);
+        let mut loader = Loader::new(Some(self.query.model_ref()), &self.steps);
         while let Some(query) = loader.next_query(executor.dialect()) {
             loader.receive(executor.fetch(query).await?);
         }

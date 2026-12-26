@@ -40,6 +40,8 @@ mod copies;
 mod distance;
 mod entity;
 #[cfg(feature = "sql")]
+mod entry;
+#[cfg(feature = "sql")]
 mod execute;
 #[cfg(feature = "sql")]
 mod include;
@@ -52,6 +54,8 @@ pub mod functions;
 mod graph;
 mod group;
 mod joins;
+#[cfg(feature = "dbctx")]
+mod loading;
 #[cfg(feature = "dbctx")]
 mod matching;
 #[doc(hidden)]
@@ -108,6 +112,8 @@ pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
 pub use constraint::{DeleteBehavior, ForeignKey, Index};
 pub use entity::{Entity, EntityValues, KeyValue, QuerySource};
 #[cfg(feature = "sql")]
+pub use entry::{EntityEntry, Lookup, NavigationEntry};
+#[cfg(feature = "sql")]
 pub use execute::{AsyncExecutor, Executor};
 #[cfg(feature = "sql")]
 pub use include::{Include, IncludeScalar};
@@ -122,7 +128,7 @@ pub use linqrs_macros::{DbEnum, Entity};
 #[cfg(feature = "dbctx")]
 pub use linqrs_macros::DbContext;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};
-pub use navigation::{FilteredNavigation, IncludedNavigation, Link, Navigation, Paged, RelatedRows, RequiredNavigation, Unpaged};
+pub use navigation::{CollectionNavigation, FilteredNavigation, IncludedNavigation, Link, Navigation, Paged, ReferenceNavigation, RelatedRows, RequiredNavigation, Unpaged};
 pub use projection::Projection;
 pub use queryable::{JoinOperand, Ordered, QueryOperand, Queryable, Scalar, Unordered};
 pub use raw::{RawSql, SqlPart, SqlRow, SqlRows};

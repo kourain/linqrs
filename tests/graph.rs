@@ -5,6 +5,8 @@
 #[path = "graph/changes.rs"]
 mod changes;
 mod db_common;
+#[path = "graph/loading.rs"]
+mod loading;
 #[path = "graph/orphans.rs"]
 mod orphans;
 #[path = "graph/cloned.rs"]

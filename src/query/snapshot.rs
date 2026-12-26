@@ -157,9 +157,14 @@ pub struct Snapshot {
     pub(crate) number: u64,
     /// When it was taken, by `now`.
     pub(crate) time: u64,
+    /// Since when its own columns are known. `load` only adds to what is in its navigations.
+    pub(crate) since: u64,
     /// The number of the copy of the entity, since the program can have more than one: a query returns a new
     /// one, and `add` and `update` are given one that the context has seen before.
     pub(crate) copy: u64,
+    /// The same, or for one into which `load` has put more, the number that it had before. The program may still have
+    /// a clone of that, so they are two.
+    pub(crate) origin: u64,
     /// Where the program had it in memory when `add` or `update` was given it. `0` when that does not tell.
     pub(crate) address: usize,
     /// Whether it was given on its own then, or a query returned it so, and not in the graph of another one.
@@ -169,8 +174,38 @@ pub struct Snapshot {
     /// The lists that the program got as a whole: a query loaded them, or the context added the entity. What is
     /// missing in such a one, the program has taken out.
     pub(crate) whole: Lists,
+    /// Those that `load` need not load, like `IsLoaded` of Entity Framework. It may only have loaded a part of
+    /// the others.
+    pub(crate) loaded: Lists,
     /// The memory of its lists, of those that have some.
     pub(crate) places: Vec<ListPlace>,
+    /// What `load` has put into its navigations since a graph of another one had it.
+    pub(crate) loads: Vec<Arc<Load>>,
+    /// Whether nothing else is known: neither what the program has changed in its columns, nor what the other
+    /// navigations held. Its place in a graph tells that, or its row.
+    pub(crate) is_partial: bool,
+    /// Where the entity was in memory when `load` was given it, `0` for one that it never was.
+    pub(crate) loaded_at: usize,
+}
+
+/// What `load` has put into one navigation of an entity.
+#[derive(Debug)]
+pub(crate) struct Load {
+    pub(crate) time: u64,
+    pub(crate) navigation: usize,
+    /// Whether nothing was there before.
+    pub(crate) is_all: bool,
+    pub(crate) related: Vec<Related>,
+    /// The memory of a list, and whether that has all rows.
+    pub(crate) list: Option<(ListPlace, bool)>,
+}
+
+impl Load {
+    /// Adds this one to those before, of which it leaves none that tells nothing more.
+    pub(crate) fn add_to(self: &Arc<Self>, loads: &mut Vec<Arc<Load>>) {
+        loads.retain(|earlier| earlier.navigation != self.navigation || !(self.is_all || earlier.related.is_empty()));
+        loads.push(Arc::clone(self));
+    }
 }
 
 /// Where a list of an entity is in memory.
@@ -209,6 +244,11 @@ impl Lists {
     /// Those that are among the `others` too.
     pub(crate) fn and(self, others: Self) -> Self {
         Lists(self.0 & others.0)
+    }
+
+    /// Those that are not among the `others`.
+    pub(crate) fn without(self, others: Self) -> Self {
+        Lists(self.0 & !others.0)
     }
 
     /// Whether all of them are among the `others` too.
@@ -275,22 +315,31 @@ impl Snapshot {
     /// The snapshot of an entity that a query returned. `None` when no context tracks it: an entity
     /// without a key, as in Entity Framework, that holds no other one.
     pub fn of<E: EntityValues>(entity: &E) -> Option<Self> {
-        let Loaded { related, whole, places } = Loaded::of(entity);
-        (!E::KEY.is_empty() || !related.is_empty()).then(|| Snapshot {
+        let loaded = Loaded::of(entity);
+        (!E::KEY.is_empty() || !loaded.related.is_empty()).then(|| Snapshot {
             is_alone: true,
-            related,
-            whole,
-            places,
-            ..Self::queued::<E>(entity.values().into(), Vec::new())
+            ..loaded.into_snapshot(entity)
         })
     }
 
-    /// The snapshot of an entity that another one refers to, and that is not looked into. `whole` are the
-    /// lists of it that the program got as a whole.
-    pub(crate) fn of_reference<E: EntityValues>(entity: &E, given: Given, whole: Lists) -> Self {
+    /// The same for an entity in a navigation of another one.
+    pub(crate) fn of_related<E: EntityValues>(entity: &E) -> Self {
+        Loaded::of(entity).into_snapshot(entity)
+    }
+
+    /// The snapshot of an entity that another one refers to, and that is not looked into. `before` is what the context
+    /// knows of its lists.
+    pub(crate) fn of_reference<E: EntityValues>(entity: &E, given: Given, before: Option<&Snapshot>) -> Self {
+        let Loaded { related, mut places, .. } = Loaded::of(entity);
+        for place in &mut places {
+            place.is_loaded = before.and_then(|before| before.place_in(place.navigation, place.memory)).is_some_and(|place| place.is_loaded);
+        }
+        let whole = before.map_or_else(Lists::default, Self::whole_lists);
         Snapshot {
-            related: Loaded::of(entity).related,
+            related,
             whole,
+            loaded: before.map_or_else(Lists::default, |before| before.loaded.and(whole)),
+            places,
             ..Self::given::<E>(given)
         }
     }
@@ -305,6 +354,7 @@ impl Snapshot {
 
     /// The snapshot of an entity that is queued with `values` and gets `keys`.
     pub(crate) fn queued<E: EntityValues>(values: Arc<[Value]>, keys: Vec<Key>) -> Self {
+        let (time, copy) = (now(), next_copy());
         Snapshot {
             entity: EntityType::of::<E>(),
             values,
@@ -313,13 +363,19 @@ impl Snapshot {
             keys,
             version: None,
             number: 0,
-            time: now(),
-            copy: next_copy(),
+            time,
+            since: time,
+            copy,
+            origin: copy,
             address: 0,
             is_alone: false,
             related: Vec::new(),
             whole: Lists::default(),
+            loaded: Lists::default(),
             places: Vec::new(),
+            loads: Vec::new(),
+            is_partial: false,
+            loaded_at: 0,
         }
     }
 }
@@ -339,6 +395,17 @@ impl Loaded {
         entity.visit_related(&mut loaded);
         loaded
     }
+
+    /// The snapshot of `entity`, which has these navigations.
+    fn into_snapshot<E: EntityValues>(self, entity: &E) -> Snapshot {
+        Snapshot {
+            related: self.related,
+            whole: self.whole,
+            loaded: self.whole,
+            places: self.places,
+            ..Snapshot::queued::<E>(entity.values().into(), Vec::new())
+        }
+    }
 }
 
 impl RelatedVisitor for Loaded {
@@ -351,16 +418,7 @@ impl RelatedVisitor for Loaded {
                 is_loaded: true,
             });
         }
-        self.related.extend(entities.map(|entity| {
-            let Loaded { related, whole, places } = Loaded::of(entity);
-            let snapshot = Snapshot {
-                related,
-                whole,
-                places,
-                ..Snapshot::queued::<T>(entity.values().into(), Vec::new())
-            };
-            Related::new(position, link, Arc::new(snapshot))
-        }));
+        self.related.extend(entities.map(|entity| Related::new(position, link, Arc::new(Snapshot::of_related(entity)))));
     }
 }
 
@@ -448,6 +506,11 @@ impl Snapshot {
         self.entity.key.iter().map(|&position| ValueKey(self.current(position))).collect()
     }
 
+    /// What tells it from another one: its key, or all its values when it has none.
+    pub(crate) fn identity(&self) -> Vec<ValueKey> {
+        if self.entity.key.is_empty() { self.current_values() } else { self.key() }
+    }
+
     /// The value in the column at `position` of the row, with the real key when there is one.
     fn current(&self, position: usize) -> Value {
         match self.generated_at(position).and_then(|generated| generated.slot.get()) {
@@ -525,6 +588,44 @@ impl Snapshot {
         let left: Vec<Related> = left.map(|related| Related { is_earlier: true, ..related.clone() }).collect();
         self.related.extend(left);
         self
+    }
+
+    /// This one, when nobody knows whether the program has taken out those that are `doubtful`. A new one that is
+    /// missing always counts.
+    pub(crate) fn without(mut self, is_doubtful: impl Fn(&Related) -> bool) -> Self {
+        for related in self.related.iter_mut().filter(|related| !related.is_earlier && !related.snapshot.has_no_key() && is_doubtful(related)) {
+            related.is_earlier = true;
+            self.whole.remove(related.navigation);
+        }
+        self
+    }
+
+    /// This one, once `load` has put more into a navigation of the entity.
+    pub(crate) fn with_load(mut self, load: &Arc<Load>) -> Self {
+        let came: HashSet<Vec<ValueKey>> = load.related.iter().map(|related| related.snapshot.identity()).collect();
+        // There is one at most where there is no list.
+        let stays = |related: &Related| load.list.is_some() && !came.contains(&related.snapshot.identity());
+        self.related.retain(|related| related.navigation != load.navigation || stays(related));
+        self.related.extend(load.related.iter().cloned());
+        if let Some((place, is_complete)) = load.list {
+            self.whole.insert(place.navigation);
+            if is_complete {
+                self.loaded.insert(place.navigation);
+            }
+            self.places.retain(|other| other.navigation != place.navigation);
+            self.places.push(place);
+        }
+        self.time = load.time;
+        load.add_to(&mut self.loads);
+        self
+    }
+
+    /// This one with what `load` has put into `later` since, another snapshot of the same row. `None` when that is
+    /// nothing.
+    pub(crate) fn with_loads_of(&self, later: &Snapshot) -> Option<Self> {
+        let mut loads = later.loads.iter().filter(|load| load.time > self.time).peekable();
+        loads.peek()?;
+        Some(loads.fold(self.clone(), Snapshot::with_load))
     }
 
     /// The number of the entities that its navigations held when the context last saw it.

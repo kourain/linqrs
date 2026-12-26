@@ -10,5 +10,7 @@ const CLONES: bool = true;
 #[macro_use]
 #[path = "changes.rs"]
 mod changes;
+#[path = "loading.rs"]
+mod loading;
 #[path = "orphans.rs"]
 mod orphans;

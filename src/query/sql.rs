@@ -52,8 +52,24 @@ pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
     writer.finish()
 }
 
+/// Whether the columns `key` have the values of one of the `keys`.
+pub(crate) fn has_key(key: &[Node], keys: &[Vec<Value>]) -> Node {
+    if let [_, _, ..] = key {
+        // Not every database compares several columns with `IN`.
+        let is_equal = |(column, value): (&Node, &Value)| Node::Binary(BinaryOp::Eq, Box::new(column.clone()), Box::new(Node::Value(value.clone())));
+        let is_key = |values: &Vec<Value>| key.iter().zip(values).map(is_equal).map(Some).reduce(and).flatten();
+        if let Some(any) = keys.iter().filter_map(is_key).reduce(|left, right| Node::Binary(BinaryOp::Or, Box::new(left), Box::new(right))) {
+            return any;
+        }
+    }
+    Node::In {
+        target: Box::new(key[0].clone()),
+        values: keys.iter().flatten().cloned().collect(),
+    }
+}
+
 /// The filters that the tables have in the context of the one that `model` is about.
-fn context_of(model: &QueryModel) -> ContextFilters {
+pub(crate) fn context_of(model: &QueryModel) -> ContextFilters {
     model.relations.first().map(|relations| relations.filters.clone()).unwrap_or_default()
 }
 
@@ -67,20 +83,7 @@ pub(crate) fn rows_of_keys<D: Dialect + ?Sized>(dialect: &D, model: &QueryModel,
     let is_paged = model.is_paged();
     let (skip, take) = (model.skip.take(), model.take.take());
     let key: Vec<Node> = key.iter().map(|&position| projection[position].clone()).collect();
-    let has_key = match key.as_slice() {
-        [key] => Node::In {
-            target: Box::new(key.clone()),
-            values: keys.iter().flatten().cloned().collect(),
-        },
-        // Not every database compares several columns with `IN`.
-        key => {
-            let is_equal = |(column, value): (&Node, &Value)| Node::Binary(BinaryOp::Eq, Box::new(column.clone()), Box::new(Node::Value(value.clone())));
-            let is_key = |values: &Vec<Value>| key.iter().zip(values).map(is_equal).map(Some).reduce(and).flatten();
-            let any = keys.iter().filter_map(is_key).reduce(|left, right| Node::Binary(BinaryOp::Or, Box::new(left), Box::new(right)));
-            any.expect("an include looks up at least one key")
-        }
-    };
-    model.filter = and(model.filter.take(), Some(has_key));
+    model.filter = and(model.filter.take(), Some(has_key(&key, keys)));
     let mut writer = Writer::new(dialect);
     if is_paged {
         writer.numbered(&model, &projection, &key, skip.unwrap_or(0), take);

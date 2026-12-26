@@ -343,13 +343,13 @@ pub fn closure(closure: &ExprClosure, outer: &[Vec<Ident>]) -> syn::Result<Token
 }
 
 /// The methods whose closure chooses a navigation, which is a value of Rust.
-const INCLUDE_METHODS: &[&str] = &["include", "then_include"];
+const INCLUDE_METHODS: &[&str] = &["include", "then_include", "collection", "reference"];
 
-/// Translates the closure of an `include`, such as `|b| b.posts.where_(|p| p.stars > 3)`: only the
-/// closures in it are about columns, those of the related entities.
-fn navigation_closure(closure: &ExprClosure) -> syn::Result<TokenStream> {
+/// Translates the closure of `method`, such as `|b| b.posts.where_(|p| p.stars > 3)` of an `include`: only
+/// the closures in it are about columns, those of the related entities.
+fn navigation_closure(method: &str, closure: &ExprClosure) -> syn::Result<TokenStream> {
     if closure.inputs.len() != 1 {
-        return Err(syn::Error::new(closure.span(), "the closure of an `include` takes exactly one parameter, the columns of the entity"));
+        return Err(syn::Error::new(closure.span(), format!("the closure of `{method}` takes exactly one parameter, the columns of the entity")));
     }
     if let Some(asyncness) = &closure.asyncness {
         return Err(syn::Error::new(asyncness.span(), "a query closure cannot be async"));
@@ -442,7 +442,7 @@ impl VisitMut for Rewriter<'_> {
                     Ok(tokens) => *arg = Expr::Verbatim(tokens),
                     Err(error) => self.errors.push(error),
                 },
-                Expr::Closure(included) if INCLUDE_METHODS.contains(&method.as_str()) => match navigation_closure(included) {
+                Expr::Closure(included) if INCLUDE_METHODS.contains(&method.as_str()) => match navigation_closure(&method, included) {
                     Ok(tokens) => *arg = Expr::Verbatim(tokens),
                     Err(error) => self.errors.push(error),
                 },
@@ -1125,13 +1125,19 @@ mod tests {
             expanded(parse_quote!(db.blog.include(|b| b.posts.where_(|p| p.stars > least).order_by(|p| p.id).take(5)).where_(|b| b.id < 9))),
             "db.blog.include(|b|b.posts.where_(|p|gt(column(p.stars),value(&(least)))).order_by(|p|column(p.id)).take(5)).where_(|b|lt(column(b.id),value(&(9))))"
         );
+        assert_eq!(
+            expanded(parse_quote!(db.blog.entry(&mut blog).collection(|b| b.posts.where_(|p| p.stars > 3)).load())),
+            "db.blog.entry(&mutblog).collection(|b|b.posts.where_(|p|gt(column(p.stars),value(&(3))))).load()"
+        );
+        assert_eq!(expanded(parse_quote!(db.post.entry(post).reference(|p| p.author).load())), "db.post.entry(post).reference(|p|p.author).load()");
         // The name of the outer closure is free in the inner one.
         assert_eq!(expanded(parse_quote!(db.blog.include(|b| b.posts.where_(|b| b.id > 1)))), "db.blog.include(|b|b.posts.where_(|b|gt(column(b.id),value(&(1)))))");
         assert_eq!(
             error(parse_quote!(db.blog.include(|b| b.posts.where_(|p| p.stars > b.stars)))),
             "a closure on a navigation can use the related entities only, not `b`, the entity that has them"
         );
-        assert_eq!(error(parse_quote!(db.blog.include(|a, b| b.posts))), "the closure of an `include` takes exactly one parameter, the columns of the entity");
+        assert_eq!(error(parse_quote!(db.blog.include(|a, b| b.posts))), "the closure of `include` takes exactly one parameter, the columns of the entity");
+        assert_eq!(error(parse_quote!(db.blog.entry(&mut blog).collection(|| ()))), "the closure of `collection` takes exactly one parameter, the columns of the entity");
     }
 
     #[test]

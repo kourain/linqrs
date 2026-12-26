@@ -4,6 +4,7 @@
 // Only the database drivers use the parts that save.
 #![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
 
+use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use super::change::next_number;
 use super::distance::Distance;
 use super::graph::Principal;
-use super::navigation::{Link, Memory, RelatedVisitor};
+use super::navigation::{Link, Memory, RelatedVisitor, RowKey};
 use super::snapshot::{Given, Lists, Related, Snapshot, Spot, next_time};
 use super::tracker::{KnownRow, RowId};
 use super::value::{is_empty, is_same};
@@ -40,12 +41,30 @@ pub(crate) struct Graphs {
     /// The tables of entities without the key that a save generated for them, by the row of the entity
     /// that `add` or `update` was given.
     unassigned: HashMap<Option<RowId>, &'static str>,
+    /// The keys of the entities that `load` has put into others without a row since the last save, by the navigation
+    /// and by where the other one was in memory. Nothing else tells that the program has not put them there.
+    pub(crate) loaded_into_new: HashMap<(usize, usize), RowKey>,
     /// The rows whose entities the program has taken out of a navigation, until a save has written that.
     pub(crate) severed: HashMap<RowId, Severed>,
     /// The rows of entities that have come into another list since the last save, while the list of the one to
     /// which they refer in the database still had them when the context last saw it. With the columns of that
     /// foreign key. The program may have put them back, so that they are there once they leave the other one.
     pub(crate) held: HashMap<RowId, &'static [usize]>,
+}
+
+/// What a context knows of all rows, and of the entities that it was given.
+#[derive(Clone, Copy)]
+pub(crate) struct Overview<'a> {
+    pub(crate) rows: &'a HashMap<RowId, KnownRow>,
+    seen: &'a HashMap<RowId, Copies>,
+}
+
+impl Overview<'_> {
+    /// `snapshot`, which was taken of `entity` in a graph, with what `load` has put into the copies of its row since.
+    pub(crate) fn with_loads<E: EntityValues>(&self, entity: &E, snapshot: &Snapshot) -> impl Iterator<Item = Snapshot> {
+        let copies = RowId::of::<E>(&entity.values()).and_then(|row| self.seen.get(&row));
+        copies.into_iter().flat_map(Copies::iter).filter_map(|later| snapshot.with_loads_of(later))
+    }
 }
 
 /// What becomes of an entity that the program has taken out of a navigation.
@@ -72,6 +91,8 @@ struct Copies {
     last: Arc<Snapshot>,
     /// Those that it had before, the last one first.
     earlier: Vec<Arc<Snapshot>>,
+    /// The numbers of those into which `load` has put more since. Only a clone is still as they were.
+    past: Vec<u64>,
     /// When a query last returned one of them, and when one with lists.
     loaded: u64,
     filled: u64,
@@ -94,19 +115,37 @@ impl Copies {
         std::iter::once(&self.last).chain(&self.earlier)
     }
 
+    /// Whether `load` has put more into the one of `snapshot` since.
+    fn is_past(&self, snapshot: &Snapshot) -> bool {
+        self.past.contains(&snapshot.copy)
+    }
+
+    /// Those that can be at `address`: where `load` was given one, that is none from before.
+    fn at(&self, address: usize) -> impl Iterator<Item = &Arc<Snapshot>> {
+        let is_loaded = address != 0 && self.iter().any(|copy| copy.loaded_at == address);
+        self.iter().filter(move |copy| !is_loaded || !self.is_past(copy))
+    }
+
     /// Makes `snapshot` the last one, in place of the earlier ones of the same copy, which was `before`.
     fn push(&mut self, snapshot: Arc<Snapshot>, before: Option<&Snapshot>) {
         let copies = [Some(snapshot.copy), before.map(|before| before.copy)];
         let last = std::mem::replace(&mut self.last, snapshot);
         self.earlier.retain(|earlier| !copies.contains(&Some(earlier.copy)));
+        self.past.retain(|past| !copies.contains(&Some(*past)));
         if copies.contains(&Some(last.copy)) {
             return;
         }
         self.earlier.insert(0, last);
-        if self.earlier.len() == MOST_COPIES {
+        // Those from before a load are as many again, since the program need not have them.
+        for is_past in [false, true] {
+            let is_one = |earlier: &Arc<Snapshot>| self.is_past(earlier) == is_past;
+            if self.earlier.iter().filter(|earlier| is_one(earlier)).count() < MOST_COPIES {
+                continue;
+            }
             // The first one to go holds no others: what these were, nothing else tells.
-            let alone = self.earlier.iter().rposition(|earlier| earlier.related.is_empty());
-            let last = self.earlier.remove(alone.unwrap_or(MOST_COPIES - 1));
+            let alone = self.earlier.iter().rposition(|earlier| is_one(earlier) && earlier.related.is_empty());
+            let last = alone.or_else(|| self.earlier.iter().rposition(is_one)).map(|position| self.earlier.remove(position)).expect("there are some");
+            self.past.retain(|past| *past != last.copy);
             if last.is_alone {
                 self.forgotten = Forgotten {
                     time: self.forgotten.time.max(last.time),
@@ -291,6 +330,17 @@ impl Graphs {
         }
     }
 
+    /// Records that `load` has put more into the entity of `row`, which is as `snapshot` now. It was the copy with the
+    /// number `before`, `None` when that is not known. The program may still have a clone of that.
+    pub(crate) fn load_more(&mut self, row: RowId, snapshot: Snapshot, before: Option<u64>) {
+        if let Some(copies) = self.seen.get_mut(&row) {
+            copies.past.extend(before);
+        } else {
+            self.unseen.insert(row.clone());
+        }
+        self.record(row, Arc::new(snapshot), None);
+    }
+
     fn record(&mut self, row: RowId, snapshot: Arc<Snapshot>, before: Option<&Snapshot>) -> &mut Copies {
         match self.seen.entry(row) {
             Entry::Occupied(copies) => {
@@ -301,6 +351,7 @@ impl Graphs {
             Entry::Vacant(entry) => entry.insert(Copies {
                 last: snapshot,
                 earlier: Vec::new(),
+                past: Vec::new(),
                 loaded: 0,
                 filled: 0,
                 forgotten: Forgotten {
@@ -376,7 +427,7 @@ impl Graphs {
     /// Whether the context deleted the row of the entity that was `before`, or no longer tracks it. A new one
     /// with the same key that came later is not gone, also when it does not wait in the queue any more.
     pub(crate) fn is_gone(&self, row: &RowId, before: Option<&Before>) -> bool {
-        let is_old = |since: &u64| before.is_none_or(|before| before.snapshot.number == 0 || before.snapshot.time < *since);
+        let is_old = |since: &u64| before.is_none_or(|before| before.snapshot.number == 0 || before.snapshot.since < *since);
         self.gone.get(row).is_some_and(is_old)
     }
 
@@ -420,6 +471,7 @@ impl Graphs {
         let in_use: HashSet<u64> = queued.iter().map(|change| change.lineage().holder).filter(|number| *number != 0).collect();
         self.holders.retain(|_, number| in_use.contains(number));
         self.held.clear();
+        self.loaded_into_new.clear();
         self.severed.retain(|_, severed| match severed.outcome {
             Outcome::Deleted(number) | Outcome::Unlinked(number) => queued.iter().any(|change| change.lineage().number == number),
             Outcome::Refused { .. } => true,
@@ -484,26 +536,30 @@ impl Graphs {
         // the same.
         let is_told = |snapshot: &Snapshot| address != 0 && snapshot.address != 0;
         let is_there = |snapshot: &Snapshot| is_told(snapshot) && snapshot.address == address && snapshot.time > copies.loaded;
+        let overview = Overview { rows, seen: &self.seen };
         // The one that the program has reloaded has the values of that.
         let values = entity.values();
         let reset = self.resets.get(row).and_then(|reset| Some((reset.time, reset.values.as_ref()?.iter().zip(&values).filter(|(one, other)| !is_same(one, other)).count())));
         let distance = |snapshot: &Snapshot| {
-            let distance = snapshot.distance_among(entity, rows);
-            let own = reset.filter(|(time, _)| *time > snapshot.time).map_or(distance.own, |(_, own)| distance.own.min(own));
+            let distance = snapshot.distance_among(entity, overview);
+            let own = reset.filter(|(time, _)| *time > snapshot.since).map_or(distance.own, |(_, own)| distance.own.min(own));
             Distance { own, ..distance }
         };
-        let known: Vec<(&Arc<Snapshot>, Distance)> = copies.iter().map(|snapshot| (snapshot, distance(snapshot))).collect();
-        let last_loaded = known.iter().filter(|(_, distance)| distance.is_loaded).map(|(snapshot, _)| snapshot.time).max();
+        let known: Vec<(&Arc<Snapshot>, Distance)> = copies.at(address).map(|snapshot| (snapshot, distance(snapshot))).collect();
+        let last_loaded = known.iter().filter(|(_, distance)| distance.loaded > 0).map(|(snapshot, _)| snapshot.time).max();
+        // Where the program's copy is known to have been, one from before a load was not.
+        let is_any_told = copies.iter().any(|snapshot| is_told(snapshot) && !copies.is_past(snapshot));
         let rank = |snapshot: &Snapshot, distance: &Distance, moving: usize, came: Option<&Came<'_>>| {
-            let is_loaded = distance.is_loaded && Some(snapshot.time) == last_loaded;
+            let is_loaded = distance.loaded > 0 && Some(snapshot.time) == last_loaded;
             let is_in_place = distance.is_full || (distance.is_in_place && snapshot.time >= copies.filled);
             let missing = came.map_or(0, |came| came.missing_in(snapshot));
             let was_there = is_told(snapshot) && snapshot.address == address;
-            let moved = if is_told(snapshot) && !was_there && snapshot.is_alone && !is_in_place { moving } else { 0 };
+            let has_moved = if copies.is_past(snapshot) { is_any_told } else { is_told(snapshot) && !was_there };
+            let moved = if has_moved && snapshot.is_alone && !is_in_place { moving } else { 0 };
             (!is_loaded, missing, distance.doubt() + moved, !is_in_place, !is_there(snapshot), distance.gone, !was_there)
         };
         // It has not come to the address of another one by itself.
-        let unseen = unseen.filter(|_| !copies.iter().any(|snapshot| is_there(snapshot))).map(|unseen| (unseen.distance_among(entity, rows), unseen));
+        let unseen = unseen.filter(|_| !copies.iter().any(|snapshot| is_there(snapshot))).map(|unseen| (unseen.distance_among(entity, overview), unseen));
         // The closest one, and whether that is one that the context has not seen.
         let closest = |came: Option<&Came<'_>>| {
             let (snapshot, distance) = known.iter().min_by_key(|(snapshot, distance)| rank(snapshot, distance, E::COLUMNS.len(), came))?;
@@ -525,14 +581,16 @@ impl Graphs {
         let is_same_copy = |other: &Snapshot| other.copy == before.snapshot.copy || other.copy == before.copy();
         // Its place in a graph tells the most: only a later copy may have come there.
         let here = before.here.as_ref().map(|here| &here.snapshot);
-        let is_here = before.is_same_place || here.is_some_and(|here| here.copy == before.snapshot.copy);
+        let is_here = before.is_same_place || here.is_some_and(|here| [before.snapshot.copy, before.snapshot.origin].contains(&here.copy));
+        let overview = Overview { rows, seen: &self.seen };
         let mut distance = None;
-        let mut distance = || *distance.get_or_insert_with(|| before.snapshot.distance_among(entity, rows));
-        // A list that was not loaded there has only got what the program has put into it.
-        let was_here = here.filter(|here| !is_here && (!before.snapshot.whole.are_in(here.whole) || here.distance_among(entity, rows).doubt() <= distance().doubt()));
+        let mut distance = || *distance.get_or_insert_with(|| before.snapshot.distance_among(entity, overview));
+        // A list that was not loaded there, or later, has only got what the program has put into it.
+        let was_here = here.filter(|_| !is_here).map(|here| here.with_loads_of(&before.snapshot).map_or_else(|| Arc::clone(here), Arc::new));
+        let was_here = was_here.filter(|here| !before.snapshot.whole.are_in(here.whole) || here.distance_among(entity, overview).doubt() <= distance().doubt());
         let was_here = was_here.map(|here| Other {
             is_here: true,
-            ..Other::new(Arc::clone(here), true)
+            ..Other::new(here, true)
         });
         let mut others: Vec<Other> = was_here.into_iter().collect();
         let mut forgotten_lists = Lists::ALL;
@@ -543,7 +601,7 @@ impl Graphs {
                 if is_here && other.time <= time {
                     continue;
                 }
-                let (unlike, distance) = (other.distance_among(entity, rows), distance());
+                let (unlike, distance) = (other.distance_among(entity, overview), distance());
                 // The program does not change the row version, so that the entity cannot be one with another one.
                 if !unlike.has_other_version() || distance.has_other_version() {
                     let is_as_close = unlike.doubt() <= distance.doubt() || unlike.own < distance.own;
@@ -588,34 +646,45 @@ impl Graphs {
     /// `0` when that does not tell.
     pub(crate) fn closest_here<E: EntityValues>(&self, here: &Related, row: &RowId, entity: &E, address: usize) -> Option<Before> {
         let first = &here.snapshot;
-        let later = self.seen.get(row).into_iter().flat_map(Copies::iter).filter(|later| later.time > first.time);
-        let later: Vec<&Arc<Snapshot>> = later.collect();
-        let closest = if later.is_empty() {
-            first
+        let mut all: Vec<Arc<Snapshot>> = Vec::new();
+        for later in self.seen.get(row).into_iter().flat_map(Copies::iter).filter(|later| later.time > first.time) {
+            all.push(Arc::clone(later));
+            // `load` was only given the entity on its own, and did not see that it was here.
+            all.extend(first.with_loads_of(later).map(|loaded| Arc::new(Snapshot { copy: later.copy, ..loaded })));
+        }
+        let closest = if all.is_empty() {
+            Arc::clone(first)
         } else {
-            // New entities only tell between those that are the same otherwise, since the program adds them. Of
-            // those that are as close, what was here comes after the same copy, and after where the entity was
-            // before it came back. What the entity does not hold tells the least, as another copy may never have
-            // had that.
+            // The memory of the lists that queries have returned tells the most. New entities only tell between
+            // those that are the same otherwise, since the program adds them. Of those that are as close, what was
+            // here comes after the same copy, and after where the entity was before it came back. What the entity
+            // does not hold tells the least, as another copy may never have had that.
             let rank = |snapshot: &Arc<Snapshot>| {
                 let distance = snapshot.distance(entity);
                 let is_this = here.is_earlier || (address != 0 && snapshot.address == address && snapshot.is_alone);
                 let place = if Arc::ptr_eq(snapshot, first) { 1 } else if is_this { 0 } else { 2 };
-                (distance.own + distance.changed, distance.new, place, distance.left + distance.gone)
+                (Reverse(distance.loaded), distance.own + distance.changed, distance.new, place, distance.left + distance.gone)
             };
-            later.into_iter().chain([first]).min_by_key(|snapshot| rank(snapshot))?
+            // What was here before a load is not, when that was given the entity here.
+            if !all.iter().any(|later| later.loaded_at == address && address != 0) {
+                all.push(Arc::clone(first));
+            }
+            all.into_iter().filter(|snapshot| !snapshot.is_partial).min_by_key(rank)?
         };
+        if closest.is_partial {
+            return None;
+        }
         Some(Before {
             here: Some(here.clone()),
             is_same_place: address != 0 && closest.address == address && closest.is_alone,
-            ..self.before(closest, row)?
+            ..self.before(&closest, row)?
         })
     }
 
     /// What the program had of the entity of `row`, of which `snapshot` was taken. `None` when that no
     /// longer counts.
     fn before(&self, snapshot: &Arc<Snapshot>, row: &RowId) -> Option<Before> {
-        let reset = self.resets.get(row).filter(|reset| reset.time > snapshot.time);
+        let reset = self.resets.get(row).filter(|reset| reset.time > snapshot.since);
         Some(Before {
             snapshot: Arc::clone(snapshot),
             reset: match reset {
@@ -647,6 +716,18 @@ impl Before {
     /// The number of the copy, which its place in the graph tells when it has one.
     pub(crate) fn copy(&self) -> u64 {
         self.here.as_ref().map_or(self.snapshot.copy, |here| here.snapshot.copy)
+    }
+
+    /// The number that it had before `load` put something into it, which its place tells as well.
+    pub(crate) fn origin(&self) -> u64 {
+        self.here.as_ref().map_or(self.snapshot.origin, |here| here.snapshot.copy)
+    }
+
+    /// The values that the program had, with the keys that it got. It has received those of `reload`, but not what a
+    /// rollback has made of the row.
+    pub(crate) fn values(&self) -> Arc<[Value]> {
+        let reloaded = self.reset.as_ref().filter(|_| !self.is_rolled_back);
+        Arc::clone(reloaded.unwrap_or(&self.snapshot.values))
     }
 
     /// Whether the program has not changed the column at `position`.
