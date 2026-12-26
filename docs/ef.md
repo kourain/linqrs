@@ -387,7 +387,7 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `db.Database.Migrate()` | `db.migrate(MIGRATIONS)`, `db.migrate_async(MIGRATIONS)` | A migration is SQL, in a file or in the program. |
 | `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list` and `has-pending-model-changes`. |
 | `dotnet ef database update` | `cargo linqrs database update` | Only to the last migration: there is no `Down`, so add another migration to take one back. |
-| `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. |
+| `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For PostgreSQL, comments in the migrations are the snapshot. |
 | A renamed property | `--rename blogs.title=name` | Entity Framework guesses that it is a rename. Here you say so, since a wrong guess puts the values into another column. |
 | A migration that loses data has a warning | It needs `--allow-data-loss` | So that no table is dropped by accident. |
 | `ExcludeFromMigrations()` | `#[db_context(exclude_from_migrations("audit"))]` | On the context. |
@@ -459,7 +459,6 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Entity Framework | Instead |
 | --- | --- |
 | Queries on MySQL and other databases | `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
-| Generated migrations for PostgreSQL | SQL files written by hand, which `migrate` runs. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |

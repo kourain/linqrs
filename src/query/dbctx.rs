@@ -40,6 +40,10 @@ pub trait DataSource: Clone {
     /// reference is an [`AsyncExecutor`].
     type Target: ?Sized;
 
+    /// The database for which migrations of a context on this source are written.
+    #[doc(hidden)]
+    const DATABASE: super::Database = super::Database::Sqlite;
+
     /// The connection or pool.
     ///
     /// ```ignore
@@ -127,6 +131,8 @@ impl<T: ?Sized> DataSource for Arc<T> {
 #[cfg(feature = "_async")]
 impl<DB: sqlx::Database> DataSource for sqlx::Pool<DB> {
     type Target = Self;
+
+    const DATABASE: super::Database = super::Database::named(DB::NAME);
 
     fn target(&self) -> &Self {
         self
@@ -907,7 +913,7 @@ pub trait DbContext {
     ///     assert!(!AppDb::has_pending_model_changes(MIGRATIONS).unwrap());
     /// }
     /// ```
-    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    #[cfg(any(feature = "db-sqlite", feature = "_async"))]
     fn has_pending_model_changes(migrations: &[Migration]) -> Result<bool, QueryError>
     where
         Self: Sized,
@@ -931,7 +937,7 @@ pub trait DbContext {
     /// AppDb::add_migration("migrations", "add_stars")?;
     /// AppDb::add_migration("migrations", NewMigration::new("shorter").rename("blogs.title", "name"))?;
     /// ```
-    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    #[cfg(any(feature = "db-sqlite", feature = "_async"))]
     fn add_migration(folder: impl AsRef<std::path::Path>, migration: impl Into<super::NewMigration>) -> Result<std::path::PathBuf, QueryError>
     where
         Self: Sized,
@@ -952,7 +958,7 @@ pub trait DbContext {
     /// #   Ok(())
     /// }
     /// ```
-    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    #[cfg(any(feature = "db-sqlite", feature = "_async"))]
     fn cargo_linqrs<E: std::fmt::Display>(folder: impl AsRef<std::path::Path>, open: impl FnOnce() -> Result<Self, E>)
     where
         Self: Sized,
@@ -984,7 +990,7 @@ pub trait DbContext {
     /// #   Ok(())
     /// }
     /// ```
-    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    #[cfg(any(feature = "db-sqlite", feature = "_async"))]
     fn cargo_linqrs_async<E: std::fmt::Display>(folder: impl AsRef<std::path::Path>, open: impl AsyncFnOnce() -> Result<Self, E>) -> impl Future<Output = ()>
     where
         Self: Sized,
@@ -1249,9 +1255,9 @@ pub trait BlockingDatabase {
 }
 
 /// What migrations of the context `C` are to make.
-#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+#[cfg(any(feature = "db-sqlite", feature = "_async"))]
 fn model<C: DbContext>() -> super::scaffold::Model {
-    super::scaffold::Model { tables: C::tables(), excluded: C::excluded_from_migrations() }
+    super::scaffold::Model { tables: C::tables(), excluded: C::excluded_from_migrations(), database: <C::Source as DataSource>::DATABASE }
 }
 
 /// A database that `ensure_deleted_async` can empty: a pool or a `SharedConnection` of `sqlx`.

@@ -229,6 +229,8 @@ impl<C: AsyncDriver> BlockingTransaction<C> {
 impl<C: AsyncDriver> DataSource for BlockingConnection<C> {
     type Target = Self;
 
+    const DATABASE: super::Database = C::DATABASE;
+
     fn target(&self) -> &Self {
         self
     }

@@ -936,12 +936,28 @@ What the entities do not tell, `migrations add` asks for, and writes nothing unt
 | A new required date, GUID, enum or foreign key, or a column that becomes required | `--default "blogs.kind='draft'"`, any SQL such as `lower(title)` | `.default_value("blogs.kind", "'draft'")` |
 | A table or column is deleted, or gets a type that may not hold its values | `--allow-data-loss` | `.allow_data_loss()` |
 
-- There is no snapshot of the model. The migrations run in a new database in memory, whose tables are compared with those of the entities. So SQL written by hand counts, and two branches that each add a migration have no conflict in a file: `has_pending_model_changes` in a test tells whether both together still make the model.
+- On SQLite, there is no snapshot of the model. The migrations run in a new database in memory, whose tables are compared with those of the entities. So SQL written by hand counts, and two branches that each add a migration have no conflict in a file: `has_pending_model_changes` in a test tells whether both together still make the model.
 - Entity Framework takes a column that is gone and a new one of the same type for a rename, and may be wrong. Here you say so.
 - A change that `ALTER TABLE` cannot make on SQLite, such as another type, `NOT NULL` or a foreign key, creates the table anew and copies its rows, as in Entity Framework. The indexes, triggers and views on it and the defaults of its columns stay, and so does the sequence of the key, so that the key of a deleted row is not given again. A table with a `CHECK` without a name, a `COLLATE`, an `ON UPDATE` or another part that would be lost is not rebuilt: write that migration by hand.
 - [Defaults, computed columns and checks](#defaults-computed-columns-and-checks) are compared too. The rows that exist get the default of a new column. A default that only the database has stays, also when the entity has lost it, since `add` writes the column then.
 - What an entity cannot say, such as a trigger, a view, a `CHECK` without a name or an index on an expression, is no change of the model. Types are compared as SQLite uses them, so `VARCHAR(50)` is `TEXT`, and a field that changes from a date to a GUID, which are both `TEXT`, is not seen.
 - A table that only your own SQL knows would be dropped as one that has lost its entity. Name it on the context: `#[db_context(exclude_from_migrations("audit"))]`.
+
+For [PostgreSQL](#postgresql), the same commands write its SQL, and need no server. The connection of the context, a `SharedConnection`, `BlockingConnection` or pool, tells for which database. What differs:
+
+- Each file ends with comments that say what it changes, and all of them together are what the next `migrations add` compares with the entities, as Entity Framework does with its model snapshot. Keep these lines. Two branches that change different things have no conflict.
+
+```sql
+ALTER TABLE "blogs" ADD "stars" integer NOT NULL DEFAULT 0;
+
+-- What changed, for the next `migrations add`. Keep these lines:
+-- @ column | blogs | stars | integer | required
+```
+
+- SQL written by hand is not read. When it makes something that an entity has, add the line for it, or change the SQL of a generated migration and leave its lines. Tables that no line names are not touched.
+- `ALTER TABLE` makes every change, so no table is created anew. A column that gets another type is converted with `CAST`, which needs `--allow-data-loss` where a value may not fit. Foreign keys that stand in the way are dropped before and added after it.
+- A table with a new name keeps its rows, and its keys and indexes get the names that belong to it.
+- A view that reads a changed column stands in the way of the change: drop it in the migration and create it again.
 - The file has run on empty tables when it is written, but not on your rows: two rows with one value fail a new unique index when the database is updated, and the migration is rolled back.
 - There is no `Down`. To take a migration back that was applied, change the entities back and add another one.
 - `migrate` in a database that `ensure_created` has made fails, as in Entity Framework, since the tables are there already. Use one of the two for a database.
@@ -1186,7 +1202,7 @@ What differs from SQLite:
 - Times have six digits of a second, not seven, and a `timestamp with time zone` keeps the moment and not the offset: an `OffsetDateTime` comes back in UTC. Its `year()`, `hour()` and other parts are those in UTC too, whatever the time zone of the session is. Npgsql does the same.
 - `NULL` sorts last, and first with `order_by_descending`. On SQLite it is the reverse. How texts sort, and which letters `to_uppercase` knows, depends on the collation of the database.
 - `ensure_created` creates tables and `ensure_deleted` drops all tables and views, both in the first schema of the `search_path`. The database itself has to be there. Another schema is chosen in the URL, as in `?options[search_path]=shop`.
-- A migration runs in one transaction, and only one connection at a time migrates. Its SQL is that of PostgreSQL. [Generated migrations](#generating-migrations) are for SQLite only: write those of PostgreSQL by hand, or start with the statements of `for_database`.
+- A migration runs in one transaction, and only one connection at a time migrates. Its SQL is that of PostgreSQL. [Generated migrations](#generating-migrations) work without a server.
 - `set_command_timeout` ends a statement that takes longer, as in Entity Framework. It is 30 seconds on a connection from `connect_postgres` or `open_postgres`, also for a migration, unless the URL has `?options[statement_timeout]=5min`. A connection from a pool has what the options of the pool say.
 - A `CompiledQuery` is made with `CompiledQuery::on(&Postgres, ...)`.
 - For TLS, add `sqlx` to your `Cargo.toml` with one of its TLS features, such as `tls-rustls`.

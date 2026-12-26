@@ -23,6 +23,9 @@ mod sealed {
 /// A driver connection that [`SharedConnection`] can share: `rusqlite::Connection` with the
 /// `db-sqlite` feature, `sqlx::SqliteConnection` with `db-sqlite-async`.
 pub trait SharedDriver: sealed::Sealed + Sized {
+    #[doc(hidden)]
+    const DATABASE: super::Database = super::Database::Sqlite;
+
     /// The lock that guards the connection.
     #[doc(hidden)]
     type Cell: Send + Sync;
@@ -341,6 +344,8 @@ impl<C: SharedDriver> fmt::Debug for SharedConnection<C> {
 
 impl<C: SharedDriver> DataSource for SharedConnection<C> {
     type Target = Self;
+
+    const DATABASE: super::Database = C::DATABASE;
 
     fn target(&self) -> &Self {
         self

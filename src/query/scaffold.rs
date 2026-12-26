@@ -6,10 +6,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
+use super::changes::{Plan, Wishes};
+#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+use super::model_diff;
+use super::{Database, Migration, QueryError, TableSchema, server_diff};
 
-use super::model_diff::{Plan, Schema, Wishes, plan, renames};
-use super::{Migration, QueryError, TableSchema};
+#[cfg(not(any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+const NO_SQLITE: &str = "the tables of this context are on no connection, so they are taken for SQLite, whose migrations need the feature `db-sqlite` or `db-sqlite-async`";
 
 /// A migration for `add_migration` to write: its name, and what the model does not tell about its
 /// changes. A name alone is one too.
@@ -99,70 +102,40 @@ impl From<String> for NewMigration {
 pub(super) struct Model {
     pub(super) tables: Vec<TableSchema>,
     pub(super) excluded: &'static [&'static str],
+    pub(super) database: Database,
 }
 
-fn refused(reason: impl Into<String>) -> QueryError {
+pub(super) fn refused(reason: impl Into<String>) -> QueryError {
     QueryError::MigrationNotAdded { reason: reason.into() }
 }
 
-fn in_memory() -> Result<Connection, QueryError> {
-    Connection::open_in_memory().map_err(QueryError::database)
-}
-
-/// Runs `migrations` in a new database in memory, as `migrate` does.
-fn replay(migrations: &[Migration]) -> Result<Connection, QueryError> {
-    let connection = in_memory()?;
-    for migration in migrations {
-        let foreign_keys = if migration.turns_foreign_keys_off() { "OFF" } else { "ON" };
-        let run = |sql: &str| connection.execute_batch(sql).map_err(|error| migration.failed(QueryError::database(error)));
-        run(&format!("PRAGMA foreign_keys = {foreign_keys}; BEGIN"))?;
-        run(migration.sql())?;
-        run("COMMIT")?;
-    }
-    Ok(connection)
+/// Refuses a plan with problems, and says what to do.
+pub(super) fn check(plan: &Plan, for_command: bool) -> Result<(), QueryError> {
+    let reasons: Vec<String> = plan.problems.iter().map(|problem| problem.describe(for_command)).collect();
+    if reasons.is_empty() { Ok(()) } else { Err(refused(reasons.join("\n"))) }
 }
 
 impl Model {
-    fn schema(&self) -> Result<Schema, QueryError> {
-        let connection = in_memory()?;
-        for sql in self.tables.iter().flat_map(TableSchema::statements) {
-            connection.execute_batch(sql).map_err(QueryError::database)?;
-        }
-        Schema::read(&connection).map_err(QueryError::database)
-    }
-
     /// What `migrations` lack to make the tables of the model, in words.
     pub(super) fn pending(&self, migrations: &[Migration]) -> Result<Vec<String>, QueryError> {
-        let old = Schema::read(&replay(migrations)?).map_err(QueryError::database)?;
-        Ok(plan(&old, &self.schema()?, &self.tables, self.excluded, &Wishes::default()).changes)
+        match self.database {
+            #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+            Database::Sqlite => model_diff::pending(self, migrations),
+            #[cfg(not(any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+            Database::Sqlite => Err(refused(NO_SQLITE)),
+            database => server_diff::pending(self, migrations, database),
+        }
     }
 
     /// The changes since `migrations`, and the script for them.
     fn changes(&self, migrations: &[Migration], wishes: &Wishes, for_command: bool) -> Result<(Vec<String>, String), QueryError> {
-        let check = |plan: &Plan| {
-            let reasons: Vec<String> = plan.problems.iter().map(|problem| problem.describe(for_command)).collect();
-            if reasons.is_empty() { Ok(()) } else { Err(refused(reasons.join("\n"))) }
-        };
-        let read = |connection: &Connection| Schema::read(connection).map_err(QueryError::database);
-        let model = self.schema()?;
-        let connection = replay(migrations)?;
-        let renamed = renames(&read(&connection)?, &model, wishes);
-        check(&renamed)?;
-        connection.execute_batch(&renamed.script.join("\n")).map_err(QueryError::database)?;
-        let changed = plan(&read(&connection)?, &model, &self.tables, self.excluded, wishes);
-        check(&changed)?;
-
-        // A rebuild turns the foreign keys off for the whole script, so that is its first statement.
-        let (off, rest): (Vec<&String>, Vec<&String>) = renamed.script.iter().chain(&changed.script).partition(|sql| sql.starts_with("PRAGMA"));
-        let script: String = off.into_iter().chain(rest).map(|sql| format!("{sql}\n")).collect();
-        // Nothing is written that does not run, or that leads elsewhere.
-        let mut all = migrations.to_vec();
-        all.push(Migration::new("the new migration", leak(script.clone())));
-        let left = self.pending(&all)?;
-        if !left.is_empty() {
-            return Err(refused(format!("SQLite did not take these changes, so write the migration by hand: {}", left.join(", "))));
+        match self.database {
+            #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+            Database::Sqlite => model_diff::changes(self, migrations, wishes, for_command),
+            #[cfg(not(any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+            Database::Sqlite => Err(refused(NO_SQLITE)),
+            database => server_diff::changes(self, migrations, wishes, for_command, database),
         }
-        Ok((renamed.changes.into_iter().chain(changed.changes).collect(), script))
     }
 
     /// Writes the migration for the changes since those in `folder`, and returns its path and the
@@ -194,7 +167,7 @@ impl Model {
 
 /// Text for the rest of the program: a tool reads the migrations once, and a [`Migration`] is made for
 /// constants.
-fn leak(text: String) -> &'static str {
+pub(super) fn leak(text: String) -> &'static str {
     Box::leak(text.into_boxed_str())
 }
 

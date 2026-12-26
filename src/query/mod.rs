@@ -37,6 +37,8 @@ mod dialect;
 mod dbctx;
 #[cfg(feature = "dbctx")]
 mod change;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
+mod changes;
 #[cfg(feature = "dbctx")]
 mod compiled;
 mod constraint;
@@ -63,6 +65,8 @@ mod group;
 mod interceptor;
 mod joins;
 #[cfg(feature = "dbctx")]
+mod layout;
+#[cfg(feature = "dbctx")]
 mod loading;
 #[cfg(feature = "dbctx")]
 mod matching;
@@ -86,8 +90,10 @@ mod row;
 #[cfg(any(feature = "sql", feature = "sea-query"))]
 mod scope;
 mod semantics;
-#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
 mod scaffold;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
+mod server_diff;
 #[cfg(feature = "dbctx")]
 mod schema;
 #[cfg(feature = "dbctx")]
@@ -125,7 +131,7 @@ pub use batch::{Batch, BatchItem};
 pub use change::{Added, Change, EntityState, TemporaryKey, Updated};
 #[cfg(feature = "dbctx")]
 pub use dbctx::{AsyncContext, AsyncDatabase, BlockingContext, BlockingDatabase, ChangeQueue, DataSource, DbContext, OnModelCreating, Table};
-#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
 pub use scaffold::NewMigration;
 #[cfg(feature = "dbctx")]
 pub use schema::{Database, Migration, TableSchema};

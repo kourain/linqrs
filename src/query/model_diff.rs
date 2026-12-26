@@ -8,9 +8,11 @@
 
 use rusqlite::Connection;
 
+use super::changes::{Plan, Problem, Wishes, is_constant, split};
 use super::entity::HISTORY_TABLE;
 use super::schema::{Piece, Token, names, pieces, quote};
-use super::{TableSchema, Value};
+use super::scaffold::{Model, check, leak, refused};
+use super::{Migration, QueryError, TableSchema, Value};
 
 /// The tables, views and triggers of a database.
 #[derive(Debug)]
@@ -396,81 +398,9 @@ impl Affinity {
     }
 }
 
-/// What the caller has said about changes that the two schemas do not tell.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Wishes {
-    /// A table and its new name, or `table.column` and the new name of the column.
-    pub(super) renames: Vec<(String, String)>,
-    /// `table.column` and the SQL of the value that existing rows get.
-    pub(super) defaults: Vec<(String, String)>,
-    pub(super) allow_data_loss: bool,
-}
-
-/// Why no migration is generated.
-#[derive(Debug, PartialEq)]
-pub(super) enum Problem {
-    DropTable { table: String, added: Vec<String> },
-    DropColumn { table: String, column: String, added: Vec<String> },
-    Conversion { table: String, column: String, from: String, to: String },
-    Value { table: String, column: String, reason: &'static str },
-    Calculated { table: String, column: String },
-    Rebuild { table: String, parts: Vec<&'static str>, reasons: Vec<String> },
-    Wish(String),
-}
-
-impl Problem {
-    /// The problem and what to do, for `cargo linqrs` or for a caller of `add_migration`.
-    pub(super) fn describe(&self, for_command: bool) -> String {
-        let rename = |from: &str, to: &str| if for_command { format!("`--rename {from}={to}`") } else { format!("`.rename(\"{from}\", \"{to}\")`") };
-        let allow = if for_command { "`--allow-data-loss`" } else { "`.allow_data_loss()`" };
-        let renames = |from: &str, added: &[String]| match added {
-            [] => String::new(),
-            added => format!(" If it has a new name, use {}.", added.iter().map(|to| rename(from, to)).collect::<Vec<_>>().join(" or ")),
-        };
-        match self {
-            Problem::DropTable { table, added } => format!(
-                "the table `{table}` is not in the model.{} To delete it with its rows, use {allow}. If the context does not manage it, name it in `#[db_context(exclude_from_migrations(\"{table}\"))]`.",
-                renames(table, added)
-            ),
-            Problem::DropColumn { table, column, added } => {
-                format!("the column `{table}.{column}` is not in the model.{} To delete it with its values, use {allow}.", renames(&format!("{table}.{column}"), added))
-            }
-            Problem::Conversion { table, column, from, to } => {
-                format!("`{table}.{column}` changes from {from} to {to}, and a value that does not convert could not be read any more. If all of them do, use {allow}.")
-            }
-            Problem::Value { table, column, reason } => {
-                let option = if for_command { format!("`--default {table}.{column}=<sql>`") } else { format!("`.default_value(\"{table}.{column}\", \"<sql>\")`") };
-                format!("{reason}: give the rows of `{table}` a value for `{column}` with {option}.")
-            }
-            Problem::Calculated { table, column } => {
-                format!("`{table}.{column}` becomes a computed column, which replaces its values. To delete them, use {allow}.")
-            }
-            Problem::Rebuild { table, parts, reasons } => {
-                format!("to {}, SQLite needs `{table}` rebuilt, which would lose {}. Write this migration by hand, as a file in the same folder.", reasons.join(" and "), parts.join(" and "))
-            }
-            Problem::Wish(text) => text.clone(),
-        }
-    }
-}
-
-/// What takes a database to the model.
-#[derive(Debug, Default)]
-pub(super) struct Plan {
-    /// The differences in words, one a line.
-    pub(super) changes: Vec<String>,
-    pub(super) problems: Vec<Problem>,
-    /// The statements, each with its semicolon and perhaps a comment before it.
-    pub(super) script: Vec<String>,
-}
-
-/// The table and the column of `table.column`.
-fn split(name: &str) -> Option<(&str, &str)> {
-    name.rsplit_once('.')
-}
-
 /// The statements for the renames that the caller has asked for. They run before the two schemas are
 /// compared.
-pub(super) fn renames(old: &Schema, model: &Schema, wishes: &Wishes) -> Plan {
+fn renames(old: &Schema, model: &Schema, wishes: &Wishes) -> Plan {
     let mut plan = Plan::default();
     let mut tables: Vec<(&str, &str)> = Vec::new();
     for (from, to) in wishes.renames.iter().filter(|(from, _)| old.table(from).is_some()) {
@@ -501,16 +431,8 @@ pub(super) fn renames(old: &Schema, model: &Schema, wishes: &Wishes) -> Plan {
     plan
 }
 
-/// Whether SQLite takes `sql` as the default of an added column.
-fn is_constant(sql: &str) -> bool {
-    let sql = sql.trim();
-    let quoted = sql.strip_prefix(['x', 'X']).unwrap_or(sql);
-    let is_text = quoted.len() > 1 && quoted.starts_with('\'') && quoted.ends_with('\'') && !quoted[1..quoted.len() - 1].replace("''", "").contains('\'');
-    is_text || sql.parse::<f64>().is_ok_and(f64::is_finite)
-}
-
 /// Compares `old`, which the migrations make, with `model`, which `definitions` make.
-pub(super) fn plan(old: &Schema, model: &Schema, definitions: &[TableSchema], excluded: &[&str], wishes: &Wishes) -> Plan {
+fn plan(old: &Schema, model: &Schema, definitions: &[TableSchema], excluded: &[&str], wishes: &Wishes) -> Plan {
     let is_excluded = |name: &str| excluded.iter().any(|other| same(other, name));
     let mut comparison = Comparison { wishes, used: vec![false; wishes.defaults.len()], plan: Plan::default(), alters: Vec::new(), dropped_indexes: Vec::new(), indexes: Vec::new(), rebuilt: Vec::new() };
     let mut creates = Vec::new();
@@ -806,4 +728,60 @@ fn rebuild(old: &Table, model: &Table, definition: &TableSchema, copied: &[(Stri
         String::new()
     };
     format!("-- {quoted} is created anew, to {}.\n{create}\n{copy}\n{sequence}DROP TABLE {quoted};\nALTER TABLE {new} RENAME TO {quoted};", reasons.join(" and ").replace('`', "\""))
+}
+
+fn in_memory() -> Result<Connection, QueryError> {
+    Connection::open_in_memory().map_err(QueryError::database)
+}
+
+/// Runs `migrations` in a new database in memory, as `migrate` does.
+fn replay(migrations: &[Migration]) -> Result<Connection, QueryError> {
+    let connection = in_memory()?;
+    for migration in migrations {
+        let foreign_keys = if migration.turns_foreign_keys_off() { "OFF" } else { "ON" };
+        let run = |sql: &str| connection.execute_batch(sql).map_err(|error| migration.failed(QueryError::database(error)));
+        run(&format!("PRAGMA foreign_keys = {foreign_keys}; BEGIN"))?;
+        run(migration.sql())?;
+        run("COMMIT")?;
+    }
+    Ok(connection)
+}
+
+/// The tables of the model, as SQLite makes them.
+fn schema_of(model: &Model) -> Result<Schema, QueryError> {
+    let connection = in_memory()?;
+    for sql in model.tables.iter().flat_map(TableSchema::statements) {
+        connection.execute_batch(sql).map_err(QueryError::database)?;
+    }
+    Schema::read(&connection).map_err(QueryError::database)
+}
+
+/// What `migrations` lack to make the tables of the model, in words.
+pub(super) fn pending(model: &Model, migrations: &[Migration]) -> Result<Vec<String>, QueryError> {
+    let old = Schema::read(&replay(migrations)?).map_err(QueryError::database)?;
+    Ok(plan(&old, &schema_of(model)?, &model.tables, model.excluded, &Wishes::default()).changes)
+}
+
+/// The changes since `migrations`, and the script for them.
+pub(super) fn changes(model: &Model, migrations: &[Migration], wishes: &Wishes, for_command: bool) -> Result<(Vec<String>, String), QueryError> {
+    let read = |connection: &Connection| Schema::read(connection).map_err(QueryError::database);
+    let schema = schema_of(model)?;
+    let connection = replay(migrations)?;
+    let renamed = renames(&read(&connection)?, &schema, wishes);
+    check(&renamed, for_command)?;
+    connection.execute_batch(&renamed.script.join("\n")).map_err(QueryError::database)?;
+    let changed = plan(&read(&connection)?, &schema, &model.tables, model.excluded, wishes);
+    check(&changed, for_command)?;
+
+    // A rebuild turns the foreign keys off for the whole script, so that is its first statement.
+    let (off, rest): (Vec<&String>, Vec<&String>) = renamed.script.iter().chain(&changed.script).partition(|sql| sql.starts_with("PRAGMA"));
+    let script: String = off.into_iter().chain(rest).map(|sql| format!("{sql}\n")).collect();
+    // Nothing is written that does not run, or that leads elsewhere.
+    let mut all = migrations.to_vec();
+    all.push(Migration::new("the new migration", leak(script.clone())));
+    let left = pending(model, &all)?;
+    if !left.is_empty() {
+        return Err(refused(format!("SQLite did not take these changes, so write the migration by hand: {}", left.join(", "))));
+    }
+    Ok((renamed.changes.into_iter().chain(changed.changes).collect(), script))
 }

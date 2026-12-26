@@ -198,6 +198,8 @@ mod shared {
     impl Sealed for PgConnection {}
 
     impl SharedDriver for PgConnection {
+        const DATABASE: Database = Database::Postgres;
+
         type Cell = Mutex<DriverCell<PgConnection>>;
 
         fn into_cell(self) -> Self::Cell {

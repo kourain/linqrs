@@ -1,0 +1,346 @@
+// Generated migrations on a server. A test file for one includes it after it has said what `connect`, `catalog` and
+// `defaults` are.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use linqrs::query;
+use linqrs::query::{DbContext, DbEnum, Entity, Migration, NewMigration, QueryError, RawSql, SharedConnection, Table};
+use linqrs::sql;
+
+type Shared = SharedConnection<Conn>;
+
+/// A folder for migrations that is deleted at the end of the test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("linqrs-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+
+    fn write(&self, id: &str, sql: &str) {
+        std::fs::write(self.0.join(format!("{id}.sql")), sql).unwrap();
+    }
+
+    fn migrations(&self) -> Vec<Migration> {
+        read(&self.0)
+    }
+
+    /// The script of the last migration.
+    fn last(&self) -> String {
+        self.migrations().last().unwrap().sql().to_owned()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read(folder: &Path) -> Vec<Migration> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()).collect();
+    files.sort();
+    let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    files.iter().map(|file| Migration::new(leak(file.file_stem().unwrap().to_str().unwrap().to_owned()), leak(std::fs::read_to_string(file).unwrap()))).collect()
+}
+
+fn refusal<T: std::fmt::Debug>(result: Result<T, QueryError>) -> String {
+    match result {
+        Err(QueryError::MigrationNotAdded { reason }) => reason,
+        other => panic!("expected a refusal, found {other:?}"),
+    }
+}
+
+/// Versions of a model, each a module with the context `Db`.
+macro_rules! model {
+    ($name:ident { $($field:ident: $entity:ident,)+ } $($items:item)+) => {
+        mod $name {
+            #![allow(dead_code)]
+            use super::*;
+
+            $(#[derive(Entity)] $items)+
+
+            #[derive(DbContext)]
+            pub struct Db {
+                $(pub $field: Table<$entity, Shared>,)+
+            }
+        }
+    };
+}
+
+model! {
+    first { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors")]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: String, url: Option<String> }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, body: String, #[entity(foreign_key = Blog)] blog_id: i64 }
+}
+
+// Columns that `ALTER TABLE` can add, and indexes.
+model! {
+    second { author: Author, blog: Blog, post: Post, tag: Tag, }
+    #[entity(table = "authors")]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs", index(stars, descending(title)))]
+    pub struct Blog { id: i64, title: String, url: Option<String>, stars: i32, rating: f64, #[entity(unique)] code: Option<String> }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, body: String, #[entity(foreign_key = Blog)] blog_id: i64, #[entity(foreign_key = Author)] author_id: Option<i64> }
+    #[entity(table = "tags")]
+    pub struct Tag { #[entity(key, foreign_key = Post)] post_id: i64, #[entity(key)] name: String }
+}
+
+// Changes for which a table is rebuilt.
+model! {
+    third { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors")]
+    pub struct Author { id: i64, #[entity(unique)] name: String }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: String, url: String, #[entity(foreign_key = Author)] owner_id: i64 }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, body: Option<String>, #[entity(foreign_key = Blog, on_delete = SetNull)] blog_id: Option<i64> }
+}
+
+// Other keys and types, and a table less.
+model! {
+    fourth { author: Author, blog: Blog, }
+    #[entity(table = "authors")]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs", unique(title, url))]
+    pub struct Blog { #[entity(key)] title: String, id: String, url: Option<String>, #[entity(foreign_key = Author, on_delete = Restrict)] owner_id: Option<i64> }
+}
+
+// Defaults, computed columns and checks.
+model! {
+    fifth { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors", check("CK_name", "length(name) > 1"))]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: String, #[entity(default = "none")] url: String, #[entity(default = 5)] stars: i32, #[entity(default_sql = "abs(-2)")] rating: f64, #[entity(computed = "title || '!'")] loud: String }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, #[entity(default = "empty")] body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, #[entity(computed = "length(body)", stored)] size: Option<i64> }
+}
+
+// The same with other ones.
+model! {
+    sixth { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors", check("CK_name", "length(name) > 0"))]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs", check("CK_stars", "stars < 100"))]
+    pub struct Blog { id: i64, title: String, url: Option<String>, #[entity(default = 6)] stars: i32, rating: f64, #[entity(computed = "title || '?'")] loud: String }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, size: Option<i64>, #[entity(computed = "id + blog_id")] sum: i64 }
+}
+
+/// Adds the migration to the model `C`, with the values and the consent that it asks for.
+fn add_all<C: DbContext>(folder: &Folder) {
+    let mut migration = NewMigration::new(format!("change_{}", folder.migrations().len())).allow_data_loss();
+    let mut values = vec![
+        ("blogs.url", "'none'"),
+        ("blogs.owner_id", "(SELECT min(id) FROM authors)"),
+        ("posts.blog_id", "(SELECT min(id) FROM blogs)"),
+        ("posts.body", "''"),
+    ];
+    loop {
+        match C::add_migration(&folder.0, migration.clone()) {
+            Ok(_) => return,
+            Err(QueryError::MigrationNotAdded { reason }) => {
+                let position = values.iter().position(|(column, _)| reason.contains(&format!("`.default_value(\"{column}\""))).unwrap_or_else(|| panic!("{reason}"));
+                let (column, value) = values.remove(position);
+                migration = migration.default_value(column, value);
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+async fn texts(conn: &Shared, sql: String) -> Vec<String> {
+    conn.sql_query::<Option<String>>(RawSql::trusted(sql)).to_list_async().await.unwrap().into_iter().map(Option::unwrap_or_default).collect()
+}
+
+const TABLES: [&str; 4] = ["authors", "blogs", "posts", "tags"];
+
+async fn columns(conn: &Shared) -> Vec<(String, Vec<String>)> {
+    let mut found = Vec::new();
+    for table in TABLES {
+        found.push((table.to_owned(), texts(conn, format!("SELECT column_name FROM information_schema.columns WHERE table_schema = {SCHEMA} AND table_name = '{table}' AND generation_expression IN ('') IS NOT FALSE ORDER BY column_name")).await));
+    }
+    found
+}
+
+/// The rows of `tables` as texts.
+async fn content(conn: &Shared, tables: &[(String, Vec<String>)]) -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    for (table, columns) in tables {
+        let fields: Vec<String> = columns.iter().map(|column| format!("COALESCE(CAST({column} AS {TEXT}), 'none')")).collect();
+        let mut rows = texts(conn, format!("SELECT CONCAT({}, '') FROM {table}", fields.join(", ' | ', "))).await;
+        rows.sort();
+        found.push(rows);
+    }
+    found
+}
+
+/// Goes from the model `A` to `B` in a database with rows.
+async fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(source: &Shared, target: &Shared, create: fn(Shared) -> A, name: &str) {
+    let folder = Folder::new();
+    let context = create(source.clone());
+    context.ensure_deleted_async().await.unwrap();
+    add_all::<A>(&folder);
+    assert!(!A::has_pending_model_changes(&folder.migrations()).unwrap(), "{name}");
+    context.migrate_async(&folder.migrations()).await.unwrap();
+    let before = columns(source).await;
+    for (table, columns) in &before {
+        for row in 1..=3 {
+            let value = |column: &String| match column.as_str() {
+                "blog_id" | "owner_id" | "author_id" => "1".to_owned(),
+                "id" | "post_id" | "stars" => row.to_string(),
+                "size" => "7".to_owned(),
+                "rating" => "0.5".to_owned(),
+                other => format!("'{other} {row}'"),
+            };
+            if !columns.is_empty() {
+                let values: Vec<String> = columns.iter().map(value).collect();
+                source.execute_sql_async(RawSql::trusted(format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(", "), values.join(", ")))).await.unwrap_or_else(|error| panic!("{name}: {error}"));
+            }
+        }
+    }
+
+    add_all::<B>(&folder);
+    assert!(!B::has_pending_model_changes(&folder.migrations()).unwrap(), "{name}");
+    let probe = Folder::new();
+    add_all::<B>(&probe);
+    let other = create(target.clone());
+    other.ensure_deleted_async().await.unwrap();
+    other.migrate_async(&probe.migrations()).await.unwrap();
+    let after = columns(target).await;
+    let shared: Vec<(String, Vec<String>)> =
+        before.iter().zip(&after).map(|((table, old), (_, new))| (table.clone(), old.iter().filter(|column| new.contains(column)).cloned().collect())).filter(|(_, columns): &(_, Vec<String>)| !columns.is_empty()).collect();
+    let expected = content(source, &shared).await;
+    context.migrate_async(&folder.migrations()).await.unwrap_or_else(|error| panic!("{name}: {error}\n{}", folder.last()));
+    assert_eq!(content(source, &shared).await, expected, "{name}\n{}", folder.last());
+    assert_eq!(catalog(source).await, catalog(target).await, "{name}\n{}", folder.last());
+    // A default that is for the rows that existed may stay.
+    let kept = defaults(source).await;
+    assert!(defaults(target).await.iter().all(|default| kept.contains(default)), "{name}\n{}", folder.last());
+
+    // The tables that `ensure_created` makes are the same.
+    other.ensure_deleted_async().await.unwrap();
+    B::ensure_on(target).await;
+    let without_history = |all: Vec<String>| all.into_iter().filter(|line| !line.contains("__linqrs_migrations")).collect::<Vec<_>>();
+    assert_eq!(without_history(catalog(target).await), without_history(catalog(source).await), "{name}");
+}
+
+/// Creates the tables of a context that is only known by its type.
+trait EnsureOn: DbContext {
+    async fn ensure_on(conn: &Shared);
+}
+
+impl<C: DbContext> EnsureOn for C {
+    async fn ensure_on(conn: &Shared) {
+        linqrs::query::AsyncExecutor::create_tables(conn, C::tables()).await.unwrap();
+    }
+}
+
+/// From every version to every other one, with the rows of the columns that both have.
+#[tokio::test]
+async fn every_model_becomes_every_other_one_with_its_rows() {
+    let (Some(source), Some(target)) = (connect("change_source").await, connect("change_target").await) else {
+        return;
+    };
+    macro_rules! pairs {
+        ($($from:ident => $($to:ident)+;)+) => { $($(change::<$from::Db, $to::Db>(&source, &target, $from::Db::new, concat!(stringify!($from), " to ", stringify!($to))).await;)+)+ };
+    }
+    pairs! {
+        first => first second third fourth fifth sixth;
+        second => first second third fourth fifth sixth;
+        third => first second third fourth fifth sixth;
+        fourth => first second third fourth fifth sixth;
+        fifth => first second third fourth fifth sixth;
+        sixth => first second third fourth fifth sixth;
+    }
+}
+
+#[derive(DbEnum, Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Draft,
+    Done,
+}
+
+model! {
+    before { site: Site, page: Page, }
+    #[entity(table = "sites")]
+    pub struct Site { id: i64, title: String, #[entity(unique)] code: Option<String> }
+    #[entity(table = "pages")]
+    pub struct Page { id: i32, #[entity(foreign_key = Site)] site_id: i64, #[entity(index)] text: String, note: Option<i32> }
+}
+
+model! {
+    after { place: Place, page: Page, }
+    #[entity(table = "places")]
+    pub struct Place { pub id: i64, pub name: String, #[entity(unique)] pub code: Option<String> }
+    #[entity(table = "pages")]
+    pub struct Page { pub id: i64, #[entity(foreign_key = Place)] pub site_id: i64, #[entity(index)] pub body: String, pub kind: Kind, #[entity(default = "none")] pub note: String }
+}
+
+#[tokio::test]
+async fn names_and_types_change_with_what_is_there() {
+    let (Some(source), Some(target)) = (connect("rename_source").await, connect("rename_target").await) else {
+        return;
+    };
+    let folder = Folder::new();
+    let context = before::Db::new(source.clone());
+    context.ensure_deleted_async().await.unwrap();
+    before::Db::add_migration(&folder.0, "create").unwrap();
+    context.migrate_async(&folder.migrations()).await.unwrap();
+    context.execute_sql_async(sql!("INSERT INTO sites (title, code) VALUES ('one', 'a')")).await.unwrap();
+    context.execute_sql_async(sql!("INSERT INTO pages (site_id, text) VALUES (1, 'x')")).await.unwrap();
+
+    let refused = refusal(after::Db::add_migration(&folder.0, "rename"));
+    assert!(refused.contains("the table `sites` is not in the model. If it has a new name, use `.rename(\"sites\", \"places\")`"), "{refused}");
+    let wishes = NewMigration::new("rename").rename("sites", "places").rename("sites.title", "name").rename("pages.text", "body");
+    let refused = refusal(after::Db::add_migration(&folder.0, wishes.clone()));
+    assert!(refused.contains("give the rows of `pages` a value for `kind`"), "{refused}");
+    assert!(refusal(after::Db::add_migration(&folder.0, wishes.clone().default_value("pages.kind", "1").rename("pages.none", "more"))).contains("no table or column `pages.none`"));
+    after::Db::add_migration(&folder.0, wishes.default_value("pages.kind", "1")).unwrap();
+    let context = after::Db::new(source.clone());
+    context.migrate_async(&folder.migrations()).await.unwrap_or_else(|error| panic!("{error}\n{}", folder.last()));
+    // The key counts on in the renamed table.
+    context.page.add(&after::Page { id: 0, site_id: 1, body: "y".into(), kind: Kind::Draft, note: "n".into() });
+    context.place.add(&after::Place { id: 0, name: "two".into(), code: None });
+    context.save_changes_async().await.unwrap();
+    assert_eq!(query!(context.page.order_by(|p| p.id).select(|p| (p.id, p.body, p.kind, p.note))).to_list_async().await.unwrap(), [(1, "x".into(), Kind::Done, "none".into()), (2, "y".into(), Kind::Draft, "n".into())]);
+    assert_eq!(query!(context.place.order_by(|p| p.id).select(|p| p.name)).to_list_async().await.unwrap(), ["one", "two"]);
+
+    let other = after::Db::new(target.clone());
+    other.ensure_deleted_async().await.unwrap();
+    other.ensure_created_async().await.unwrap();
+    let without_history = |all: Vec<String>| all.into_iter().filter(|line| !line.contains("__linqrs_migrations")).collect::<Vec<_>>();
+    assert_eq!(without_history(catalog(&source).await), without_history(catalog(&target).await), "{}", folder.last());
+
+    // Nothing is left, and an empty migration is for SQL by hand.
+    assert!(!after::Db::has_pending_model_changes(&folder.migrations()).unwrap());
+    after::Db::add_migration(&folder.0, "data").unwrap();
+    assert!(folder.last().starts_with("-- The model has not changed."));
+    context.migrate_async(&folder.migrations()).await.unwrap();
+}
+
+/// Two branches that each add a column make the model of both.
+#[test]
+fn migrations_of_two_branches_come_together() {
+    let folder = Folder::new();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    let start = folder.last();
+    let add = |id: &str, column: &str| folder.write(id, &format!("ALTER TABLE blogs ADD {column} integer;\n-- @ column | blogs | {column} | integer | required"));
+    add("30000101000000_stars", "stars");
+    add("30000101000001_likes", "likes");
+    assert!(start.contains("-- @ column | blogs | title | "), "{start}");
+    let refused = refusal(first::Db::add_migration(&folder.0, "more"));
+    assert!(refused.contains("`blogs.stars` is not in the model") && refused.contains("`blogs.likes` is not in the model"), "{refused}");
+    folder.write("30000101000002_wrong", "-- @ column | nothing | id | integer");
+    assert!(refusal(first::Db::add_migration(&folder.0, "more")).contains("tells no change of the tables before it"));
+}
