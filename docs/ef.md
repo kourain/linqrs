@@ -315,6 +315,15 @@ The database generates a key that is a single integer, when it is `0`. `[Key]` i
 | `CancellationToken` | Drop the future, for example with a timeout | What the operation had begun is rolled back on the next use of the connection. Its changes stay queued. |
 | Several queries in a transaction, to read one state of the database | `db.source().batch((db.user.count(), db.order.count()))`, `batch_async` | One call for a tuple of up to eight queries, or a `Vec`. It adds consistency, not speed: SQLite runs inside your program, so there are no round trips to save. |
 
+## Logging and interceptors
+
+| Entity Framework | linqrs | Difference and reason |
+| --- | --- | --- |
+| `LogTo(Console.WriteLine)`, `EnableSensitiveDataLogging()` | `db.source().log_to(\|line\| println!("{line}"))`, `log_to_with_values` | They belong to the connection. |
+| `AddInterceptors(...)`, `DbCommandInterceptor`, `SaveChangesInterceptor` | `db.source().add_interceptor(...)`, one trait `Interceptor` | It may change a statement, refuse it, and change what a save writes. |
+| `entry.Property("ChangedAt").CurrentValue = now` in `SavingChanges` | `change.set("changed_at", now)` | The row gets it, and the entity in your code does not, since the context cannot reach that. |
+| `entry.State = EntityState.Modified` for a soft delete | `change.update_instead("is_deleted", true)` | The same row is written. |
+
 ## Bulk updates and deletes
 
 | Entity Framework | linqrs | Difference and reason |
@@ -440,4 +449,4 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |
-| Compiled queries, interceptors, retries on failure | Nothing yet. |
+| Compiled queries, retries on failure | Nothing yet. |

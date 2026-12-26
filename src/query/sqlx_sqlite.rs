@@ -152,6 +152,8 @@ mod shared {
     use crate::query::row::read_rows;
     use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, find_table, plain};
     use crate::query::change::next_number;
+    use crate::query::interceptor::{Interceptors, Running};
+    use crate::query::tracker::Save;
     use crate::query::shared::{SavepointStatement, Scope, Sealed, row_of};
     use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
@@ -443,9 +445,22 @@ mod shared {
             if save.len() == 0 {
                 return Ok(0);
             }
+            if let Err(error) = self.interceptors().saving(save.changes_mut()) {
+                self.tracker().fail_save(save, None);
+                let refused = Err(error);
+                self.interceptors().saved(&refused);
+                return refused;
+            }
+            let written = self.write_save(&mut connection, save).await;
+            drop(connection);
+            self.interceptors().saved(&written);
+            written
+        }
+
+        async fn write_save(&self, connection: &mut SqliteConnection, mut save: Save) -> Result<usize, QueryError> {
             // Cancelled while it writes, the save is rolled back and its changes stay queued.
             let cleanup = Cleanup::new(self, Scope::SAVE.rollback);
-            run(&mut connection, Scope::SAVE.begin).await?;
+            run(connection, Scope::SAVE.begin).await?;
             let mut written = 0;
             let mut failure = None;
             for position in 0..save.len() {
@@ -457,8 +472,17 @@ mod shared {
                     }
                 };
                 let (query, needs_row) = (change.to_sql(&Sqlite), change.needs_row());
-                let result = if change.returning_slot().is_some() {
-                    fetch_on(&mut connection, query).await.and_then(|mut rows| {
+                let returns = change.returns();
+                let running = match self.interceptors().start(&query) {
+                    Ok(running) => running,
+                    Err(error) => {
+                        failure = Some((error, None));
+                        break;
+                    }
+                };
+                let query = Running::command(&running, &query).clone();
+                let result = if returns {
+                    Running::end(running, fetch_on(connection, query).await).and_then(|mut rows| {
                         let count = rows.len();
                         if count > 0 {
                             save.record(position, rows.swap_remove(0))?;
@@ -466,7 +490,7 @@ mod shared {
                         Ok(count)
                     })
                 } else {
-                    execute_on(&mut connection, query).await.map(rows)
+                    Running::end(running, execute_on(connection, query).await).map(rows)
                 };
                 match result {
                     Ok(0) if needs_row => {
@@ -481,14 +505,14 @@ mod shared {
                 }
             }
             if let Some((error, conflict)) = failure {
-                let failed = end_scope(&mut connection, &Scope::SAVE, Err(error)).await;
+                let failed = end_scope(connection, &Scope::SAVE, Err(error)).await;
                 cleanup.disarm();
                 self.tracker().fail_save(save, conflict);
                 return failed;
             }
             cleanup.disarm();
             self.tracker().start_commit(save);
-            self.commit_save(&mut connection, false).await?;
+            self.commit_save(connection, false).await?;
             Ok(written)
         }
 
@@ -518,7 +542,7 @@ mod shared {
             let mut connection = self.lock().await?;
             let cleanup = Cleanup::new(self, Scope::BATCH.rollback);
             run(&mut connection, Scope::BATCH.begin).await?;
-            let results = fetch_each(&mut connection, queries).await;
+            let results = fetch_each(self.interceptors(), &mut connection, queries).await;
             let results = end_scope(&mut connection, &Scope::BATCH, results).await;
             cleanup.disarm();
             drop(connection);
@@ -530,10 +554,12 @@ mod shared {
     }
 
     /// Runs `queries` one after the other and returns the rows of each.
-    async fn fetch_each(connection: &mut SqliteConnection, queries: Vec<SqlQuery>) -> Result<Vec<Vec<Vec<Value>>>, QueryError> {
+    async fn fetch_each(interceptors: &Interceptors, connection: &mut SqliteConnection, queries: Vec<SqlQuery>) -> Result<Vec<Vec<Vec<Value>>>, QueryError> {
         let mut results = Vec::with_capacity(queries.len());
         for query in queries {
-            results.push(fetch_on(connection, query).await?);
+            let running = interceptors.start(&query)?;
+            let query = Running::command(&running, &query).clone();
+            results.push(Running::end(running, fetch_on(connection, query).await)?);
         }
         Ok(results)
     }
@@ -741,10 +767,17 @@ mod shared {
     impl AsyncStreamExecutor for &SharedConnection<SqliteConnection> {
         fn fetch_stream(self, query: SqlQuery) -> impl futures_core::Stream<Item = Result<Vec<Value>, QueryError>> + Send {
             async_stream::try_stream! {
+                let running = self.interceptors().start(&query)?;
+                let query = Running::command(&running, &query).clone();
                 let mut connection = self.lock().await?;
+                let mut failure = None;
                 for await values in stream_on(&mut connection, query) {
-                    yield values?;
+                    match values {
+                        Ok(values) => yield values,
+                        Err(error) => failure = Some(error),
+                    }
                 }
+                Running::end(running, failure.map_or(Ok(()), Err))?;
             }
         }
     }
@@ -757,13 +790,17 @@ mod shared {
         }
 
         async fn fetch(self, query: SqlQuery) -> Result<Vec<Vec<Value>>, QueryError> {
-            let mut connection = self.lock().await?;
-            fetch_on(&mut connection, query).await
+            let running = self.interceptors().start(&query)?;
+            let query = Running::command(&running, &query).clone();
+            let rows = fetch_on(&mut *self.lock().await?, query).await;
+            Running::end(running, rows)
         }
 
         async fn execute_non_query(self, query: SqlQuery) -> Result<u64, QueryError> {
-            let mut connection = self.lock().await?;
-            execute_on(&mut connection, query).await
+            let running = self.interceptors().start(&query)?;
+            let query = Running::command(&running, &query).clone();
+            let changed = execute_on(&mut *self.lock().await?, query).await;
+            Running::end(running, changed)
         }
 
         async fn create_tables(self, tables: Vec<TableSchema>) -> Result<bool, QueryError> {

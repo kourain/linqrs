@@ -15,13 +15,24 @@ use super::order::Ties;
 use super::snapshot::{Generated, KeySlot, Snapshot, Unset};
 use super::temporary::{self, Reference};
 use super::tracker::{KnownRow, RowId};
-use super::{Dialect, EntityValues, QueryError, SqlQuery, Value};
+use super::{Dialect, EntityValues, QueryError, SqlQuery, SqlValue, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Insert,
     Update,
     Delete,
+}
+
+/// What `save_changes` does with the row of a [`Change`], like `EntityState` in Entity Framework.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityState {
+    /// It inserts the row.
+    Added,
+    /// It updates the row.
+    Modified,
+    /// It deletes the row.
+    Deleted,
 }
 
 /// An insert, update or delete of one entity, waiting for `save_changes`.
@@ -54,6 +65,9 @@ pub struct Change {
     /// be gone by now.
     is_between: bool,
 }
+
+/// How many earlier values of the columns that interceptors have set are remembered of a row.
+const MOST_GIVEN: usize = 32;
 
 /// The columns that a statement reads back, and where it puts them once `save_changes` commits.
 #[derive(Debug, Clone)]
@@ -287,6 +301,7 @@ impl Change {
                 uncertain: Vec::new(),
                 versions,
                 unset: None,
+                given: None,
                 is_added: false,
                 is_alone: false,
             }),
@@ -363,6 +378,84 @@ impl Change {
     pub fn table(&self) -> &'static str {
         self.table
     }
+
+    /// Whether the change adds, updates or deletes its row, for an [`Interceptor`](super::Interceptor).
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// use linqrs::query::{Change, EntityState};
+    ///
+    /// assert_eq!(Change::delete(&User { id: 7, name: "Eve".into(), age: 26, email: None }).state(), EntityState::Deleted);
+    /// ```
+    pub fn state(&self) -> EntityState {
+        match self.kind {
+            Kind::Insert => EntityState::Added,
+            Kind::Update => EntityState::Modified,
+            Kind::Delete => EntityState::Deleted,
+        }
+    }
+
+    /// What the change writes to `column`, `None` for a column that it does not write.
+    ///
+    /// ```ignore
+    /// let name = change.value("name");
+    /// ```
+    pub fn value(&self, column: &str) -> Option<&Value> {
+        self.columns.iter().find(|(name, _)| *name == column).map(|(_, value)| value)
+    }
+
+    /// Makes the change write `value` to `column` as well, for an [`Interceptor`](super::Interceptor) that
+    /// fills a column such as `changed_at`. The entity of the program does not get it, and what that still
+    /// has there is no change of its own. Returns whether it is written: not by a delete, not for a key, and
+    /// not when the entity has no such column.
+    ///
+    /// ```ignore
+    /// change.set("changed_at", now);
+    /// ```
+    pub fn set<T, V: SqlValue<T>>(&mut self, column: &str, value: V) -> bool {
+        let position = self.row.as_ref().and_then(|row| row.position(column));
+        let name = position.zip(self.row.as_ref()).map(|(position, row)| row.column(position)).or_else(|| self.columns.iter().map(|(name, _)| *name).find(|name| *name == column));
+        let is_key = position.zip(self.row.as_ref()).is_some_and(|(position, row)| row.is_key(position));
+        let Some(name) = name.filter(|name| self.kind != Kind::Delete && !is_key && Some(*name) != self.increment && !self.conditions.iter().any(|(key, _)| key == name)) else {
+            return false;
+        };
+        let value = value.to_value();
+        match self.columns.iter_mut().find(|(other, _)| *other == name) {
+            Some((_, old)) => *old = value.clone(),
+            None => self.columns.push((name, value.clone())),
+        }
+        if let Some(returning) = &mut self.returning {
+            returning.made.retain(|(_, made)| *made != name);
+        }
+        if let Some((after, position)) = self.after.as_mut().zip(position) {
+            after.unset = after.unset.take().and_then(|unset| unset.without(|other| other == position));
+            let own = std::mem::replace(&mut Arc::make_mut(&mut after.values)[position], value);
+            let given = after.given.get_or_insert_with(|| Unset { slot: KeySlot::default(), columns: Vec::new() });
+            if !given.columns.iter().any(|(other, _)| *other == position) {
+                given.columns.push((position, own));
+            }
+        }
+        true
+    }
+
+    /// Makes a delete an update that sets `column` to `value`, for an [`Interceptor`](super::Interceptor) that
+    /// keeps deleted rows. For the program, the entity is deleted: a query filter leaves its row out. What the
+    /// foreign keys of other rows say about a delete does not happen. Nothing happens to another change.
+    ///
+    /// ```ignore
+    /// change.update_instead("is_deleted", true);
+    /// ```
+    pub fn update_instead<T, V: SqlValue<T>>(&mut self, column: &'static str, value: V) {
+        if self.kind == Kind::Delete {
+            self.kind = Kind::Update;
+            self.columns = vec![(column, value.to_value())];
+        }
+    }
+
 
     /// Whether the change must find its row: an update or delete that changes no row fails,
     /// as `DbUpdateConcurrencyException` does in Entity Framework.
@@ -522,6 +615,13 @@ impl Change {
             let is_written = |position: usize| self.columns.iter().any(|(name, _)| *name == row.column(position));
             after.uncertain = known.uncertain.iter().copied().filter(|&position| !is_written(position)).collect();
             after.unset = known.unset.as_ref().and_then(|unset| unset.without(is_written));
+            // The program may still have what any of its copies had before an interceptor set the column.
+            let given_now: Vec<usize> = after.given.iter().flat_map(|given| &given.columns).map(|(position, _)| *position).collect();
+            if let Some(earlier) = known.given.as_ref().and_then(|given| given.without(|position| is_written(position) && !given_now.contains(&position))) {
+                let given = after.given.get_or_insert_with(|| Unset { slot: KeySlot::default(), columns: Vec::new() });
+                let new: Vec<(usize, Value)> = earlier.columns.into_iter().filter(|column| !given.columns.contains(column)).take(MOST_GIVEN).collect();
+                given.columns.extend(new);
+            }
             // An update that was queued before the save of the insert did not know them.
             for (position, _) in after.unset.iter().flat_map(|unset| &unset.columns) {
                 Arc::make_mut(&mut after.values)[*position] = known.values[*position].clone();
@@ -543,6 +643,11 @@ impl Change {
     /// The columns that an insert leaves to their defaults.
     pub(crate) fn unset(&self) -> Option<&Unset> {
         self.after.as_ref()?.unset.as_ref()
+    }
+
+    /// Whether its statement returns a row.
+    pub(crate) fn returns(&self) -> bool {
+        self.returning.as_ref().is_some_and(|returning| returning.columns().next().is_some())
     }
 
     /// What the database makes for the change, if there is something else than a key or row version.
@@ -614,7 +719,7 @@ impl Change {
                 format!("DELETE FROM {table} WHERE {conditions}")
             }
         };
-        if let Some(returning) = &self.returning
+        if let Some(returning) = self.returning.as_ref().filter(|_| self.returns())
             && dialect.supports_returning()
         {
             let columns: Vec<String> = returning.columns().map(|column| dialect.quote_identifier(column)).collect();

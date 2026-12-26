@@ -10,6 +10,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::interceptor::{Interceptor, Interceptors, Log};
 use super::many_to_many::Between;
 use super::tracker::{RowId, Tracker, TransactionEnd};
 use super::{Added, Change, DataSource, EntityValues, Lookup, QueryError, Queryable, RawSql, Scalar, Snapshot, SqlRow, SqlRows, Unordered, Updated, Value};
@@ -113,6 +114,7 @@ struct Inner<C: SharedDriver> {
     /// The pending changes and the rows the connection loaded and wrote. It is locked for a
     /// moment only, and never while waiting for the connection.
     tracker: Mutex<Tracker>,
+    interceptors: Interceptors,
     /// Statements to run before the next use of the connection: the rollbacks of the
     /// transactions and savepoints of async operations that were cancelled, since `Drop`
     /// cannot wait for the database.
@@ -150,6 +152,7 @@ impl<C: SharedDriver> SharedConnection<C> {
             inner: Arc::new(Inner {
                 connection,
                 tracker: Mutex::new(Tracker::default()),
+                interceptors: Interceptors::default(),
                 #[cfg(feature = "db-sqlite-async")]
                 deferred: Mutex::new(Vec::new()),
                 #[cfg(feature = "db-sqlite-async")]
@@ -189,6 +192,42 @@ impl<C: SharedDriver> SharedConnection<C> {
 
     pub(crate) fn tracker(&self) -> MutexGuard<'_, Tracker> {
         lock(&self.inner.tracker)
+    }
+
+    pub(crate) fn interceptors(&self) -> &Interceptors {
+        &self.inner.interceptors
+    }
+
+    /// Lets `interceptor` see every query, statement and save on the connection from now on, like
+    /// `AddInterceptors`, after those that were added before. It does not see what begins and ends
+    /// transactions and savepoints, nor what creates tables and runs migrations.
+    ///
+    /// ```ignore
+    /// db.source().add_interceptor(Audit);
+    /// ```
+    pub fn add_interceptor(&self, interceptor: impl Interceptor + 'static) {
+        self.interceptors().add(Arc::new(interceptor));
+    }
+
+    /// Calls `write` with a line for each statement on the connection, like `LogTo`: how long it took, its SQL,
+    /// and a `?` for each parameter, whose values may be secret.
+    ///
+    /// ```ignore
+    /// db.source().log_to(|line| println!("{line}"));
+    /// // Executed (0 ms) [?] SELECT "id", "name" FROM "users" WHERE "id" = ?
+    /// ```
+    pub fn log_to(&self, write: impl Fn(&str) + Send + Sync + 'static) {
+        self.add_interceptor(Log { write, with_values: false });
+    }
+
+    /// The same with the values of the parameters, like `EnableSensitiveDataLogging`.
+    ///
+    /// ```ignore
+    /// db.source().log_to_with_values(|line| eprintln!("{line}"));
+    /// // Executed (0 ms) [Int(1)] SELECT "id", "name" FROM "users" WHERE "id" = ?
+    /// ```
+    pub fn log_to_with_values(&self, write: impl Fn(&str) + Send + Sync + 'static) {
+        self.add_interceptor(Log { write, with_values: true });
     }
 
     /// A query of the rows that SQL written by hand returns, like `Database.SqlQuery<T>`. See

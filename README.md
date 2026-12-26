@@ -759,6 +759,48 @@ let raised = db.execute_sql_async(sql!("UPDATE orders SET total = total * {facto
 - For what cannot be a parameter, such as the name of a column or `DESC`, put SQL into the SQL: `RawSql::trusted(text)`, or another `sql!` with its own parameters, in braces becomes a part of the text. The database runs trusted text as it is, so what a user typed must not be in it.
 - Without a context: `sql!(...).execute_on(&connection)`, `sql!(...).query::<i32>().to_list_on(&connection)`, `User::query().from_sql(sql!(...)).to_list_on(&connection)`, and their `_async` forms.
 
+### Logging and interceptors
+
+A `SharedConnection` tells what it runs, like `LogTo` and the interceptors of Entity Framework:
+
+```rust
+db.source().log_to(|line| println!("{line}"));       // Executed (0 ms) [?] SELECT "id", "name" FROM "users" WHERE "id" = ?
+
+/// Fills `changed_at`, and keeps the rows of deleted posts.
+struct Audit;
+
+impl Interceptor for Audit {
+    fn saving_changes(&self, changes: &mut [Change]) -> Result<(), QueryError> {
+        for change in changes.iter_mut().filter(|change| change.table() == "posts") {
+            if change.state() == EntityState::Deleted {
+                change.update_instead("is_deleted", true);
+            } else {
+                change.set("changed_at", OffsetDateTime::now_utc());
+            }
+        }
+        Ok(())
+    }
+}
+
+db.source().add_interceptor(Audit);
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `LogTo(Console.WriteLine)` | `db.source().log_to(\|line\| println!("{line}"))` |
+| `EnableSensitiveDataLogging()` | `log_to_with_values` instead, which writes the parameters too |
+| `AddInterceptors(new Audit())` | `db.source().add_interceptor(Audit)`, on each connection |
+| `DbCommandInterceptor.ReaderExecuting`, `CommandText = ...` | `executing(&self, command: &mut SqlQuery)`. An error keeps the statement from running |
+| `ReaderExecuted`, `CommandFailed` | `executed(&self, command, elapsed, error)` |
+| `SaveChangesInterceptor.SavingChanges` | `saving_changes(&self, changes: &mut [Change])` |
+| `SavedChanges`, `SaveChangesFailed` | `saved_changes(&self, rows)`, `save_changes_failed(&self, error)` |
+| `entry.State`, `entry.Property("ChangedAt").CurrentValue = now` | `change.state()`, `change.set("changed_at", now)` |
+
+- An interceptor changes what is written and not your entities, which the context cannot reach: read the entity again to have `changed_at`. What the entity still has there is no change when you pass it to `update`.
+- The names are those of columns, and `set` returns `false` for one that the change cannot write.
+- `update_instead` makes a delete an update. A [query filter](#query-filters) then leaves the row out.
+- It does not see what begins and ends transactions and savepoints, creates tables or runs migrations, and it must not use the connection itself. A pool has none: use a `SharedConnection`.
+
 ### Batches of queries
 
 `batch` and `batch_async` on a `SharedConnection` run several queries together and return their results as a tuple. The queries run under one lock and in one savepoint, so they all see the same state of the database and no other query on the connection runs between them. Pass a tuple of up to eight queries, `Queryable`s for their rows and `Scalar`s for one value, by value or by reference, or a `Vec` of one kind.

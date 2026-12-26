@@ -53,6 +53,8 @@ pub mod functions;
 #[cfg(feature = "dbctx")]
 mod graph;
 mod group;
+#[cfg(feature = "dbctx")]
+mod interceptor;
 mod joins;
 #[cfg(feature = "dbctx")]
 mod loading;
@@ -108,13 +110,15 @@ pub use dialect::{Dialect, MySql, Postgres, Sqlite};
 #[cfg(feature = "sql")]
 pub use batch::{Batch, BatchItem};
 #[cfg(feature = "dbctx")]
-pub use change::{Added, Change, TemporaryKey, Updated};
+pub use change::{Added, Change, EntityState, TemporaryKey, Updated};
 #[cfg(feature = "dbctx")]
 pub use dbctx::{AsyncContext, AsyncDatabase, BlockingContext, BlockingDatabase, ChangeQueue, DataSource, DbContext, OnModelCreating, Table};
 #[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
 pub use scaffold::NewMigration;
 #[cfg(feature = "dbctx")]
 pub use schema::{Migration, TableSchema};
+#[cfg(feature = "dbctx")]
+pub use interceptor::Interceptor;
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
 pub use constraint::{DeleteBehavior, ForeignKey, Index};

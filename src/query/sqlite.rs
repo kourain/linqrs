@@ -162,6 +162,7 @@ mod shared {
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::change::next_number;
+    use crate::query::interceptor::Running;
     use crate::query::shared::{SavepointStatement, Scope, Sealed, row_of};
     use crate::query::tracker::TransactionEnd;
     use crate::query::{Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, TableSchema, Value};
@@ -277,20 +278,29 @@ mod shared {
             if save.len() == 0 {
                 return Ok(0);
             }
+            if let Err(error) = self.interceptors().saving(save.changes_mut()) {
+                self.tracker().fail_save(save, None);
+                let refused = Err(error);
+                self.interceptors().saved(&refused);
+                return refused;
+            }
             let mut conflict = None;
             let written = scoped(&connection, &Scope::SAVE, || {
                 (0..save.len()).try_fold(0, |written, position| {
                     let change = save.change(position)?;
                     let (query, needs_row) = (change.to_sql(&Sqlite), change.needs_row());
-                    let changed = if change.returning_slot().is_some() {
-                        let mut rows = fetch(&connection, &query)?;
+                    let returns = change.returns();
+                    let running = self.interceptors().start(&query)?;
+                    let query = Running::command(&running, &query).clone();
+                    let changed = if returns {
+                        let mut rows = Running::end(running, fetch(&connection, &query))?;
                         let count = rows.len();
                         if count > 0 {
                             save.record(position, rows.swap_remove(0))?;
                         }
                         count
                     } else {
-                        rows(execute(&connection, &query)?)
+                        rows(Running::end(running, execute(&connection, &query))?)
                     };
                     if changed == 0 && needs_row {
                         conflict = Some(position);
@@ -299,17 +309,13 @@ mod shared {
                     Ok(written + changed)
                 })
             });
-            let mut tracker = self.tracker();
-            match written {
-                Ok(written) => {
-                    tracker.finish_save(save);
-                    Ok(written)
-                }
-                Err(error) => {
-                    tracker.fail_save(save, conflict);
-                    Err(error)
-                }
+            match &written {
+                Ok(_) => self.tracker().finish_save(save),
+                Err(_) => self.tracker().fail_save(save, conflict),
             }
+            drop(connection);
+            self.interceptors().saved(&written);
+            written
         }
 
         /// Runs SQL written by hand and returns the number of rows it changed, like `ExecuteSql`. See
@@ -336,7 +342,12 @@ mod shared {
         pub fn batch<B: Batch>(&self, batch: B) -> Result<B::Output, QueryError> {
             let queries = batch.batch_queries(&Sqlite);
             let connection = self.lock();
-            let results = scoped(&connection, &Scope::BATCH, || queries.iter().map(|query| fetch(&connection, query)).collect())?;
+            let run = |query: &SqlQuery| {
+                let running = self.interceptors().start(query)?;
+                let rows = fetch(&connection, Running::command(&running, query));
+                Running::end(running, rows)
+            };
+            let results = scoped(&connection, &Scope::BATCH, || queries.iter().map(run).collect())?;
             let output = batch.batch_decode(results)?;
             self.tracker().load(batch.batch_snapshots(&output));
             Ok(output)
@@ -540,15 +551,21 @@ mod shared {
         }
 
         fn fetch(&self, query: &SqlQuery) -> Result<Vec<Vec<Value>>, QueryError> {
-            fetch(&self.lock(), query)
+            let running = self.interceptors().start(query)?;
+            let rows = fetch(&self.lock(), Running::command(&running, query));
+            Running::end(running, rows)
         }
 
         fn execute_non_query(&self, query: &SqlQuery) -> Result<u64, QueryError> {
-            execute(&self.lock(), query)
+            let running = self.interceptors().start(query)?;
+            let changed = execute(&self.lock(), Running::command(&running, query));
+            Running::end(running, changed)
         }
 
         fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
-            each_row(&self.lock(), query, each)
+            let running = self.interceptors().start(query)?;
+            let read = each_row(&self.lock(), Running::command(&running, query), each);
+            Running::end(running, read)
         }
 
         fn create_tables(&self, tables: &[TableSchema]) -> Result<bool, QueryError> {

@@ -88,6 +88,16 @@ impl RowId {
         }
     }
 
+    /// Whether the column at `position` is one of the key.
+    pub(crate) fn is_key(&self, position: usize) -> bool {
+        self.key_columns.contains(&position)
+    }
+
+    /// The position of the column named `name`.
+    pub(crate) fn position(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|column| *column == name)
+    }
+
     /// The name of the column at `position`.
     pub(crate) fn column(&self, position: usize) -> &'static str {
         self.columns[position]
@@ -117,6 +127,8 @@ pub(crate) struct KnownRow {
     /// The columns that its insert has left to their defaults, in which the entity that was added may still have
     /// what stands for "not set".
     pub(crate) unset: Option<Unset>,
+    /// The columns that an interceptor has set, in which the entity still has what it had before.
+    pub(crate) given: Option<Unset>,
     /// Whether the context has added its entity, so that there can only be in the lists of that what the program
     /// has put into them.
     pub(crate) is_added: bool,
@@ -148,6 +160,7 @@ impl KnownRow {
             uncertain: Vec::new(),
             versions,
             unset: None,
+            given: None,
             is_added: false,
             is_alone: false,
         }
@@ -254,6 +267,11 @@ impl Save {
     /// The number of changes.
     pub(crate) fn len(&self) -> usize {
         self.changes.len()
+    }
+
+    /// The changes, for interceptors.
+    pub(crate) fn changes_mut(&mut self) -> &mut [Change] {
+        &mut self.changes
     }
 
     /// The change at `position`, once those before it are written: with the real keys of the rows
@@ -874,6 +892,7 @@ impl Tracker {
             // Once the program has set a column, it is one like any other, also when it was set to the default.
             for known in self.pending.get_mut(row).and_then(Option::as_mut).into_iter().chain(self.rows.get_mut(row)) {
                 known.unset = known.unset.take().and_then(|unset| unset.without(|position| !unset.is_left(position, &values[position])));
+                known.given = known.given.take().and_then(|given| given.without(|position| !given.is_left(position, &values[position])));
             }
         }
         // The entity that was added still says "not set" where the row has a default by now.
@@ -895,6 +914,15 @@ impl Tracker {
                     values[position] = known.values[position].clone();
                     left_out.push(position);
                 }
+            }
+        }
+        if let Some(known) = self.original::<E>(row.as_ref(), &values).filter(|_| changed.is_none())
+            && let Some(given) = &known.given
+        {
+            let left: Vec<usize> = given.columns.iter().map(|(position, _)| *position).filter(|&position| given.is_left(position, &values[position])).collect();
+            for position in left {
+                values[position] = known.values[position].clone();
+                left_out.push(position);
             }
         }
         match unclear {
@@ -1266,6 +1294,7 @@ impl Tracker {
                 self.added.remove(&temporary);
             }
         }
+
         self.changes.drain(..self.writing);
         self.covered = self.covered.saturating_sub(self.writing);
         self.writing = 0;
