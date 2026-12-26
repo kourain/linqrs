@@ -1,4 +1,4 @@
-use super::NumberType;
+use super::{DatePart, NumberType, ValueKind};
 
 /// SQL syntax that differs between databases.
 pub trait Dialect {
@@ -100,6 +100,40 @@ pub trait Dialect {
             _ if from == to => None,
             (false, true) => Some(format!("CAST(TRUNC({operand}) AS {name})")),
             _ => Some(format!("CAST({operand} AS {name})")),
+        }
+    }
+
+    /// The SQL expression for a part of `operand`, a date, a time or both, whose values are of `kind`:
+    /// [`ValueKind::Instant`] for a time with an offset. SQLite stores these as text. For what its own
+    /// functions round or do not read, queries use functions that this crate defines on the connection.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{DatePart, Dialect, MySql, Postgres, Sqlite, ValueKind};
+    ///
+    /// assert_eq!(Postgres.date_part(DatePart::Year, "a", ValueKind::Plain), "CAST(EXTRACT(YEAR FROM a) AS INTEGER)");
+    /// assert_eq!(MySql.date_part(DatePart::Ordinal, "a", ValueKind::Plain), "DAYOFYEAR(a)");
+    /// assert_eq!(Sqlite.date_part(DatePart::Year, "a", ValueKind::Plain), "CAST(strftime('%Y', a) AS INTEGER)");
+    /// ```
+    fn date_part(&self, part: DatePart, operand: &str, kind: ValueKind) -> String {
+        let _ = kind;
+        let integer = |field: &str| format!("CAST(EXTRACT({field} FROM {operand}) AS INTEGER)");
+        // The seconds count too in these.
+        let fraction = || format!("{} % 1000000", integer("MICROSECONDS"));
+        match part {
+            DatePart::Year => integer("YEAR"),
+            DatePart::Month => integer("MONTH"),
+            DatePart::Day => integer("DAY"),
+            DatePart::Ordinal => integer("DOY"),
+            DatePart::Weekday => integer("DOW"),
+            DatePart::Hour => integer("HOUR"),
+            DatePart::Minute => integer("MINUTE"),
+            // A cast rounds a fraction.
+            DatePart::Second => format!("CAST(TRUNC(EXTRACT(SECOND FROM {operand})) AS INTEGER)"),
+            DatePart::Millisecond => format!("({} / 1000)", fraction()),
+            DatePart::Microsecond => format!("({})", fraction()),
+            DatePart::Nanosecond => format!("({} * 1000)", fraction()),
+            DatePart::Date => format!("CAST({operand} AS DATE)"),
+            DatePart::Time => format!("CAST({operand} AS TIME)"),
         }
     }
 
@@ -236,6 +270,28 @@ impl Dialect for Sqlite {
         false
     }
 
+    fn date_part(&self, part: DatePart, operand: &str, kind: ValueKind) -> String {
+        // SQLite reads a time with an offset as the moment in UTC.
+        let local = if kind == ValueKind::Instant { format!("linqrs_local({operand})") } else { operand.to_owned() };
+        let number = |format: &str| format!("CAST(strftime('{format}', {local}) AS INTEGER)");
+        match part {
+            DatePart::Year => number("%Y"),
+            DatePart::Month => number("%m"),
+            DatePart::Day => number("%d"),
+            DatePart::Ordinal => number("%j"),
+            DatePart::Weekday => number("%w"),
+            DatePart::Hour => number("%H"),
+            DatePart::Minute => number("%M"),
+            DatePart::Second => number("%S"),
+            // `%f` rounds to milliseconds.
+            DatePart::Millisecond => format!("(linqrs_nanosecond({operand}) / 1000000)"),
+            DatePart::Microsecond => format!("(linqrs_nanosecond({operand}) / 1000)"),
+            DatePart::Nanosecond => format!("linqrs_nanosecond({operand})"),
+            DatePart::Date => format!("date({local})"),
+            DatePart::Time => format!("linqrs_time({operand})"),
+        }
+    }
+
     fn cast(&self, operand: &str, from: NumberType, to: NumberType) -> Option<String> {
         match (from.is_integer(), to.is_integer()) {
             _ if from == to => None,
@@ -283,6 +339,25 @@ impl Dialect for MySql {
             // The scale of a `decimal` in Entity Framework's provider.
             (_, NumberType::Decimal) => Some(format!("CAST({operand} AS DECIMAL(65, 30))")),
             _ => Some(format!("CAST(TRUNCATE({operand}, 0) AS SIGNED)")),
+        }
+    }
+
+    fn date_part(&self, part: DatePart, operand: &str, _kind: ValueKind) -> String {
+        let call = |function: &str| format!("{function}({operand})");
+        match part {
+            DatePart::Year => call("YEAR"),
+            DatePart::Month => call("MONTH"),
+            DatePart::Day => call("DAYOFMONTH"),
+            DatePart::Ordinal => call("DAYOFYEAR"),
+            DatePart::Weekday => format!("(DAYOFWEEK({operand}) - 1)"),
+            DatePart::Hour => call("HOUR"),
+            DatePart::Minute => call("MINUTE"),
+            DatePart::Second => call("SECOND"),
+            DatePart::Millisecond => format!("(MICROSECOND({operand}) DIV 1000)"),
+            DatePart::Microsecond => call("MICROSECOND"),
+            DatePart::Nanosecond => format!("(MICROSECOND({operand}) * 1000)"),
+            DatePart::Date => call("DATE"),
+            DatePart::Time => call("TIME"),
         }
     }
 

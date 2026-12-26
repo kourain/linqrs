@@ -373,9 +373,44 @@ pub enum Function {
     Sqrt,
     /// `POWER(base, exponent)`, from `powi(exponent)` or `powf(exponent)`.
     Power,
+    /// A part of a date or time, from `year()`, `date()` and so on.
+    DatePart(DatePart),
     /// A random number without arguments, from `shuffle`: `RANDOM()` on PostgreSQL and
     /// SQLite, `RAND()` on MySQL.
     Random,
+}
+
+/// A part of a date, a time or both, from the method of the crate `time` with that name. A time with an
+/// offset has the parts of its own offset, as in Rust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DatePart {
+    /// The year, from `year()`.
+    Year,
+    /// The month from 1 to 12, from `month()`.
+    Month,
+    /// The day of the month, from `day()`.
+    Day,
+    /// The day of the year from 1 to 366, from `ordinal()`, like `DayOfYear`.
+    Ordinal,
+    /// The day of the week from 0 for Sunday to 6, as .NET counts, from `weekday()`.
+    Weekday,
+    /// The hour from 0 to 23, from `hour()`.
+    Hour,
+    /// The minute, from `minute()`.
+    Minute,
+    /// The second without its fraction, from `second()`.
+    Second,
+    /// The whole milliseconds of the second, from `millisecond()`.
+    Millisecond,
+    /// The whole microseconds of the second, from `microsecond()`.
+    Microsecond,
+    /// The nanoseconds of the second, from `nanosecond()`.
+    Nanosecond,
+    /// The date without the time, from `date()`.
+    Date,
+    /// The time without the date, from `time()`.
+    Time,
 }
 
 /// The aggregate function of a [`Node::Aggregate`].

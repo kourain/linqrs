@@ -515,6 +515,82 @@ pub fn powf<T: Arithmetic>(base: Expr<T>, exponent: Expr<T>) -> Expr<T> {
     call(Function::Power, vec![base.into_node(), exponent.into_node()])
 }
 
+#[cfg(feature = "time")]
+pub use dates::*;
+
+/// The methods of the types of the crate `time`.
+#[cfg(feature = "time")]
+mod dates {
+    use time::{Date, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, Weekday};
+
+    use super::{AsNumber, call};
+    use crate::query::expr::{DatePart, Function};
+    use crate::query::{Expr, NumberType};
+
+    /// Types with a date, whose year, month and days a query can take.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` has no date that a query can take apart",
+        note = "`year`, `month`, `day`, `ordinal` and `weekday` are of a `Date`, `PlainDateTime`, `UtcDateTime` or `OffsetDateTime` of the crate `time`",
+        note = "take a part of an `Option` after `unwrap`, as in `p.sent_at.unwrap().year()`, which is `NULL` without a value"
+    )]
+    pub trait HasDate {}
+
+    /// Types with a time, whose hour and smaller parts a query can take.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` has no time that a query can take apart",
+        note = "`hour`, `minute`, `second` and the parts of a second are of a `Time`, `PlainDateTime`, `UtcDateTime` or `OffsetDateTime` of the crate `time`",
+        note = "take a part of an `Option` after `unwrap`, as in `p.sent_at.unwrap().hour()`, which is `NULL` without a value"
+    )]
+    pub trait HasTime {}
+
+    /// Types with both, which `date` and `time` separate.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not a date and time that a query can take apart",
+        note = "`date` and `time` are of a `PlainDateTime`, `UtcDateTime` or `OffsetDateTime` of the crate `time`",
+        note = "take a part of an `Option` after `unwrap`, as in `p.sent_at.unwrap().date()`, which is `NULL` without a value"
+    )]
+    pub trait HasBoth {}
+
+    macro_rules! impl_parts {
+        ($has:ident: $($ty:ty),+) => { $(impl $has for $ty {})+ };
+    }
+
+    impl_parts!(HasDate: Date, PlainDateTime, UtcDateTime, OffsetDateTime);
+    impl_parts!(HasTime: Time, PlainDateTime, UtcDateTime, OffsetDateTime);
+    impl_parts!(HasBoth: PlainDateTime, UtcDateTime, OffsetDateTime);
+
+    macro_rules! parts {
+        ($($name:ident($has:ident) -> $ty:ty = $part:ident;)+) => {
+            $(
+                pub fn $name<T: $has>(operand: Expr<T>) -> Expr<$ty> {
+                    call(Function::DatePart(DatePart::$part), vec![operand.into_node()])
+                }
+            )+
+        };
+    }
+
+    parts! {
+        year(HasDate) -> i32 = Year;
+        month(HasDate) -> Month = Month;
+        day(HasDate) -> u8 = Day;
+        ordinal(HasDate) -> u16 = Ordinal;
+        weekday(HasDate) -> Weekday = Weekday;
+        hour(HasTime) -> u8 = Hour;
+        minute(HasTime) -> u8 = Minute;
+        second(HasTime) -> u8 = Second;
+        millisecond(HasTime) -> u16 = Millisecond;
+        microsecond(HasTime) -> u32 = Microsecond;
+        nanosecond(HasTime) -> u32 = Nanosecond;
+        date(HasBoth) -> Date = Date;
+        time(HasBoth) -> Time = Time;
+    }
+
+    /// `p.created_at.month() as i32`.
+    impl AsNumber for Month {
+        const TYPE: NumberType = NumberType::Integer;
+    }
+}
+
 /// What `as` converts: a number, or an enum that is stored as one.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a number that a query can convert",
@@ -538,9 +614,23 @@ pub fn cast<F: AsNumber, T: Number>(operand: Expr<F>) -> Expr<T> {
     })
 }
 
+/// What `T::from` converts: a number, or a month of the crate `time`. For an enum, `From` can do anything.
+#[diagnostic::on_unimplemented(message = "`{Self}` is not a number that a query can convert with `from`", note = "an enum that is stored as a number is converted with `as`")]
+pub trait Lossless: AsNumber {}
+
+impl<T: Number> Lossless for T {}
+
+#[cfg(feature = "time")]
+impl Lossless for time::Month {}
+
 /// `T::from(operand)`, for the types that Rust converts without loss.
-pub fn from<F: Number, T: Number + From<F>>(operand: Expr<F>) -> Expr<T> {
+pub fn from<F: Lossless, T: Number + From<F>>(operand: Expr<F>) -> Expr<T> {
     cast(operand)
+}
+
+/// The value of an `Option`, like `.Value` in Entity Framework: `NULL` stays `NULL`.
+pub fn unwrap<T>(operand: Expr<Option<T>>) -> Expr<T> {
+    Expr::new(operand.into_node())
 }
 
 pub fn unwrap_or<T>(operand: Expr<Option<T>>, fallback: Expr<T>) -> Expr<T> {

@@ -3,7 +3,7 @@ use linqrs::query::sqlx::{Executor as _, SqliteConnection, SqlitePool};
 use linqrs::query::{Entity, MySql, Postgres, SharedConnection, SqlValue, Sqlite, Table, TableSchema, Value};
 use linqrs::{query, sql};
 use time::macros::{date, datetime, offset, time};
-use time::{Date, OffsetDateTime, PlainDateTime, Time, UtcDateTime};
+use time::{Date, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, Weekday};
 use uuid::Uuid;
 
 const SCHEMA: &str = "
@@ -585,6 +585,172 @@ async fn times_with_an_offset_compare_as_moments_async() {
     let eight = at(8, 0, 0, 0).assume_utc();
     assert_eq!(query!(events.where_(|e| e.local <= eight).order_by_descending(|e| e.local).select(|e| e.name)).to_list_async().await.unwrap().len(), 2);
     assert_eq!(query!(events.order_by_descending(|e| e.local).select(|e| e.id)).first_async().await.unwrap(), 2);
+}
+
+// Parts of dates and times
+
+fn events_at(times: &[PlainDateTime]) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(SCHEMA).unwrap();
+    for (id, when) in (1..).zip(times) {
+        let values = [text(*when), text(when.date()), text(when.time()), text(when.as_utc()), text(when.assume_offset(offset!(+2)))];
+        connection
+            .execute("INSERT INTO events VALUES (?1, 'event ' || ?1, ?2, ?3, ?4, ?5, ?6, '', NULL)", rusqlite::params![id, values[0], values[1], values[2], values[3], values[4]])
+            .unwrap();
+    }
+    connection
+}
+
+/// Each part is what the method of the value in Rust returns, for every type, at the ends of a day, a year and the
+/// range of a .NET `DateTime`, and at many times in between.
+#[test]
+fn parts_are_what_the_methods_of_the_values_return() {
+    let ends = [
+        datetime!(0001-01-01 0:00),
+        datetime!(9999-12-31 23:59:59.999_999_9),
+        datetime!(2024-02-29 23:59:59.999_999_9),
+        datetime!(2023-12-31 23:59:59.999_5),
+        datetime!(2024-12-31 0:00:00.000_000_1),
+        datetime!(1900-02-28 12:30:05.123_6),
+        datetime!(1969-12-31 23:00),
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |end: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % end
+    };
+    let first = Date::from_calendar_date(1, Month::January, 1).unwrap();
+    let days = (Date::from_calendar_date(9999, Month::December, 31).unwrap() - first).whole_days() as u64;
+    let random = (0..500).map(|_| {
+        let time = Time::from_hms_nano(below(24) as u8, below(60) as u8, below(60) as u8, below(10_000_000) as u32 * 100).unwrap();
+        PlainDateTime::new(first + time::Duration::days(below(days) as i64), time)
+    });
+    let times: Vec<PlainDateTime> = ends.into_iter().chain(random).collect();
+    let connection = events_at(&times);
+    let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
+    let events = query!(events.order_by(|e| e.id));
+
+    macro_rules! check {
+        ($($field:ident: $($part:ident)+;)+) => {
+            $($(
+                let read = query!(events.select(|e| e.$field.$part())).to_list().unwrap();
+                let expected: Vec<_> = times.iter().map(|when| event("", *when).$field.$part()).collect();
+                assert!(read == expected, "{}.{}", stringify!($field), stringify!($part));
+            )+)+
+        };
+    }
+
+    check! {
+        at: year month day ordinal weekday hour minute second millisecond microsecond nanosecond date time;
+        stamp: year month day ordinal weekday hour minute second millisecond microsecond nanosecond date time;
+        local: year month day ordinal weekday hour minute second millisecond microsecond nanosecond date time;
+        day: year month day ordinal weekday;
+        time: hour minute second millisecond microsecond nanosecond;
+    }
+    // They compare with the values in the database too.
+    assert_eq!(query!(events.where_(|e| e.at.date() == e.day && e.at.time() == e.time && e.local.date() == e.day && e.local.time() == e.time)).count().execute().unwrap(), times.len());
+}
+
+#[test]
+fn parts_filter_group_and_sort() {
+    let times = [datetime!(2023-05-07 8:00), datetime!(2024-03-03 9:15:30), datetime!(2024-03-09 0:00), datetime!(2024-12-24 18:00)];
+    let connection = events_at(&times);
+    connection.execute_batch("UPDATE events SET ended = '2025-06-01 12:00:00' WHERE id = 2; UPDATE events SET ended = '2024-01-01 00:00:00' WHERE id = 3").unwrap();
+    let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
+    let ids = |query: Table<Event, &rusqlite::Connection>| query!(query.order_by(|e| e.id).select(|e| e.id)).to_list().unwrap();
+    let now = datetime!(2024-06-15 10:00);
+    assert_eq!(ids(query!(events.where_(|e| e.at.year() == now.year()))), [2, 3, 4], "that of a value is taken in Rust");
+    assert_eq!(ids(query!(events.where_(|e| e.at.month() == Month::March && e.at.day() < 9))), [2]);
+    assert_eq!(ids(query!(events.where_(|e| [Month::May, Month::December].contains(&e.at.month())))), [1, 4]);
+    assert_eq!(ids(query!(events.where_(|e| e.at.weekday() == Weekday::Sunday))), [1, 2]);
+    assert_eq!(ids(query!(events.where_(|e| e.at.date() == now.date() || e.at.date() == date!(2024-03-09)))), [3]);
+    assert_eq!(ids(query!(events.where_(|e| e.at.time() >= time!(9:15:30)))), [2, 4]);
+    assert_eq!(ids(query!(events.where_(|e| e.at.date().year() == 2023 || e.at.time().hour() == 18))), [1, 4]);
+    // A month is a number for a calculation.
+    let quarters = query!(events.order_by(|e| e.id).select(|e| ((e.at.month() as i32 + 2) / 3, u8::from(e.at.month())))).to_list().unwrap();
+    assert_eq!(quarters, [(2, 5), (1, 3), (1, 3), (4, 12)]);
+
+    let months = query!(events.group_by(|e| (e.at.year(), e.at.month())).order_by(|g| g.key().0).then_by_descending(|g| g.count()).select(|g| (g.key().0, g.key().1, g.count()))).to_list().unwrap();
+    assert_eq!(months, [(2023, Month::May, 1), (2024, Month::March, 2), (2024, Month::December, 1)]);
+    assert_eq!(query!(events.order_by(|e| e.at.month()).then_by_descending(|e| e.at).select(|e| e.id)).to_list().unwrap(), [3, 2, 1, 4]);
+    assert_eq!(query!(events.max(|e| e.at.hour())).execute().unwrap(), Some(18));
+
+    // `unwrap` is `.Value`: a missing time has no year, so that is another one than 2025.
+    assert_eq!(ids(query!(events.where_(|e| e.ended.unwrap().year() == 2025))), [2]);
+    assert_eq!(ids(query!(events.where_(|e| e.ended.unwrap().year() != 2025))), [1, 3, 4]);
+    assert_eq!(ids(query!(events.where_(|e| e.ended.is_some() && e.ended.unwrap().year() != 2025))), [3]);
+    let years = query!(events.order_by(|e| e.id).select(|e| Some(e.ended.unwrap().year()))).to_list().unwrap();
+    assert_eq!(years, [None, Some(2025), Some(2024), None]);
+    assert!(query!(events.select(|e| e.ended.unwrap().year())).to_list().is_err(), "the first one has none");
+    assert_eq!(ids(query!(events.where_(|e| e.ended.unwrap_or(now).date() == now.date()))), [1, 4]);
+    assert_eq!(query!(events.where_(|e| e.id == 1).execute_update(|e| (e.day.set(e.local.date()), e.time.set(e.local.time())))).unwrap(), 1);
+}
+
+/// A time with an offset has the parts of its own offset, where SQLite takes the moment in UTC, in every form in which it
+/// is read.
+#[test]
+fn parts_of_a_time_with_an_offset_are_those_of_its_offset() {
+    let connection = events_at(&[at(0, 0, 0, 0); 3]);
+    connection
+        .execute_batch("UPDATE events SET local = '2024-01-01 00:30:00.5+02:00' WHERE id = 1; UPDATE events SET local = '2024-3-1T22:34-0500' WHERE id = 2; UPDATE events SET local = '2024-03-01T10:34Z' WHERE id = 3")
+        .unwrap();
+    let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
+    let parts = query!(events.order_by(|e| e.id).select(|e| (e.local.date(), e.local.time(), e.local.millisecond()))).to_list().unwrap();
+    assert_eq!(parts, [(date!(2024-01-01), time!(0:30:00.5), 500), (date!(2024-03-01), time!(22:34), 0), (date!(2024-03-01), time!(10:34), 0)]);
+    assert_eq!(query!(events.where_(|e| e.local.year() == 2024 && e.local.hour() == 22).select(|e| e.id)).to_list().unwrap(), [2]);
+}
+
+#[tokio::test]
+async fn parts_of_dates_async() {
+    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+    conn.lock().await.unwrap().execute(SCHEMA).await.unwrap();
+    let events: Table<Event, SharedConnection<SqliteConnection>> = Table::from_source(conn);
+    events.add(&event("late", at(23, 59, 59, 999_999_900)));
+    events.source().save_changes_async().await.unwrap();
+    let parts = query!(events.where_(|e| e.at.month() == Month::March).select(|e| (e.at.weekday(), e.at.millisecond(), e.local.hour(), e.local.time()))).to_list_async().await.unwrap();
+    assert_eq!(parts, [(Weekday::Friday, 999, 23, time!(23:59:59.999_999_9))]);
+}
+
+#[test]
+fn parts_in_the_sql_of_each_database() {
+    let query = query!(Event::query().where_(|e| e.at.year() == 2024 && e.ended.unwrap().month() != Month::March).select(|e| (e.at.weekday(), e.local.day(), e.at.millisecond(), e.local.date(), e.at.time())));
+    assert_eq!(
+        query.to_sql(&Sqlite).sql,
+        r#"SELECT CAST(strftime('%w', "at") AS INTEGER), CAST(strftime('%d', linqrs_local("local")) AS INTEGER), (linqrs_nanosecond("at") / 1000000), date(linqrs_local("local")), linqrs_time("at") FROM "events" WHERE CAST(strftime('%Y', "at") AS INTEGER) = ? AND (CAST(strftime('%m', "ended") AS INTEGER) <> ? OR CAST(strftime('%m', "ended") AS INTEGER) IS NULL)"#
+    );
+    assert_eq!(query.to_sql(&Sqlite).params, [Value::Int(2024), Value::Int(3)]);
+    assert_eq!(
+        query.to_sql(&Postgres).sql,
+        r#"SELECT CAST(EXTRACT(DOW FROM "at") AS INTEGER), CAST(EXTRACT(DAY FROM "local") AS INTEGER), (CAST(EXTRACT(MICROSECONDS FROM "at") AS INTEGER) % 1000000 / 1000), CAST("local" AS DATE), CAST("at" AS TIME) FROM "events" WHERE CAST(EXTRACT(YEAR FROM "at") AS INTEGER) = $1 AND (CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) <> $2 OR CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) IS NULL)"#
+    );
+    assert_eq!(
+        query.to_sql(&MySql).sql,
+        "SELECT (DAYOFWEEK(`at`) - 1), DAYOFMONTH(`local`), (MICROSECOND(`at`) DIV 1000), DATE(`local`), TIME(`at`) FROM `events` WHERE YEAR(`at`) = ? AND (MONTH(`ended`) <> ? OR MONTH(`ended`) IS NULL)"
+    );
+}
+
+/// Text that is no time gives `NULL`, as with the functions of SQLite.
+#[test]
+fn parts_of_what_is_no_time_are_missing() {
+    let connection = events_at(&[at(0, 0, 0, 0)]);
+    connection.execute_batch("UPDATE events SET at = 'soon', local = 'later'").unwrap();
+    let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
+    let parts = query!(events.select(|e| (Some(e.at.year()), Some(e.at.time()), Some(e.at.nanosecond()), Some(e.local.day()), Some(e.local.date())))).to_list().unwrap();
+    assert_eq!(parts, [(None, None, None, None, None)]);
+}
+
+/// Columns of a month and a weekday are the numbers of .NET.
+#[test]
+fn months_and_weekdays_are_columns() {
+    use linqrs::query::FromValue;
+
+    assert_eq!((Month::January.to_value(), Weekday::Sunday.to_value(), Weekday::Saturday.to_value()), (Value::Int(1), Value::Int(0), Value::Int(6)));
+    for number in 0..7 {
+        assert_eq!(Weekday::from_value(Value::Int(number)).unwrap().to_value(), Value::Int(number));
+    }
+    assert_eq!((Weekday::from_value(Value::Int(7)), Month::from_value(Value::Int(0)), Month::from_value(Value::Int(12))), (Err(Value::Int(7)), Err(Value::Int(0)), Ok(Month::December)));
 }
 
 #[test]

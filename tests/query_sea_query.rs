@@ -36,6 +36,31 @@ fn where_order_select_and_paging() {
     );
 }
 
+#[cfg(feature = "time")]
+#[test]
+fn parts_of_dates() {
+    #[derive(Entity)]
+    #[entity(table = "events")]
+    #[allow(dead_code)]
+    struct Event {
+        id: i64,
+        at: time::PlainDateTime,
+    }
+
+    let query = query!(Event::query().where_(|e| e.at.year() == 2024 && e.at.date() < time::macros::date!(2024-03-01)).select(|e| (e.at.month(), e.at.second())));
+    let (sql, values) = query.translate(&SeaQuery).build(PostgresQueryBuilder);
+    assert_eq!(
+        sql,
+        r#"SELECT CAST(EXTRACT(MONTH FROM "at") AS INTEGER), CAST(TRUNC(EXTRACT(SECOND FROM "at")) AS INTEGER) FROM "events" WHERE CAST(EXTRACT(YEAR FROM "at") AS INTEGER) = $1 AND CAST("at" AS DATE) < $2"#
+    );
+    assert_eq!(values.0, [Value::BigInt(Some(2024)), Value::String(Some("2024-03-01".into()))]);
+    let parts = query!(Event::query().select(|e| (e.at.weekday(), e.at.millisecond(), e.at.nanosecond(), e.at.time())));
+    assert_eq!(
+        parts.translate(&SeaQuery).to_string(PostgresQueryBuilder),
+        r#"SELECT CAST(EXTRACT(DOW FROM "at") AS INTEGER), (CAST(EXTRACT(MICROSECONDS FROM "at") AS INTEGER) % 1000000) / 1000, (CAST(EXTRACT(MICROSECONDS FROM "at") AS INTEGER) % 1000000) * 1000, CAST("at" AS TIME) FROM "events""#
+    );
+}
+
 #[test]
 fn string_null_and_list_operators() {
     let ids = [1i64, 2];

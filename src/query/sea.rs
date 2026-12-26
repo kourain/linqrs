@@ -8,7 +8,7 @@ use sea_query::{
 use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, Node};
 use super::joins::UNJOINED;
 use super::scope::Scopes;
-use super::{Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, semantics};
+use super::{DatePart, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, semantics};
 
 /// Translates queries into [`sea_query::SelectStatement`]. Build the statement with any
 /// sea-query backend, such as `PostgresQueryBuilder`, or hand it to SeaORM or
@@ -258,6 +258,7 @@ impl Builder {
             Function::Length => return Func::char_length(args.next().expect("one argument")).into(),
             Function::Abs => return Func::abs(args.next().expect("one argument")).into(),
             Function::Random => return Func::random().into(),
+            Function::DatePart(part) => return date_part(part, args.next().expect("one argument")),
             Function::Trim => "TRIM",
             Function::TrimStart => "LTRIM",
             Function::TrimEnd => "RTRIM",
@@ -371,6 +372,41 @@ impl Builder {
                 case.finally(self.expr(otherwise)).into()
             }
         }
+    }
+}
+
+/// A part of a date or time in the SQL of PostgreSQL, since the backend is not known yet.
+fn date_part(part: DatePart, operand: SeaExpr) -> SeaExpr {
+    let (field, factor) = match part {
+        DatePart::Date => return operand.cast_as(Alias::new("DATE")),
+        DatePart::Time => return operand.cast_as(Alias::new("TIME")),
+        DatePart::Year => ("YEAR", None),
+        DatePart::Month => ("MONTH", None),
+        DatePart::Day => ("DAY", None),
+        DatePart::Ordinal => ("DOY", None),
+        DatePart::Weekday => ("DOW", None),
+        DatePart::Hour => ("HOUR", None),
+        DatePart::Minute => ("MINUTE", None),
+        DatePart::Second => ("SECOND", None),
+        DatePart::Millisecond => ("MICROSECONDS", Some(Some((BinOper::Div, 1000)))),
+        DatePart::Microsecond => ("MICROSECONDS", Some(None)),
+        DatePart::Nanosecond => ("MICROSECONDS", Some(Some((BinOper::Mul, 1000)))),
+    };
+    let of = SeaExpr::Keyword(Keyword::Custom(Alias::new(field).into_iden())).binary(BinOper::Custom("FROM"), operand);
+    let mut value = SeaExpr::from(Func::cust(Alias::new("EXTRACT")).arg(of));
+    if part == DatePart::Second {
+        // A cast rounds a fraction.
+        value = Func::cust(Alias::new("TRUNC")).arg(value).into();
+    }
+    let value = value.cast_as(Alias::new("INTEGER"));
+    let Some(factor) = factor else {
+        return value;
+    };
+    // The seconds count too in these.
+    let fraction = value.binary(BinOper::Mod, SeaExpr::Constant(1_000_000.into()));
+    match factor {
+        Some((operator, factor)) => fraction.binary(operator, SeaExpr::Constant(factor.into())),
+        None => fraction,
     }
 }
 

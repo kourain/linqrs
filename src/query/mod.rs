@@ -121,7 +121,7 @@ pub use include::{Include, IncludeScalar};
 pub use execute::AsyncStreamExecutor;
 #[cfg(feature = "db-sqlite-async")]
 pub use futures_core::Stream;
-pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node, Number, NumberType, Setters};
+pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, DatePart, Expr, Function, IntoExpr, LikeKind, Node, Number, NumberType, Setters};
 pub use group::{Group, GroupedQueryable};
 pub use joins::Hop;
 pub use linqrs_macros::{DbEnum, Entity};

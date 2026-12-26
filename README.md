@@ -120,6 +120,8 @@ let sql = users.to_sql(&Postgres);
 | `db.order.select(\|o\| o.user_id).contains(&u.id)` | `IN (SELECT ...)` |
 | `o.user.name`, `u.orders.any()` on a field with related entities | a [navigation](#navigations-in-closures): a column of a joined table, or a subquery |
 | `u.email.unwrap_or(x)` | `COALESCE("email", x)` |
+| `u.email.unwrap()` | the column itself, like `.Value` in Entity Framework: a missing value stays `NULL` |
+| `e.at.year()`, `month()`, `date()` and other parts of [dates and times](#parts-of-dates-and-times) | `CAST(strftime('%Y', "at") AS INTEGER)` on SQLite, `EXTRACT(YEAR FROM "at")` on PostgreSQL, `YEAR(...)` on MySQL |
 | `if c { a } else if d { b } else { e }` | `CASE WHEN c THEN a WHEN d THEN b ELSE e END` |
 | `trim()`, `trim_start()`, `trim_end()`, `replace(a, b)`, `is_empty()` | `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `= ''` |
 | `abs()`, `round()`, `floor()`, `ceil()`, `sqrt()`, `powi(n)`, `powf(n)` | `ABS`, `ROUND`, `FLOOR`, `CEILING`, `SQRT`, `POWER` |
@@ -186,7 +188,7 @@ Current limits:
 - A joined query cannot be wrapped in a subquery, because the subquery would hide its table aliases: `where_`, `order_by`, `distinct`, `select` and `group_by` after `skip` or `take` panic on a join, and so does joining a join again after `select`, `distinct`, `skip`, `take` or `group_by`.
 - `right_join` needs SQLite 3.39 or later. `floor`, `ceil`, `sqrt`, `powi` and `powf` call SQLite's math functions, which the SQLite bundled with `rusqlite` and `sqlx` lacks: the executors of this crate define them on a connection before a statement that calls them. SQL from `to_sql` that runs elsewhere needs SQLite built with its math functions.
 - Dates and times need the `time` feature, GUIDs the `uuid` feature and decimals the `rust_decimal` feature.
-- SQL for SQLite compares, sorts and calculates decimals and times with an offset with functions named `linqrs_...`, which the executors of this crate define on a connection. To run SQL from `to_sql` elsewhere, implement `Dialect` with `has_decimals` true, which compares them as the text they are. SQL from `SeaQuery` always does. An index on such a column is not used to compare or sort it.
+- SQL for SQLite compares, sorts and calculates decimals and times with an offset with functions named `linqrs_...`, which the executors of this crate define on a connection. To run SQL from `to_sql` elsewhere, implement `Dialect` with `has_decimals` true, which compares them as the text they are. SQL from `SeaQuery` always does. An index on such a column is not used to compare or sort it. The time, the parts of a second and the parts of a time with an offset are read with such functions too.
 - `SeaQuery` writes number conversions with the type names of the SQL standard, which MySQL does not accept in a `CAST`. MySQL has `INTERSECT` and `EXCEPT` from version 8.0.31, and `contains` on a query uses `INTERSECT` to find a missing value.
 
 The same query through sea-query:
@@ -927,6 +929,36 @@ Dates and times without an offset sort as text in time order. Decimals and times
 
 - Decimals compare, sort, group and calculate as numbers, without rounding to floating point: `query!(db.line.sum(|l| l.price * Decimal::from(l.quantity)))` is exact. `average` returns an `f64`. A result that does not fit a `Decimal`, or text that is not a number, is an error, and a division by zero is `NULL`, as for other numbers in SQLite.
 - Times with an offset compare, sort and group as moments, so `10:00+02:00` equals `08:00+00:00`. Entity Framework refuses these comparisons on SQLite.
+
+#### Parts of dates and times
+
+A query closure takes a date or time apart with the methods of the crate `time`:
+
+```rust
+use time::{Month, Weekday};
+
+let march = query!(db.event.where_(|e| e.at.year() == 2024 && e.at.month() == Month::March)).to_list_async().await?;
+let today = query!(db.event.where_(|e| e.at.date() == now.date())).count_async().await?;
+let sundays = query!(db.event.where_(|e| e.ended.unwrap().weekday() == Weekday::Sunday)).to_list_async().await?;     // ended: Option<PlainDateTime>
+let months = query!(db.event.group_by(|e| (e.at.year(), e.at.month())).select(|g| (g.key().0, g.key().1, g.count()))).to_list_async().await?;
+```
+
+| .NET | Rust | Type |
+| --- | --- | --- |
+| `Year`, `Day` | `year()`, `day()` | `i32`, `u8` |
+| `Month` | `month()` | `time::Month`; `e.at.month() as i32` is the number from 1 to 12 |
+| `DayOfYear` | `ordinal()` | `u16` |
+| `DayOfWeek` | `weekday()` | `time::Weekday` |
+| `Hour`, `Minute`, `Second` | `hour()`, `minute()`, `second()` | `u8` |
+| `Millisecond` | `millisecond()`, `microsecond()`, `nanosecond()` | `u16`, `u32`, `u32`: each is the whole fraction of the second in that unit, while `Microsecond` and `Nanosecond` in .NET are only its last digits |
+| `Date`, `DateOnly.FromDateTime(e.At)` | `date()` | `Date` |
+| `TimeOfDay`, `TimeOnly.FromDateTime(e.At)` | `time()` | `Time` |
+
+- They are what the same method of the value returns in Rust. On SQLite, Entity Framework rounds `Millisecond` and `TimeOfDay` to three digits, so that they can differ from .NET.
+- The parts of a `Time` and of an `OffsetDateTime`, which has those of its own offset, are translated too. Entity Framework cannot use them in a `Where` on SQLite.
+- An `Option` needs `unwrap()`, like `.Value`. Without a value, the part is `NULL`: no year is equal to it, and `!=` is true. To read it with `select`, write `Some(e.ended.unwrap().year())`, which is an `Option`.
+- A part of a column uses no index. For many rows, compare the column with the two ends: `e.at >= start && e.at < end`.
+- A `Month` and a `Weekday` can be columns as well. They are stored as numbers, a weekday from 0 for Sunday as in .NET.
 
 A type of your own that wraps one of them, such as `struct Price(Decimal)`, sets `const KIND: ValueKind = ValueKind::Decimal` in its `FromValue`, and `const SQL_TYPE: &'static str = Decimal::SQL_TYPE` for the tables that `ensure_created` creates. To calculate with it in a query, implement `Number` for it, with `const TYPE: NumberType = NumberType::Decimal`.
 

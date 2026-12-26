@@ -610,7 +610,9 @@ fn mentions(tokens: TokenStream, ident: &Ident) -> bool {
 /// The number of arguments of a method that is translated to SQL.
 fn arguments(method: &str) -> Option<usize> {
     match method {
-        "to_lowercase" | "to_uppercase" | "len" | "is_empty" | "is_none" | "is_some" | "trim" | "trim_start" | "trim_end" | "abs" | "round" | "floor" | "ceil" | "sqrt" => Some(0),
+        "to_lowercase" | "to_uppercase" | "len" | "is_empty" | "is_none" | "is_some" | "trim" | "trim_start" | "trim_end" | "abs" | "round" | "floor" | "ceil" | "sqrt" | "unwrap" => Some(0),
+        // Those of the crate `time`.
+        "year" | "month" | "day" | "ordinal" | "weekday" | "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond" | "date" | "time" => Some(0),
         "contains" | "intersects" | "starts_with" | "ends_with" | "unwrap_or" | "powi" | "powf" => Some(1),
         "replace" => Some(2),
         _ => None,
@@ -1153,6 +1155,7 @@ mod tests {
             error(parse_quote!(db.post.group_by(|p| p.blog_id).where_(|g| db.blog.where_(|b| b.id == g.count()).any()))),
             "a subquery can use the key of the group around it, but not a value of all its rows, such as `count` or `sum`"
         );
+        assert_eq!(expanded(parse_quote!(posts.where_(|p| p.sent_at.unwrap().year() == now.year()))), "posts.where_(|p|eq(year(unwrap(column(p.sent_at))),value(&(now.year()))))");
         assert_eq!(error(parse_quote!(db.blog.where_(|b| names.iter().any(|name| *name == b.name)))), "method `any` cannot be translated to SQL");
     }
 }

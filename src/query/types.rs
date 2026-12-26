@@ -9,7 +9,7 @@ use super::{FromValue, SqlValue, Value, ValueKind};
 mod time_types {
     use time::format_description::FormatDescriptionV3;
     use time::macros::format_description;
-    use time::{Date, OffsetDateTime, PlainDateTime, Time, UtcDateTime, UtcOffset};
+    use time::{Date, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, UtcOffset, Weekday};
 
     use super::{FromValue, SqlValue, Value, ValueKind};
 
@@ -67,6 +67,14 @@ mod time_types {
         let (date, time) = text.split_once([' ', 'T'])?;
         let (time, offset) = time.split_at(time.find(['+', '-'])?);
         Some(OffsetDateTime::new_in_offset(parse_date(date)?, parse_time(time)?, UtcOffset::parse(offset, &OFFSET).ok()?))
+    }
+
+    /// Reads the date and time of any of the types here, as its own offset has them. A `Time` is on some day.
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    pub(crate) fn parse_local(text: &str) -> Option<PlainDateTime> {
+        let of_offset = || parse_with_offset(text).map(|time| PlainDateTime::new(time.date(), time.time()));
+        let of_time = || parse_time(text).map(|time| PlainDateTime::new(Date::MIN, time));
+        parse_date_time(text).or_else(of_offset).or_else(of_time)
     }
 
     /// Converts a text column with `parse`, or gives the value back.
@@ -150,6 +158,39 @@ mod time_types {
         }
     }
 
+    /// Stored as its number from 1 to 12, as `month()` of a column returns it.
+    impl SqlValue<Month> for Month {
+        fn to_value(&self) -> Value {
+            Value::Int(i64::from(u8::from(*self)))
+        }
+    }
+
+    impl FromValue for Month {
+        const SQL_TYPE: &'static str = "INTEGER";
+
+        fn from_value(value: Value) -> Result<Self, Value> {
+            u8::from_value(value).and_then(|number| Month::try_from(number).map_err(|_| Value::Int(number.into())))
+        }
+    }
+
+    /// Stored as its number from 0 for Sunday to 6, like a `DayOfWeek`, as `weekday()` of a column returns it.
+    impl SqlValue<Weekday> for Weekday {
+        fn to_value(&self) -> Value {
+            Value::Int(i64::from(self.number_days_from_sunday()))
+        }
+    }
+
+    impl FromValue for Weekday {
+        const SQL_TYPE: &'static str = "INTEGER";
+
+        fn from_value(value: Value) -> Result<Self, Value> {
+            match u8::from_value(value)? {
+                number @ 0..=6 => Ok(Weekday::Sunday.nth_next(number)),
+                number => Err(Value::Int(number.into())),
+            }
+        }
+    }
+
     /// Stored as `HH:mm:ss`, or `HH:mm:ss.fffffff` with a fraction, like a `TimeOnly`.
     impl SqlValue<Time> for Time {
         fn to_value(&self) -> Value {
@@ -167,7 +208,7 @@ mod time_types {
 }
 
 #[cfg(all(feature = "time", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
-pub(crate) use time_types::parse_with_offset;
+pub(crate) use time_types::{parse_local, parse_with_offset};
 
 #[cfg(feature = "uuid")]
 mod uuid_types {

@@ -683,6 +683,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Function::Ceiling => "CEILING",
             Function::Sqrt => "SQRT",
             Function::Power => "POWER",
+            Function::DatePart(_) => unreachable!("the dialect writes a part of a date"),
             Function::Random => self.dialect.random_function(),
         }
     }
@@ -821,6 +822,11 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 });
                 let joined = texts.reduce(|left, right| dialect.concat(&left, &right));
                 self.sql.push_str(&joined.expect("`+` joins two texts"));
+            }
+            Node::Function(Function::DatePart(part), args) => {
+                let kind = self.kind(&args[0]);
+                let operand = self.text(&args[0]);
+                self.sql.push_str(&self.dialect.date_part(*part, &operand, kind));
             }
             Node::Function(function, args) => {
                 let decimal = if self.kind(node) == ValueKind::Decimal { decimal_function(*function) } else { None };

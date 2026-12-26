@@ -35,9 +35,9 @@ const GROUPS: &[Group] = &[
     },
     #[cfg(feature = "time")]
     Group {
-        marks: &["linqrs_instant"],
-        probe: "SELECT '' = '' COLLATE linqrs_instant",
-        define: |connection| connection.create_collation("linqrs_instant", |left, right| compare(left, right, super::types::parse_with_offset)),
+        marks: &["linqrs_instant", "linqrs_local", "linqrs_time", "linqrs_nanosecond"],
+        probe: "SELECT linqrs_local(''), linqrs_time(''), linqrs_nanosecond(''), '' = '' COLLATE linqrs_instant",
+        define: define_times,
     },
 ];
 
@@ -73,6 +73,21 @@ fn define_math(connection: &Connection) -> rusqlite::Result<()> {
     connection.create_scalar_function("ceiling", 1, PURE, |context| rounded(context, f64::ceil))?;
     connection.create_scalar_function("sqrt", 1, PURE, |context| Ok(number(context, 0).map(f64::sqrt)))?;
     connection.create_scalar_function("power", 2, PURE, |context| Ok(number(context, 0).zip(number(context, 1)).map(|(base, exponent)| base.powf(exponent))))
+}
+
+/// Defines the collation of times with an offset, and what SQLite's own functions round, or read as the moment in UTC.
+/// As with those, text that is no time gives `NULL`.
+#[cfg(feature = "time")]
+fn define_times(connection: &Connection) -> rusqlite::Result<()> {
+    use super::SqlValue;
+    use super::types::{parse_local, parse_with_offset};
+
+    let text = |value: super::Value| if let super::Value::Text(text) = value { Some(text) } else { None };
+    let local = |context: &Context<'_>| context.get_raw(0).as_str().ok().and_then(parse_local);
+    connection.create_collation("linqrs_instant", |left, right| compare(left, right, parse_with_offset))?;
+    connection.create_scalar_function("linqrs_local", 1, PURE, move |context| Ok(local(context).and_then(|time| text(time.to_value()))))?;
+    connection.create_scalar_function("linqrs_time", 1, PURE, move |context| Ok(local(context).and_then(|time| text(time.time().to_value()))))?;
+    connection.create_scalar_function("linqrs_nanosecond", 1, PURE, move |context| Ok(local(context).map(|time| time.nanosecond())))
 }
 
 /// Argument `index` as a number, or `None` for `NULL` and for text or a blob that is not a

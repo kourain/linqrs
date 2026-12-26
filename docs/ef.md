@@ -126,6 +126,10 @@ A query also runs without a context: `User::query()` starts it, and `to_list_on(
 | `u.Name.ToLower()`, `Trim()`, `Replace("a", "b")`, `Length` | `u.name.to_lowercase()`, `trim()`, `replace("a", "b")`, `len()` | The Rust names. `len()` counts characters here, and bytes elsewhere in Rust. |
 | `EF.Functions.Like(u.Name, "E%")`, `u.Name.Substring(0, 3)` | `functions::like(u.name, "E%")`, `functions::substring(u.name, 0, 3)` | Functions of `linqrs::query::functions`, as Rust has no such methods. |
 | `u.Age >= 18 ? "adult" : "child"` | `if u.age >= 18 { "adult" } else { "child" }` | The same, as `CASE`. |
+| `p.CreatedAt.Year`, `Day`, `Hour`, `DayOfYear` | `p.created_at.year()`, `day()`, `hour()`, `ordinal()` | The names of the crate `time`. A `Time` and an `OffsetDateTime` have them too, which Entity Framework cannot translate on SQLite. |
+| `p.CreatedAt.Month == 3`, `p.CreatedAt.DayOfWeek == DayOfWeek.Sunday` | `p.created_at.month() == Month::March`, `p.created_at.weekday() == Weekday::Sunday` | The enums `Month` and `Weekday` of the crate `time`. `p.created_at.month() as i32` is the number. |
+| `p.CreatedAt.Date`, `p.CreatedAt.TimeOfDay`, `Millisecond` | `p.created_at.date()`, `p.created_at.time()`, `millisecond()` | A `Date` and a `Time`. They are exact, where Entity Framework rounds the time to milliseconds on SQLite. |
+| `p.SentAt.Value.Year` | `p.sent_at.unwrap().year()` | `NULL` without a value, and no panic. |
 | `(double)u.Age`, `Math.Abs(u.Age)` | `u.age as f64`, `u.age.abs()` | Also `round`, `floor`, `ceil`, `sqrt`, `powi` and `powf`. |
 
 ### Subqueries
@@ -415,7 +419,7 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Many-to-many relations without an entity for the table between | An entity for that table, then `include` and `then_include`. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | Migrations generated from the model, `dotnet ef` | SQL by hand. `TableSchema::of::<Post>()` shows the SQL of a table and its indexes. |
-| Parts of a date, such as `p.CreatedAt.Year` | [SQL by hand](#sql-by-hand), or do it in Rust after the query. |
+| Calculating with a date column, such as `p.CreatedAt.AddDays(7) > now` | Calculate with the value: `p.created_at > now - Duration::days(7)`. |
 | Owned and complex types, table inheritance, shadow properties | Fields of the entity itself. |
 | `HasDefaultValue`, `HasComputedColumnSql` | Set the value in Rust before `add`. |
 | `CreateSavepoint()` in a transaction | `save_changes` has a savepoint of its own. For others, use `execute_sql`. |
