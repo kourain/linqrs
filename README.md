@@ -750,10 +750,71 @@ let ran = db.migrate_async(MIGRATIONS).await?;  // the ids it applied now
 - `ensure_deleted` empties the database. Entity Framework deletes the file, but here the connection keeps it open, so `ensure_deleted` drops every table and view in one transaction, also those the context does not have, whatever foreign keys connect them. The history of the migrations goes too, so `migrate` starts again from the first one. It returns whether there was anything to drop, and runs on any source too. To drop only the tables of the context, run `drop_sql()` of each of `AppDb::tables()`, from the last one to the first.
 - `ensure_created` and `migrate` turn on write-ahead logging in a database that has no tables yet, as Entity Framework does in one that it creates: a writer and the readers then do not wait for each other. The database keeps it, and has a `-wal` and a `-shm` file beside it while it is open. The newest changes can be in the `-wal` file only, so copy a database in use with `VACUUM INTO`, not the file alone. A database with tables keeps the journal it has, and so does one that is created in a transaction that is open; `PRAGMA journal_mode = WAL` or `DELETE` changes it.
 - Write-ahead logging does not work on a network drive. To create a database without it, choose a journal for the connection first: `PRAGMA journal_mode = TRUNCATE`, or `journal_mode(SqliteJournalMode::Truncate)` in the options of `sqlx`. `Delete` is SQLite's default and looks like no choice. In the options of `sqlx` it changes the journal back on each new connection, which then fails with "database is locked" while another one is open.
-- A migration is SQL that runs once, one or more statements. `migrate` applies the migrations not in `__linqrs_migrations` in their order, each in its own transaction with its record: one that fails is rolled back and stops the rest with `QueryError::Migration`, and the ones before it stay applied. Entity Framework generates migrations by comparing the model with a snapshot, which needs design-time tools; here they are written by hand. `migrate` runs on a `SharedConnection`.
+- A migration is SQL that runs once, one or more statements. `migrate` applies the migrations not in `__linqrs_migrations` in their order, each in its own transaction with its record: one that fails is rolled back and stops the rest with `QueryError::Migration`, and the ones before it stay applied. They are [generated from the entities](#generating-migrations) or written by hand. `migrate` runs on a `SharedConnection`.
 - The history is always named `__linqrs_migrations`: nothing renames it, as `MigrationsHistoryTable()` does in Entity Framework, and an entity that takes the name does not compile. `applied_migrations` reads it.
 - Several processes can migrate one database at once, as when several instances of an application start: each migration runs in one of them. In a transaction that is open, `migrate` is part of it, and a rollback takes the migrations back. A script has no `BEGIN` or `COMMIT` of its own.
 - SQLite changes a column by rebuilding its table: create the new one, copy the rows, drop the old one, rename. Start such a script with `PRAGMA foreign_keys = OFF;`, or the drop deletes the rows that refer to the table with `ON DELETE CASCADE`. `migrate` turns foreign keys off around the transaction, as Entity Framework does for a rebuild, and rolls back a script that leaves a row without the one it refers to. Such a script cannot run in a transaction that is open.
+
+### Generating migrations
+
+`cargo linqrs migrations add` writes a migration for what has changed in the entities, like `dotnet ef migrations add`. It needs three things in the application, once:
+
+```rust
+// build.rs, so that cargo sees a new migration
+fn main() {
+    println!("cargo::rerun-if-changed=migrations");
+}
+```
+
+```rust
+// src/main.rs, with a folder `migrations` beside Cargo.toml
+const MIGRATIONS: &[Migration] = linqrs::migrations!("migrations");    // the .sql files of the folder, compiled in
+
+#[tokio::main]
+async fn main() -> Result<(), QueryError> {
+    let open = async || Ok::<_, QueryError>(AppDb::new(SharedConnection::connect("sqlite:app.db").await?));
+    AppDb::cargo_linqrs_async("migrations", open).await;               // answers `cargo linqrs`, and does nothing otherwise
+    let db = open().await?;
+    db.migrate_async(MIGRATIONS).await?;
+    Ok(())
+}
+```
+
+A blocking context calls `AppDb::cargo_linqrs("migrations", open)`. Install the command from this repository with `cargo install --path cli`.
+
+| `dotnet ef` | `cargo linqrs` |
+| --- | --- |
+| `migrations add AddStars` | `migrations add add_stars`, or `AppDb::add_migration("migrations", "add_stars")` |
+| `migrations remove`, `--force` | the same: it deletes the last file, unless it was applied to the database |
+| `migrations list` | the same, with `(Pending)` for those that the database does not have |
+| `migrations has-pending-model-changes` | the same, or `AppDb::has_pending_model_changes(MIGRATIONS)` in a test |
+| `database update` | the same, to the last migration |
+| `--context`, `--project` | `--context`, and the options of `cargo run`: `--package`, `--bin`, `--features` and so on |
+
+The migration is an SQL file such as `20260301120000_add_stars.sql`. Read it, change it where you know better, and commit it:
+
+```sql
+ALTER TABLE "blogs" RENAME COLUMN "title" TO "name";
+-- The rows that exist get 0 in "stars".
+ALTER TABLE "blogs" ADD "stars" INTEGER NOT NULL DEFAULT 0;
+```
+
+What the entities do not tell, `migrations add` asks for, and writes nothing until it knows. In Rust, a `NewMigration` says the same:
+
+| Change | Option | `NewMigration::new("name")` |
+| --- | --- | --- |
+| A table or column has a new name | `--rename blogs=sites`, `--rename blogs.title=name` | `.rename("blogs.title", "name")` |
+| A new required date, GUID, enum or foreign key, or a column that becomes required | `--default "blogs.kind='draft'"`, any SQL such as `lower(title)` | `.default_value("blogs.kind", "'draft'")` |
+| A table or column is deleted, or gets a type that may not hold its values | `--allow-data-loss` | `.allow_data_loss()` |
+
+- There is no snapshot of the model. The migrations run in a new database in memory, whose tables are compared with those of the entities. So SQL written by hand counts, and two branches that each add a migration have no conflict in a file: `has_pending_model_changes` in a test tells whether both together still make the model.
+- Entity Framework takes a column that is gone and a new one of the same type for a rename, and may be wrong. Here you say so.
+- A change that `ALTER TABLE` cannot make on SQLite, such as another type, `NOT NULL` or a foreign key, creates the table anew and copies its rows, as in Entity Framework. The indexes, triggers and views on it and the defaults of its columns stay, and so does the sequence of the key, so that the key of a deleted row is not given again. A table with a `CHECK`, a `COLLATE`, a generated column or another part that would be lost is not rebuilt: write that migration by hand.
+- What an entity cannot say, such as a trigger, a view, a default or an index on an expression, is no change of the model. Types are compared as SQLite uses them, so `VARCHAR(50)` is `TEXT`, and a field that changes from a date to a GUID, which are both `TEXT`, is not seen.
+- A table that only your own SQL knows would be dropped as one that has lost its entity. Name it on the context: `#[db_context(exclude_from_migrations("audit"))]`.
+- The file has run on empty tables when it is written, but not on your rows: two rows with one value fail a new unique index when the database is updated, and the migration is rolled back.
+- There is no `Down`. To take a migration back that was applied, change the entities back and add another one.
+- `migrate` in a database that `ensure_created` has made fails, as in Entity Framework, since the tables are there already. Use one of the two for a database.
 
 ### Indexes and foreign keys
 
@@ -797,7 +858,7 @@ struct Post {
 
 - The names are those of Entity Framework, such as `IX_posts_blog_id_published_on` and `FK_posts_blogs_blog_id`, and so are the rules: a foreign key deletes the rows that refer to a deleted one, `Cascade`, unless one of its fields is an `Option`: then the default is `NoAction`, and the database refuses the delete. `SetNull` and `Restrict` are the others. Each foreign key has an index, unless the key or another index begins with its fields.
 - A foreign key refers to the key of the other entity. What cannot work does not compile: a field of another type than the key, a name that no field has, or `SetNull` without an `Option`. A key that is a foreign key, such as the `user_id` of a `Profile`, is not generated by the database.
-- The table that a foreign key refers to is created too, also when the context has no `Table` for it. A table that exists stays as it is: a migration adds an index to it, for which `TableSchema::of::<Post>()` shows the statements, `create_sql()` and `index_sql()`.
+- The table that a foreign key refers to is created too, also when the context has no `Table` for it. A table that exists stays as it is: a [migration](#generating-migrations) adds an index to it. `TableSchema::of::<Post>()` shows the statements, `create_sql()` and `index_sql()`.
 - `save_changes` knows them, as in Entity Framework, so the order of the calls does not matter: it writes a row after the rows it refers to, deletes it before them, and lets it take a unique value after another row gave it up. An order that the database accepts stays as it is. Two rows that swap unique values need a third value in between, as in Entity Framework.
 - The context knows only what its changes say, and leaves the rest to the order of the calls: which rows a `Cascade` takes along, which ones a filter leaves out of an index, and where a row was before that it did not load. With `SetNull`, a row can be written before or after the delete of the one it refers to, so nothing moves.
 - A delete does not change the entities that the context tracks, so there is no `ClientSetNull` or `ClientCascade`: load the rows that `SetNull` changed again before you update them. What becomes of an entity that you take out of a list is [another matter](#saving-a-changed-graph).

@@ -199,6 +199,8 @@ mod time_types {
 
         const SQL_TYPE: &'static str = "TEXT";
 
+        const SQL_ZERO: Option<&'static str> = Some("'00:00:00'");
+
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, parse_duration)
         }
@@ -415,6 +417,8 @@ mod decimal_types {
         const KIND: ValueKind = ValueKind::Decimal;
 
         const SQL_TYPE: &'static str = "TEXT";
+
+        const SQL_ZERO: Option<&'static str> = Some("'0.0'");
 
         fn from_value(value: Value) -> Result<Self, Value> {
             match value {

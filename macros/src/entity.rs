@@ -40,6 +40,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let mut tokens = Vec::new();
     let mut row_version = None;
     let mut column_types = Vec::new();
+    let mut column_zeros = Vec::new();
     let mut indexes = Vec::new();
     let mut foreign_keys = Vec::new();
     let mut id_field = None;
@@ -92,6 +93,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             None => quote!(<#ty as ::linqrs::query::FromRow>::SQL_TYPE),
         };
         column_types.push(quote!((#sql_type, <#ty as ::linqrs::query::FromRow>::NULLABLE)));
+        column_zeros.push(quote!(<#ty as ::linqrs::query::FromRow>::SQL_ZERO));
         handle_fields.push(quote!(#field_vis #name: ::linqrs::query::Column<#ty>));
         handle_values.push(quote!(#name: ::linqrs::query::Column::new(#column).in_table(table)));
         column_names.push(column);
@@ -264,6 +266,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             const CONCURRENCY_TOKENS: &'static [usize] = &[#(#tokens),*];
             const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
             const COLUMN_TYPES: &'static [(&'static str, bool)] = &[#(#column_types),*];
+            const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = &[#(#column_zeros),*];
             #constraint_constants
             #fields_constant
 

@@ -25,6 +25,8 @@ where
 {
     const SQL_TYPE: &'static str = F::Numeric::SQL_TYPE;
 
+    const SQL_ZERO: Option<&'static str> = F::Numeric::SQL_ZERO;
+
     fn from_value(value: Value) -> Result<Self, Value> {
         let bits = F::Numeric::from_value(value)?;
         BitFlags::from_bits(bits).map_err(|_| bits.to_value())

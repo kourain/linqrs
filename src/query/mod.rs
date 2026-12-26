@@ -61,6 +61,8 @@ mod matching;
 #[doc(hidden)]
 pub mod macro_support;
 mod model;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+mod model_diff;
 mod navigation;
 #[cfg(feature = "dbctx")]
 mod order;
@@ -74,6 +76,8 @@ mod row;
 #[cfg(any(feature = "sql", feature = "sea-query"))]
 mod scope;
 mod semantics;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+mod scaffold;
 #[cfg(feature = "dbctx")]
 mod schema;
 #[cfg(feature = "dbctx")]
@@ -105,6 +109,8 @@ pub use batch::{Batch, BatchItem};
 pub use change::{Added, Change, TemporaryKey, Updated};
 #[cfg(feature = "dbctx")]
 pub use dbctx::{AsyncContext, AsyncDatabase, BlockingContext, BlockingDatabase, ChangeQueue, DataSource, DbContext, OnModelCreating, Table};
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+pub use scaffold::NewMigration;
 #[cfg(feature = "dbctx")]
 pub use schema::{Migration, TableSchema};
 #[cfg(feature = "dbctx")]

@@ -1,7 +1,8 @@
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{ToTokens, quote};
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Attribute, Data, DeriveInput, Field, Fields, GenericArgument, PathArguments, Type};
+use syn::{Attribute, Data, DeriveInput, Field, Fields, GenericArgument, LitStr, PathArguments, Token, Type};
 
 use crate::entity::ungrouped;
 
@@ -56,6 +57,26 @@ fn is_parameter(field: &Field) -> syn::Result<bool> {
     Ok(is_parameter)
 }
 
+/// The tables that `#[db_context(exclude_from_migrations("..."))]` on the struct names.
+fn excluded_tables(attributes: &[Attribute]) -> syn::Result<Vec<LitStr>> {
+    let mut tables = Vec::new();
+    for attribute in attributes.iter().filter(is_db_context) {
+        attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("parameter") {
+                return Err(meta.error("`#[db_context(parameter)]` belongs on a field"));
+            }
+            if !meta.path.is_ident("exclude_from_migrations") {
+                return Err(meta.error("expected `exclude_from_migrations(\"table\")`"));
+            }
+            let content;
+            syn::parenthesized!(content in meta.input);
+            tables.extend(Punctuated::<LitStr, Token![,]>::parse_terminated(&content)?);
+            Ok(())
+        })?;
+    }
+    Ok(tables)
+}
+
 /// Implements `DbContext` for a struct of tables on one source, and adds `new(source)`, which
 /// binds every table to the source, like constructing a `DbContext` with its options, and then sets
 /// up a context that implements `OnModelCreating`. The fields with `#[db_context(parameter)]` are
@@ -70,9 +91,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         _ => return Err(syn::Error::new(ident.span(), "`#[derive(DbContext)]` supports structs only")),
     };
 
-    if let Some(attribute) = input.attrs.iter().find(is_db_context) {
-        return Err(syn::Error::new(attribute.span(), "`#[db_context(parameter)]` belongs on a field"));
-    }
+    let excluded = excluded_tables(&input.attrs)?;
 
     // Every table must run on the same source, the type of the context's `new` parameter.
     let mut source: Option<&Type> = None;
@@ -166,6 +185,10 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
             fn tables() -> ::std::vec::Vec<::linqrs::query::TableSchema> {
                 ::linqrs::query::macro_support::context_tables(::std::vec![#(::linqrs::query::TableSchema::of::<#entities>()),*])
+            }
+
+            fn excluded_from_migrations() -> &'static [&'static str] {
+                &[#(#excluded),*]
             }
         }
     })

@@ -72,6 +72,12 @@ pub enum QueryError {
         /// Why it failed.
         source: Box<QueryError>,
     },
+    /// `add_migration` wrote no migration, since it has to be told something about the changes of the
+    /// model, or could not read or write the folder.
+    MigrationNotAdded {
+        /// Why, one reason a line.
+        reason: String,
+    },
     /// The database or its driver reported an error.
     Database(Box<dyn Error + Send + Sync>),
 }
@@ -121,6 +127,7 @@ impl fmt::Display for QueryError {
             }
             QueryError::NothingToUpdate => f.write_str("execute_update sets no column"),
             QueryError::Migration { id, source } => write!(f, "migration `{id}` failed: {source}"),
+            QueryError::MigrationNotAdded { reason } => write!(f, "no migration was added: {reason}"),
             QueryError::Database(error) => write!(f, "database error: {error}"),
         }
     }
@@ -230,6 +237,17 @@ pub trait FromValue: Sized {
     /// ```
     const SQL_TYPE: &'static str = "";
 
+    /// The value, as SQL, that the rows of a table get when `add_migration` adds a required column of
+    /// this type, such as `0` for a number. `None`, the default, when no value fits every row, as for
+    /// a date: then `add_migration` asks for one.
+    ///
+    /// ```no_run
+    /// use linqrs::query::FromValue;
+    ///
+    /// assert_eq!((i64::SQL_ZERO, String::SQL_ZERO), (Some("0"), Some("''")));
+    /// ```
+    const SQL_ZERO: Option<&'static str> = None;
+
     /// Converts a column's value, or returns it back when it does not convert.
     ///
     /// ```no_run
@@ -248,6 +266,8 @@ macro_rules! impl_from_int {
             impl FromValue for $ty {
                 const SQL_TYPE: &'static str = "INTEGER";
 
+                const SQL_ZERO: Option<&'static str> = Some("0");
+
                 fn from_value(value: Value) -> Result<Self, Value> {
                     match value {
                         Value::Int(number) => <$ty>::try_from(number).map_err(|_| value),
@@ -265,6 +285,8 @@ impl_from_int!(i8, i16, i32, i64, u8, u16, u32, u64, usize);
 impl FromValue for f64 {
     const SQL_TYPE: &'static str = "REAL";
 
+    const SQL_ZERO: Option<&'static str> = Some("0.0");
+
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
             Value::Float(number) => Ok(number),
@@ -278,6 +300,8 @@ impl FromValue for f64 {
 impl FromValue for f32 {
     const SQL_TYPE: &'static str = "REAL";
 
+    const SQL_ZERO: Option<&'static str> = Some("0.0");
+
     fn from_value(value: Value) -> Result<Self, Value> {
         f64::from_value(value).map(|number| number as f32)
     }
@@ -285,6 +309,8 @@ impl FromValue for f32 {
 
 impl FromValue for bool {
     const SQL_TYPE: &'static str = "INTEGER";
+
+    const SQL_ZERO: Option<&'static str> = Some("0");
 
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
@@ -300,6 +326,8 @@ impl FromValue for bool {
 impl FromValue for String {
     const SQL_TYPE: &'static str = "TEXT";
 
+    const SQL_ZERO: Option<&'static str> = Some("''");
+
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
             Value::Text(text) => Ok(text),
@@ -310,6 +338,8 @@ impl FromValue for String {
 
 impl FromValue for Vec<u8> {
     const SQL_TYPE: &'static str = "BLOB";
+
+    const SQL_ZERO: Option<&'static str> = Some("X''");
 
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
@@ -343,6 +373,10 @@ pub trait FromRow: Sized {
     /// The SQLite type of the column, for a row of one column.
     #[doc(hidden)]
     const SQL_TYPE: &'static str = "";
+
+    /// The value for rows that exist in a new column, for a row of one column.
+    #[doc(hidden)]
+    const SQL_ZERO: Option<&'static str> = None;
 
     /// Whether the value can be `NULL`.
     #[doc(hidden)]
@@ -394,6 +428,8 @@ impl<T: FromValue> FromRow for T {
     const KIND: ValueKind = <T as FromValue>::KIND;
 
     const SQL_TYPE: &'static str = <T as FromValue>::SQL_TYPE;
+
+    const SQL_ZERO: Option<&'static str> = <T as FromValue>::SQL_ZERO;
 
     fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
         row.read()

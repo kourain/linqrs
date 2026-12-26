@@ -872,6 +872,147 @@ pub trait DbContext {
         Vec::new()
     }
 
+    /// The tables that migrations leave alone, like `ExcludeFromMigrations()`: those that
+    /// `#[db_context(exclude_from_migrations("audit"))]` on the context names. Name one that SQL of
+    /// your own creates and that no entity has, too, since `add_migration` would drop it.
+    ///
+    /// ```ignore
+    /// assert_eq!(AppDb::excluded_from_migrations(), ["audit"]);
+    /// ```
+    fn excluded_from_migrations() -> &'static [&'static str]
+    where
+        Self: Sized,
+    {
+        &[]
+    }
+
+    /// Whether the entities have changed since the last of `migrations`, like
+    /// `Database.HasPendingModelChanges()`. It asks no database of yours: it runs the migrations in
+    /// a new one in memory and compares its tables with those of the entities. A test with it finds
+    /// a migration that was forgotten.
+    ///
+    /// It compares tables, columns with their types and `NULL`, keys, foreign keys and indexes. What
+    /// an entity cannot say, such as a trigger, a `CHECK` or a default, is no change.
+    ///
+    /// ```ignore
+    /// #[test]
+    /// fn the_migrations_make_the_model() {
+    ///     assert!(!AppDb::has_pending_model_changes(MIGRATIONS).unwrap());
+    /// }
+    /// ```
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    fn has_pending_model_changes(migrations: &[Migration]) -> Result<bool, QueryError>
+    where
+        Self: Sized,
+    {
+        Ok(!model::<Self>().pending(migrations)?.is_empty())
+    }
+
+    /// Writes a migration for what has changed in the entities since those in `folder`, like
+    /// `dotnet ef migrations add`, and returns its path: an SQL file named after the time and the
+    /// migration, such as `20240301120000_add_stars.sql`, to read, change and commit.
+    /// [`migrations!`](macro@crate::migrations) puts the files of the folder into the program.
+    /// `cargo linqrs migrations add` calls it.
+    ///
+    /// It guesses nothing that could lose data. A column that is gone while another one is new, a
+    /// table or column that would be deleted, and a new column whose type has no value for the rows
+    /// that exist are a [`QueryError::MigrationNotAdded`], which says what to tell the
+    /// [`NewMigration`](super::NewMigration). The script has run on an empty database when it is
+    /// written, but not on your rows.
+    ///
+    /// ```ignore
+    /// AppDb::add_migration("migrations", "add_stars")?;
+    /// AppDb::add_migration("migrations", NewMigration::new("shorter").rename("blogs.title", "name"))?;
+    /// ```
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    fn add_migration(folder: impl AsRef<std::path::Path>, migration: impl Into<super::NewMigration>) -> Result<std::path::PathBuf, QueryError>
+    where
+        Self: Sized,
+    {
+        model::<Self>().add(folder.as_ref(), &migration.into(), false).map(|(path, _)| path)
+    }
+
+    /// Answers `cargo linqrs`, which starts the program to learn its entities, as `dotnet ef` does.
+    /// Call it first in `main`: it returns at once when the program was started in another way, and
+    /// ends the program after the answer. `folder` is the one of the migrations, beside
+    /// `Cargo.toml`, and `open` makes the context for the commands that read the database.
+    ///
+    /// ```ignore
+    /// fn main() -> Result<(), QueryError> {
+    ///     let open = || Ok::<_, QueryError>(AppDb::new(SharedConnection::open("app.db")?));
+    ///     AppDb::cargo_linqrs("migrations", open);
+    ///     let db = open()?;
+    /// #   Ok(())
+    /// }
+    /// ```
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    fn cargo_linqrs<E: std::fmt::Display>(folder: impl AsRef<std::path::Path>, open: impl FnOnce() -> Result<Self, E>)
+    where
+        Self: Sized,
+        Self::Source: BlockingContext,
+    {
+        use super::scaffold::{Command, finish, read_migrations, updated};
+        let folder = folder.as_ref();
+        let Some(command) = Command::requested(std::any::type_name::<Self>()) else {
+            return;
+        };
+        let text = |error: QueryError| error.to_string();
+        finish(command.and_then(|command| match command {
+            Command::Update => updated(&open().map_err(|error| error.to_string())?.migrate(&read_migrations(folder).map_err(text)?).map_err(text)?),
+            command => {
+                let applied = command.reads_history().then(|| open().map_err(|error| error.to_string()).and_then(|context| context.applied_migrations().map_err(text)));
+                command.answer(&model::<Self>(), folder, applied)
+            }
+        }))
+    }
+
+    /// Answers `cargo linqrs` like [`cargo_linqrs`](Self::cargo_linqrs), for an async context.
+    ///
+    /// ```ignore
+    /// #[tokio::main]
+    /// async fn main() -> Result<(), QueryError> {
+    ///     let open = async || Ok::<_, QueryError>(AppDb::new(SharedConnection::connect("sqlite:app.db").await?));
+    ///     AppDb::cargo_linqrs_async("migrations", open).await;
+    ///     let db = open().await?;
+    /// #   Ok(())
+    /// }
+    /// ```
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    fn cargo_linqrs_async<E: std::fmt::Display>(folder: impl AsRef<std::path::Path>, open: impl AsyncFnOnce() -> Result<Self, E>) -> impl Future<Output = ()>
+    where
+        Self: Sized,
+        Self::Source: AsyncContext,
+    {
+        use super::scaffold::{Command, finish, read_migrations, updated};
+        async move {
+            let folder = folder.as_ref();
+            let Some(command) = Command::requested(std::any::type_name::<Self>()) else {
+                return;
+            };
+            let text = |error: QueryError| error.to_string();
+            let answer = async {
+                match command? {
+                    Command::Update => {
+                        let context = open().await.map_err(|error| error.to_string())?;
+                        updated(&context.migrate_async(&read_migrations(folder).map_err(text)?).await.map_err(text)?)
+                    }
+                    command => {
+                        let applied = if command.reads_history() {
+                            Some(match open().await {
+                                Ok(context) => context.applied_migrations_async().await.map_err(text),
+                                Err(error) => Err(error.to_string()),
+                            })
+                        } else {
+                            None
+                        };
+                        command.answer(&model::<Self>(), folder, applied)
+                    }
+                }
+            };
+            finish(answer.await)
+        }
+    }
+
     /// Creates the [`tables`](Self::tables) of the context that do not exist with their indexes and
     /// foreign keys, all or none, like `Database.EnsureCreated()`, and returns whether it created
     /// one. A table that exists stays as it is, also without the indexes that its entity declares.
@@ -1098,6 +1239,12 @@ pub trait DbContext {
 #[doc(hidden)]
 pub trait BlockingDatabase {
     fn delete_blocking(&self) -> Result<bool, QueryError>;
+}
+
+/// What migrations of the context `C` are to make.
+#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+fn model<C: DbContext>() -> super::scaffold::Model {
+    super::scaffold::Model { tables: C::tables(), excluded: C::excluded_from_migrations() }
 }
 
 /// A database that `ensure_deleted_async` can empty: a pool or a `SharedConnection` of `sqlx`.

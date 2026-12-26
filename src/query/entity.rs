@@ -191,6 +191,11 @@ pub trait EntityValues: Entity {
     /// `#[entity(sql_type = "...")]` sets, and nullable for an `Option`.
     const COLUMN_TYPES: &'static [(&'static str, bool)] = &[];
 
+    /// The [`SQL_ZERO`](super::FromValue::SQL_ZERO) of each column, in the order of
+    /// [`COLUMNS`](Entity::COLUMNS), for `add_migration`.
+    #[doc(hidden)]
+    const COLUMN_ZEROS: &'static [Option<&'static str>] = &[];
+
     /// The indexes of the table, for `ensure_created`, like `[Index]`: those of
     /// `#[entity(index)]` and `#[entity(unique)]`.
     const INDEXES: &'static [Index] = &[];

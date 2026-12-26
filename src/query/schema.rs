@@ -13,6 +13,12 @@ use super::{DeleteBehavior, Dialect, EntityValues, ForeignKey, Index, QueryError
 pub struct TableSchema {
     name: &'static str,
     create: String,
+    /// What the statement says of each column, and then of the keys: the last ones are the foreign
+    /// keys in their order.
+    parts: Vec<String>,
+    /// What rows that exist get in each column, for a type that has such a value.
+    zeros: &'static [Option<&'static str>],
+    column_count: usize,
     indexes: Vec<String>,
     foreign_keys: &'static [ForeignKey],
 }
@@ -74,6 +80,9 @@ impl TableSchema {
         TableSchema {
             name: E::TABLE,
             create: format!("CREATE TABLE IF NOT EXISTS {} ({})", quote(E::TABLE), parts.join(", ")),
+            parts,
+            zeros: E::COLUMN_ZEROS,
+            column_count: E::COLUMNS.len(),
             indexes: indexes::<E>().iter().map(create_index::<E>).collect(),
             foreign_keys: E::FOREIGN_KEYS,
         }
@@ -108,6 +117,38 @@ impl TableSchema {
         &self.indexes
     }
 
+    /// The statement that creates the table as `name`, one line for each column and key, where
+    /// `default` tells the SQL of the default of the column at a position.
+    pub(crate) fn script(&self, name: &str, default: impl Fn(usize) -> Option<String>) -> String {
+        let columns = self.column_count;
+        let part = |(position, part): (usize, &String)| match (position < columns).then(|| default(position)).flatten() {
+            Some(default) => format!("    {part} DEFAULT ({default})"),
+            None => format!("    {part}"),
+        };
+        let parts: Vec<String> = self.parts.iter().enumerate().map(part).collect();
+        format!("CREATE TABLE {} (\n{}\n);", quote(name), parts.join(",\n"))
+    }
+
+    /// What the statement says of the column at `position`.
+    pub(crate) fn column_sql(&self, position: usize) -> &str {
+        &self.parts[position]
+    }
+
+    /// The value for rows that exist in a new column at `position`, if its type has one.
+    pub(crate) fn zero(&self, position: usize) -> Option<&'static str> {
+        self.zeros.get(position).copied().flatten()
+    }
+
+    /// The foreign keys of the column at `position` alone, as its definition has them.
+    pub(crate) fn inline_references(&self, position: usize) -> String {
+        let constraints = &self.parts[self.parts.len() - self.foreign_keys.len()..];
+        let is_alone = |(key, _): &(&ForeignKey, &String)| key.columns == [position];
+        self.foreign_keys.iter().zip(constraints).filter(is_alone).map(|(_, sql)| match sql.split_once("FOREIGN KEY (") {
+            Some((constraint, rest)) => format!(" {constraint}{}", rest.find("REFERENCES ").map_or("", |start| &rest[start..])),
+            None => String::new(),
+        }).collect()
+    }
+
     /// The statements that create the table and then its indexes.
     pub(crate) fn statements(&self) -> Vec<&str> {
         std::iter::once(&self.create).chain(&self.indexes).map(String::as_str).collect()
@@ -131,7 +172,7 @@ impl TableSchema {
     }
 }
 
-fn quote(name: &str) -> String {
+pub(crate) fn quote(name: &str) -> String {
     Sqlite.quote_identifier(name)
 }
 
@@ -340,38 +381,60 @@ impl Migration {
 
 /// A word, name or string of a script in lowercase, or a symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
+pub(crate) enum Token {
     Word(String),
     Symbol(char),
 }
 
+/// A token and where it is in the script.
+pub(crate) struct Piece {
+    pub(crate) token: Token,
+    pub(crate) start: usize,
+    /// Whether it is a name or a string in quotes, and so no keyword.
+    pub(crate) is_quoted: bool,
+}
+
 /// The words, names, strings and symbols of `sql`, without its comments.
 fn tokens(sql: &str) -> Vec<Token> {
+    pieces(sql).into_iter().map(|piece| piece.token).collect()
+}
+
+/// The words, names and strings of `sql` in lowercase.
+pub(crate) fn names(sql: &str) -> Vec<String> {
+    let name = |token| if let Token::Word(name) = token { Some(name) } else { None };
+    tokens(sql).into_iter().filter_map(name).collect()
+}
+
+/// The [`tokens`] of `sql` with their places.
+pub(crate) fn pieces(sql: &str) -> Vec<Piece> {
     let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-    let mut tokens = Vec::new();
-    let mut rest = sql;
+    let mut pieces = Vec::new();
+    // An editor may have written a byte order mark, which SQLite skips.
+    let mut rest = sql.trim_start_matches('\u{feff}');
     while let Some(first) = rest.chars().next() {
+        let start = sql.len() - rest.len();
+        let mut push = |token, is_quoted| pieces.push(Piece { token, start, is_quoted });
         if let Some(comment) = rest.strip_prefix("--") {
             rest = comment.split_once('\n').map_or("", |(_, rest)| rest);
         } else if let Some(comment) = rest.strip_prefix("/*") {
             rest = comment.split_once("*/").map_or("", |(_, rest)| rest);
         } else if is_word(first) {
             let end = rest.find(|ch| !is_word(ch)).unwrap_or(rest.len());
-            tokens.push(Token::Word(rest[..end].to_lowercase()));
+            push(Token::Word(rest[..end].to_lowercase()), false);
             rest = &rest[end..];
         } else if let '\'' | '"' | '`' | '[' = first {
             let close = if first == '[' { ']' } else { first };
             let (text, after) = rest[1..].split_once(close).unwrap_or((&rest[1..], ""));
-            tokens.push(Token::Word(text.to_lowercase()));
+            push(Token::Word(text.to_lowercase()), true);
             rest = after;
         } else {
             if !first.is_whitespace() {
-                tokens.push(Token::Symbol(first));
+                push(Token::Symbol(first), false);
             }
             rest = &rest[first.len_utf8()..];
         }
     }
-    tokens
+    pieces
 }
 
 /// Finds the history: a row, or none before the first migration.

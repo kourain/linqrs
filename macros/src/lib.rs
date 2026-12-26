@@ -4,6 +4,7 @@ mod constraint;
 mod db_enum;
 mod dbctx;
 mod entity;
+mod migrations;
 mod navigation;
 mod sql;
 mod translate;
@@ -332,6 +333,24 @@ pub fn expr(input: TokenStream) -> TokenStream {
 pub fn query(input: TokenStream) -> TokenStream {
     let expr = parse_macro_input!(input as syn::Expr);
     translate::chain(expr, &[]).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// The migrations of a folder, as a `&'static [Migration]` for `migrate`: every file that ends in
+/// `.sql`, in the order of their names, each of which is the id of its migration. The path starts at
+/// the folder of `Cargo.toml`. `cargo linqrs migrations add` and `add_migration` write such files.
+///
+/// The SQL is compiled into the program. A `build.rs` with the line
+/// `println!("cargo::rerun-if-changed=migrations");` makes cargo compile it again for a new file,
+/// and without one the macro is a compile error.
+///
+/// ```ignore
+/// const MIGRATIONS: &[Migration] = linqrs::migrations!("migrations");
+/// db.migrate_async(MIGRATIONS).await?;
+/// ```
+#[proc_macro]
+pub fn migrations(input: TokenStream) -> TokenStream {
+    let folder = parse_macro_input!(input as syn::LitStr);
+    migrations::expand(&folder, &migrations::Package::current()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// SQL written by hand, for a query that `query!` cannot express. Every value in braces becomes a

@@ -46,5 +46,7 @@ pub use grouping::Grouping;
 pub use linq::Linq;
 #[cfg(feature = "query")]
 pub use linqrs_macros::{expr, query, sql};
+#[cfg(feature = "dbctx")]
+pub use linqrs_macros::migrations;
 pub use numeric::{Average, Number};
 pub use ordered::OrderedEnumerable;
