@@ -196,6 +196,13 @@ impl RowReader {
         })
     }
 
+    /// The next column as it is.
+    pub(crate) fn take(&mut self) -> Result<Value, QueryError> {
+        let column = self.column;
+        self.column += 1;
+        self.values.next().ok_or(QueryError::MissingColumn { column })
+    }
+
     /// The columns not read yet.
     ///
     /// ```no_run

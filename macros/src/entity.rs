@@ -6,6 +6,7 @@ use syn::{Attribute, Data, DeriveInput, Expr, Field, Fields, GenericArgument, Id
 
 use crate::constraint::{self, ForeignKey, Index};
 use crate::navigation::{self, Navigation};
+use crate::owned::{self, OwnedField};
 
 pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let ident = &input.ident;
@@ -51,8 +52,20 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let type_id = format!("{}_id", snake_case(&ident.unraw().to_string()));
     let fields: Vec<(&Field, FieldAttributes)> = fields.iter().map(|field| Ok((field, field_attributes(&field.attrs)?))).collect::<syn::Result<_>>()?;
     let principals: Vec<&Type> = fields.iter().filter_map(|(_, attributes)| attributes.foreign_key.as_ref()).chain(struct_foreign_keys.iter().map(|key| &key.principal)).collect();
+    let mut owned_fields = Vec::new();
+    for (field, attributes) in &fields {
+        let Some(place) = attributes.owned else {
+            continue;
+        };
+        if attributes.is_more_than_owned() {
+            return Err(syn::Error::new(place, "an `owned` field is several columns: `column = \"...\"` says what their names begin with, and the other options belong on the fields of its type"));
+        }
+        let name = field.ident.as_ref().expect("named field");
+        owned_fields.push(OwnedField { vis: &field.vis, name, ty: &field.ty, prefix: attributes.column.clone().unwrap_or_else(|| name.unraw().to_string()) });
+    }
     let (navigations, fields): (Vec<_>, Vec<_>) = fields
         .iter()
+        .filter(|(_, attributes)| attributes.owned.is_none())
         .map(|(field, attributes)| (*field, attributes, navigation::shape_of(&field.ty, &attributes.navigation, &principals)))
         .partition(|(_, _, shape)| shape.is_some());
     let navigations = navigations
@@ -216,6 +229,31 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let (entity_navigations, required_widths, read_navigations) = (navigations.entity_items, navigations.widths, navigations.reads);
     let (is_missing, required) = (navigations.is_missing, navigations.required);
 
+    // The columns of owned fields come after all others, so that these have the positions of their fields.
+    let (columns, types_constant, zeros_constant) = if owned_fields.is_empty() {
+        (quote!(&[#(#column_names),*]), quote!(&[#(#column_types),*]), quote!(&[#(#column_zeros),*]))
+    } else {
+        let lists = owned::lists(&column_names, &column_types, &column_zeros, &owned_fields);
+        (owned::names_of(&lists), owned::others_of(&lists, "types", quote!((&'static str, bool))), owned::others_of(&lists, "zeros", quote!(::core::option::Option<&'static str>)))
+    };
+    let owned_handles = owned_fields.iter().map(OwnedField::field);
+    let owned_values = owned_fields.iter().zip(owned::widths(column_names.len(), &owned_fields)).map(|(field, first)| {
+        let name = field.name;
+        quote!(#name: ::linqrs::query::macro_support::OwnedColumns::at(<Self as ::linqrs::query::Entity>::COLUMNS, #first, table, false))
+    });
+    let (owned_reads, owned_names) = (owned_fields.iter().map(OwnedField::read), owned_fields.iter().map(|field| field.name));
+    let owned_types: Vec<&Type> = owned_fields.iter().map(|field| field.ty).collect();
+    let values = quote!(::std::vec![#(<#field_types as ::linqrs::query::SqlValue<#field_types>>::to_value(&self.#field_names)),*]);
+    let values = if owned_fields.is_empty() {
+        values
+    } else {
+        quote! {
+            let mut values = #values;
+            #(::linqrs::query::macro_support::OwnedField::write_to(&self.#owned_names, &mut values);)*
+            values
+        }
+    };
+
     let doc = format!("Column handles of [`{ident}`] for query closures.");
     Ok(quote! {
         #[doc = #doc]
@@ -223,6 +261,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         #[allow(dead_code)]
         #vis struct #columns_ident {
             #(#handle_fields,)*
+            #(#owned_handles,)*
             #(#navigation_fields,)*
         }
 
@@ -236,11 +275,12 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             type Columns = #columns_ident;
 
             const TABLE: &'static str = #table;
-            const COLUMNS: &'static [&'static str] = &[#(#column_names),*];
+            const COLUMNS: &'static [&'static str] = #columns;
 
             fn columns_in(table: ::core::option::Option<u8>) -> Self::Columns {
                 #columns_ident {
                     #(#handle_values,)*
+                    #(#owned_values,)*
                     #(#navigation_values,)*
                 }
             }
@@ -249,11 +289,12 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         }
 
         impl ::linqrs::query::FromRow for #ident {
-            const WIDTH: usize = 0 #(+ <#field_types as ::linqrs::query::FromRow>::WIDTH)* #required_widths;
+            const WIDTH: usize = 0 #(+ <#field_types as ::linqrs::query::FromRow>::WIDTH)* #(+ <#owned_types as ::linqrs::query::macro_support::OwnedField>::WIDTH)* #required_widths;
 
             fn from_row(row: &mut ::linqrs::query::RowReader) -> ::core::result::Result<Self, ::linqrs::query::QueryError> {
                 ::core::result::Result::Ok(Self {
                     #(#field_names: <#field_types as ::linqrs::query::FromRow>::from_row(row)?,)*
+                    #(#owned_reads,)*
                     #(#read_navigations,)*
                 })
             }
@@ -283,15 +324,15 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             #(#temporary_key)*
             const CONCURRENCY_TOKENS: &'static [usize] = &[#(#tokens),*];
             const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
-            const COLUMN_TYPES: &'static [(&'static str, bool)] = &[#(#column_types),*];
-            const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = &[#(#column_zeros),*];
+            const COLUMN_TYPES: &'static [(&'static str, bool)] = #types_constant;
+            const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = #zeros_constant;
             #constraint_constants
             #checks
             #tables_between
             #fields_constant
 
             fn values(&self) -> ::std::vec::Vec<::linqrs::query::Value> {
-                ::std::vec![#(<#field_types as ::linqrs::query::SqlValue<#field_types>>::to_value(&self.#field_names)),*]
+                #values
             }
 
             #made_items
@@ -422,7 +463,7 @@ impl Made {
 }
 
 /// The `T` of an `Option<T>`.
-fn option_type(ty: &Type) -> Option<&Type> {
+pub fn option_type(ty: &Type) -> Option<&Type> {
     let Type::Path(path) = ungrouped(ty) else {
         return None;
     };
@@ -450,6 +491,8 @@ struct FieldAttributes {
     computed: Option<LitStr>,
     stored: Option<Span>,
     check: Option<LitStr>,
+    /// Where `owned` is.
+    owned: Option<Span>,
     column: Option<String>,
     key: bool,
     concurrency_token: bool,
@@ -462,6 +505,15 @@ struct FieldAttributes {
     navigation: navigation::Options,
     /// An option that is about a column.
     of_column: Option<Span>,
+}
+
+impl FieldAttributes {
+    /// Whether there is another option than `owned` and `column`.
+    fn is_more_than_owned(&self) -> bool {
+        let made = self.default.is_some() || self.default_sql.is_some() || self.sentinel.is_some() || self.computed.is_some() || self.stored.is_some();
+        let keyed = self.key || self.concurrency_token || self.row_version || self.index || self.unique || self.foreign_key.is_some();
+        made || keyed || self.check.is_some() || self.sql_type.is_some() || self.navigation.is_given()
+    }
 }
 
 fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
@@ -478,6 +530,9 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
                 Ok(())
             } else if meta.path.is_ident("key") {
                 found.key = true;
+                Ok(())
+            } else if meta.path.is_ident("owned") {
+                found.owned = Some(meta.path.span());
                 Ok(())
             } else if meta.path.is_ident("concurrency_token") {
                 found.concurrency_token = true;
@@ -526,7 +581,7 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
                 Ok(())
             } else {
                 Err(meta.error(
-                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `default = ...`, `default_sql = \"...\"`, `sentinel = ...`, `computed = \"...\"`, `stored`, `check = \"...\"`, `navigation` or `auto_include`",
+                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `default = ...`, `default_sql = \"...\"`, `sentinel = ...`, `computed = \"...\"`, `stored`, `check = \"...\"`, `owned`, `navigation` or `auto_include`",
                 ))
             }
         })?;

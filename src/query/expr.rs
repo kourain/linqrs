@@ -130,8 +130,9 @@ impl Node {
         }
     }
 
-    /// The column of the entity to which `hop` leads from the table at position `table`.
-    pub(crate) fn through(self, table: Option<u8>, hop: Hop) -> Self {
+    /// The column of the entity to which `hop` leads from the table at position `table`, or an expression of its
+    /// columns, as a pattern in `matches!` is one.
+    pub(crate) fn through(mut self, table: Option<u8>, hop: Hop) -> Self {
         match self {
             Node::Column { name, kind, nullable, .. } => Node::Related {
                 table,
@@ -144,7 +145,12 @@ impl Node {
                 path.insert(0, hop);
                 Node::Related { table, path, name, kind, nullable }
             }
-            _ => unreachable!("a navigation is followed by a column"),
+            _ => {
+                for child in self.children_mut() {
+                    *child = std::mem::replace(child, Node::Value(Value::Null)).through(table, hop);
+                }
+                self
+            }
         }
     }
 
@@ -659,6 +665,13 @@ impl<T> Column<T> {
     /// ```
     pub const fn in_table(self, table: Option<u8>) -> Self {
         Self { table, ..self }
+    }
+
+    /// The same column, which also has no value where `nullable`, whatever its type says: one of an owned
+    /// field that may be missing.
+    #[doc(hidden)]
+    pub const fn or_missing(self, nullable: bool) -> Self {
+        Self { nullable: self.nullable || nullable, ..self }
     }
 
     /// The column's name in SQL, unquoted.

@@ -1,9 +1,10 @@
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote, quote_spanned};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::visit_mut::{self, VisitMut};
 use syn::punctuated::Punctuated;
-use syn::{BinOp, Expr, ExprClosure, ExprField, ExprMethodCall, Member, Pat, Stmt, Token, UnOp};
+use syn::{BinOp, Expr, ExprClosure, ExprField, ExprMethodCall, Member, Pat, RangeLimits, Stmt, Token, UnOp};
 
 const QUERY_METHODS: &[&str] = &[
     "where_",
@@ -313,10 +314,7 @@ impl VisitMut for SetterRewriter<'_> {
             self.errors.push(syn::Error::new(call.args[0].span(), "the first argument of `set` must be a column, such as `u.age`"));
             return;
         }
-        if let Err(error) = self.translator.check_set(&call.args[0]) {
-            self.errors.push(error);
-            return;
-        }
+        call.args[0] = Expr::Verbatim(self.translator.set_column(&call.args[0]));
         match self.translator.body(&call.args[1]) {
             Ok(value) => call.args[1] = Expr::Verbatim(value),
             Err(error) => self.errors.push(error),
@@ -705,6 +703,11 @@ impl Translator {
     /// Translates `expr`, a column such as `p.name`, `p.blog.name` or `row.0.blog.name`: every name
     /// before the last one is a navigation. `last` is what to do with the last one.
     fn path(&self, expr: &Expr, last: impl FnOnce(TokenStream) -> TokenStream) -> TokenStream {
+        self.path_through("navigate", expr, last)
+    }
+
+    /// The same with the function `through` for each name before the last one.
+    fn path_through(&self, through: &str, expr: &Expr, last: impl FnOnce(TokenStream) -> TokenStream) -> TokenStream {
         fn fields<'e>(expr: &'e Expr, found: &mut Vec<&'e ExprField>) {
             match expr {
                 Expr::Field(field) => {
@@ -735,7 +738,7 @@ impl Translator {
         let (column, navigations) = steps.split_last().expect("there is a first one");
         navigations.iter().zip(&names).rev().fold(last(column.clone()), |inner, (navigation, field)| {
             let (related, span) = (related.clone(), field.member.span());
-            support("navigate", span, &[quote_spanned!(span=> &#navigation), quote!(|#related| #inner)])
+            support(through, span, &[quote_spanned!(span=> &#navigation), quote!(|#related| #inner)])
         })
     }
 
@@ -758,15 +761,122 @@ impl Translator {
         !self.mentions(start) || self.is_column(start)
     }
 
-    /// An error for a column that no `set` can change.
-    fn check_set(&self, column: &Expr) -> syn::Result<()> {
-        let is_name = |expr: &Expr| matches!(expr, Expr::Field(field) if matches!(field.member, Member::Named(_)));
-        match column {
-            Expr::Paren(paren) => self.check_set(&paren.expr),
-            Expr::Field(field) if is_name(&field.base) => {
-                Err(syn::Error::new(field.member.span(), "`set` changes a column of the entity itself: to change one of a related entity, update the table of that one"))
+    /// The column that `set` changes: one of the entity itself, or of a field that it owns.
+    fn set_column(&self, column: &Expr) -> TokenStream {
+        self.path_through("own", column, |column| column)
+    }
+
+    /// Whether the column in `place` has what `pattern` says, for `matches!`.
+    fn pattern(&self, place: &TokenStream, pattern: &Pat) -> syn::Result<TokenStream> {
+        let span = pattern.span();
+        let error = |message: &str| Err(syn::Error::new(span, message));
+        let column = || quote_spanned!(span=> ::linqrs::query::IntoExpr::into_expr(#place));
+        let is = |value: TokenStream| Ok(support("is", span, &[quote!(&#place), quote!(&#value)]));
+        let true_ = || support("value", span, &[quote!(&true)]);
+        match pattern {
+            Pat::Paren(paren) => self.pattern(place, &paren.pat),
+            Pat::Wild(_) => Ok(true_()),
+            Pat::Ident(ident) if ident.ident == "None" => Ok(support("eq", span, &[column(), quote!(::linqrs::query::macro_support::null())])),
+            Pat::Ident(ident) if ident.subpat.is_none() && ident.by_ref.is_none() && ident.ident.to_string().starts_with(char::is_uppercase) => is(ident.to_token_stream()),
+            Pat::Path(path) => is(path.to_token_stream()),
+            Pat::Lit(literal) => is(literal.to_token_stream()),
+            Pat::Or(or) => {
+                let cases = or.cases.iter().map(|case| self.pattern(place, case)).collect::<syn::Result<Vec<_>>>()?;
+                Ok(cases.into_iter().reduce(|left, right| support("or", span, &[left, right])).unwrap_or_else(true_))
             }
-            _ => Ok(()),
+            Pat::Range(range) => {
+                let value = |bound: &Expr| support("value", bound.span(), &[quote!(&(#bound))]);
+                let least = range.start.as_deref().map(|start| support("ge", span, &[column(), value(start)]));
+                let most = range.end.as_deref().map(|end| support(if matches!(range.limits, RangeLimits::Closed(_)) { "le" } else { "lt" }, span, &[column(), value(end)]));
+                Ok(least.into_iter().chain(most).reduce(|left, right| support("and", span, &[left, right])).unwrap_or_else(true_))
+            }
+            Pat::TupleStruct(tuple) if tuple.path.is_ident("Some") && tuple.elems.len() == 1 => match &tuple.elems[0] {
+                Pat::Wild(_) | Pat::Rest(_) => Ok(support("ne", span, &[column(), quote!(::linqrs::query::macro_support::null())])),
+                inner @ (Pat::Path(_) | Pat::Lit(_)) => Ok(support("is_some_of", span, &[quote!(&#place), quote!(&#inner)])),
+                Pat::Ident(ident) if ident.ident.to_string().starts_with(char::is_uppercase) => Ok(support("is_some_of", span, &[quote!(&#place), quote!(&#ident)])),
+                // The columns of a variant are `NULL` where there is no value.
+                inner => self.pattern(place, inner),
+            },
+            Pat::Struct(fields) => {
+                let mut parts = Vec::new();
+                for field in &fields.fields {
+                    let member = &field.member;
+                    if !matches!(&*field.pat, Pat::Wild(_)) {
+                        parts.push((member.to_token_stream(), &*field.pat));
+                    }
+                }
+                self.variant(place, &fields.path, |place| {
+                    let related = Ident::new("related", Span::mixed_site());
+                    let parts = parts.iter().map(|(member, pattern)| self.pattern(&quote_spanned!(span=> #related.#member), pattern)).collect::<syn::Result<Vec<_>>>()?;
+                    let all = parts.into_iter().reduce(|left, right| support("and", span, &[left, right]));
+                    Ok(all.map(|all| support("navigate", span, &[quote!(&#place), quote!(|#related| #all)])))
+                })
+            }
+            Pat::TupleStruct(tuple) if tuple.elems.len() == 1 => self.variant(place, &tuple.path, |place| match &tuple.elems[0] {
+                Pat::Wild(_) | Pat::Rest(_) => Ok(None),
+                Pat::Struct(fields) => {
+                    // The struct in a variant has no variants itself.
+                    let related = Ident::new("related", Span::mixed_site());
+                    let parts = fields.fields.iter().filter(|field| !matches!(&*field.pat, Pat::Wild(_)));
+                    let parts = parts.map(|field| {
+                        let member = &field.member;
+                        self.pattern(&quote_spanned!(span=> #related.#member), &field.pat)
+                    });
+                    let all = parts.collect::<syn::Result<Vec<_>>>()?.into_iter().reduce(|left, right| support("and", span, &[left, right]));
+                    Ok(all.map(|all| support("navigate", span, &[quote!(&#place), quote!(|#related| #all)])))
+                }
+                other => Err(syn::Error::new(other.span(), "a pattern in a query names no values: ask for one with `==` beside `matches!`")),
+            }),
+            Pat::Ident(_) => error("a pattern in a query names no values: ask for one with `==` beside `matches!`"),
+            _ => error("this pattern cannot be translated to SQL"),
+        }
+    }
+
+    /// Whether the enum in `place` is the variant at `path`, and what `more` asks about its fields.
+    fn variant(&self, place: &TokenStream, path: &syn::Path, more: impl FnOnce(TokenStream) -> syn::Result<Option<TokenStream>>) -> syn::Result<TokenStream> {
+        let span = path.span();
+        let Some(variant) = path.segments.last().filter(|_| path.segments.len() > 1) else {
+            return Err(syn::Error::new(span, "name the enum of a variant in a query, as in `Method::Card { .. }`"));
+        };
+        let related = Ident::new("related", Span::mixed_site());
+        let name = variant.ident.unraw().to_string();
+        let method = Ident::new(&format!("__is_{name}"), variant.ident.span());
+        let field = Ident::new_raw(&crate::entity::snake_case(&name), span);
+        let is = quote_spanned!(span=> #related.#method());
+        let all = match more(quote_spanned!(span=> #related.#field))? {
+            Some(more) => support("and", span, &[is, more]),
+            None => is,
+        };
+        Ok(support("navigate", span, &[quote!(&#place), quote!(|#related| #all)]))
+    }
+
+    /// `matches!(p.method, Method::Card { .. })`.
+    fn matches(&self, call: &syn::ExprMacro) -> syn::Result<TokenStream> {
+        let (place, pattern, guard) = call.mac.parse_body_with(|input: syn::parse::ParseStream<'_>| {
+            let place: Expr = input.parse()?;
+            input.parse::<Token![,]>()?;
+            let pattern = Pat::parse_multi_with_leading_vert(input)?;
+            let guard = if input.parse::<Option<Token![if]>>()?.is_some() { Some(input.parse::<Expr>()?) } else { None };
+            input.parse::<Option<Token![,]>>()?;
+            Ok((place, pattern, guard))
+        })?;
+        let mut column = &place;
+        while let Expr::Paren(syn::ExprParen { expr, .. }) | Expr::Reference(syn::ExprReference { expr, .. }) = column {
+            column = expr;
+        }
+        if !self.is_column(column) {
+            return Err(syn::Error::new(place.span(), "`matches!` in a query is about a column, such as `p.status`"));
+        }
+        let mut result = Ok(TokenStream::new());
+        let matched = self.path(column, |place| {
+            result = self.pattern(&place, &pattern);
+            result.clone().unwrap_or_default()
+        });
+        result?;
+        let matched = self.in_scope(column, matched);
+        match guard {
+            Some(guard) => Ok(support("and", call.span(), &[matched, self.expr(&guard)?])),
+            None => Ok(matched),
         }
     }
 
@@ -981,6 +1091,7 @@ impl Translator {
                 let items = array.elems.iter().map(|item| self.expr(item)).collect::<syn::Result<Vec<_>>>()?;
                 Ok(quote_spanned!(span=> [#(#items),*]))
             }
+            Expr::Macro(call) if call.mac.path.is_ident("matches") => self.matches(call),
             Expr::Macro(call) if call.mac.path.is_ident("vec") => {
                 let items = call
                     .mac
@@ -1003,8 +1114,7 @@ impl Translator {
         let name = call.method.to_string();
         // `u.age.set(value)` in `execute_update` keeps the column and translates the value.
         if name == "set" && call.args.len() == 1 && self.is_column(&call.receiver) {
-            let column = &call.receiver;
-            self.check_set(column)?;
+            let column = self.set_column(&call.receiver);
             let value = self.expr(&call.args[0])?;
             return Ok(quote_spanned!(span=> (#column).set(#value)));
         }
@@ -1120,13 +1230,34 @@ mod tests {
 
     #[test]
     fn a_set_is_about_the_entity_itself() {
-        let related = "`set` changes a column of the entity itself: to change one of a related entity, update the table of that one";
-        assert_eq!(error(parse_quote!(db.post.execute_update(|p| p.blog.name.set("a")))), related);
-        assert_eq!(error(parse_quote!(db.post.execute_update(|p, s| { s.set(p.blog.name, "a"); }))), related);
+        // `own` compiles for a field that the entity owns, and not for a navigation.
+        assert_eq!(expanded(parse_quote!(db.post.execute_update(|p| p.address.city.set("a")))), "db.post.execute_update(|p|(own(&p.address,|related|related.city)).set(value(&(\"a\"))))");
+        assert!(expanded(parse_quote!(db.post.execute_update(|p, s| { s.set(p.address.city, "a"); }))).contains("s.set(own(&p.address,|related|related.city),value(&(\"a\")))"));
         assert_eq!(
             expanded(parse_quote!(db.post.execute_update(|p| p.title.set(p.blog.name)))),
             "db.post.execute_update(|p|(p.title).set(navigate(&p.blog,|related|column(related.name))))"
         );
+    }
+
+    #[test]
+    fn matches_becomes_conditions() {
+        let of = |tokens: Expr| expanded(tokens).trim_start_matches("db.order.where_(|o|").strip_suffix(')').unwrap().to_owned();
+        assert_eq!(of(parse_quote!(db.order.where_(|o| matches!(o.status, Status::Open | Status::Paid)))), "or(is(&o.status,&Status::Open),is(&o.status,&Status::Paid))");
+        assert_eq!(of(parse_quote!(db.order.where_(|o| matches!(o.payment, Payment::Card { .. })))), "navigate(&o.payment,|related|related.__is_Card())");
+        assert_eq!(
+            of(parse_quote!(db.order.where_(|o| matches!(o.payment, Payment::Card { year: 2030, .. })))),
+            "navigate(&o.payment,|related|and(related.__is_Card(),navigate(&related.r#card,|related|is(&related.year,&2030))))"
+        );
+        for (tokens, message) in [
+            (parse_quote!(db.order.where_(|o| matches!(o.id, id))), "names no values"),
+            (parse_quote!(db.order.where_(|o| matches!(o.payment, Payment::Card { year, .. }))), "names no values"),
+            (parse_quote!(db.order.where_(|o| matches!(o.payment, Card { .. }))), "name the enum"),
+            (parse_quote!(db.order.where_(|o| matches!(o.id + 1, 2))), "is about a column"),
+            (parse_quote!(db.order.where_(|o| matches!(o.payment, [_, _]))), "cannot be translated"),
+        ] {
+            let error = error(tokens);
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]

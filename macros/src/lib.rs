@@ -6,6 +6,7 @@ mod dbctx;
 mod entity;
 mod migrations;
 mod navigation;
+mod owned;
 mod sql;
 mod translate;
 
@@ -190,6 +191,45 @@ pub fn derive_entity(input: TokenStream) -> TokenStream {
 pub fn derive_db_enum(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     db_enum::expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Makes a struct or an enum one for a field with `#[entity(owned)]`, whose own fields are columns of the
+/// table of the entity, like `OwnsOne` and `ComplexProperty` in Entity Framework. The columns are named after
+/// the field and their own name: `address_city`.
+///
+/// `#[owned(column = "...")]` and `#[owned(sql_type = "...")]` on a field are those of `#[entity(...)]`, and
+/// `#[owned(owned)]` marks a field that is a struct with columns itself.
+///
+/// An enum stores inheritance: a column with the name of the field tells the variant, and each variant has
+/// columns of its own, which are `NULL` in the others. A variant has fields with names, or one struct that
+/// derives `Owned`. `#[owned(name = "...")]` on a variant is what its rows have in the first column.
+///
+/// ```no_run
+/// use linqrs::query;
+/// use linqrs::query::{Entity, Owned, Sqlite};
+///
+/// #[derive(Owned)]
+/// enum Method {
+///     Card { number: String },
+///     Cash,
+/// }
+///
+/// #[derive(Entity)]
+/// #[entity(table = "payments")]
+/// struct Payment {
+///     id: i64,
+///     #[entity(owned)]
+///     method: Method,
+/// }
+///
+/// assert_eq!(Payment::COLUMNS, ["id", "method", "method_card_number"]);
+/// let cards = query!(Payment::query().where_(|p| matches!(p.method, Method::Card { .. })).select(|p| p.method.card.number));
+/// assert_eq!(cards.to_sql(&Sqlite).sql, r#"SELECT "method_card_number" FROM "payments" WHERE "method" = ?"#);
+/// ```
+#[proc_macro_derive(Owned, attributes(owned))]
+pub fn derive_owned(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    owned::expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Implements `DbContext` for a struct of `Table<E, S>` fields on one source `S`, like an

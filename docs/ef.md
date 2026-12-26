@@ -408,6 +408,8 @@ Values are stored as Entity Framework stores them on SQLite, so an ASP.NET Core 
 | `Guid` | `Uuid` | Feature `uuid`. |
 | `decimal` | `Decimal` | Feature `rust_decimal`. Sums and comparisons are exact, also inside SQLite. |
 | `enum`, stored as a number | `#[derive(DbEnum)]` on the enum | A number without a variant is an error, since a Rust enum cannot hold one. |
+| `OwnsOne`, `ComplexProperty` | `#[entity(owned)]` on the field, `#[derive(Owned)]` on its struct | The columns are named `address_city`. A closure uses them as `o.address.city`. |
+| Inheritance in one table, `OfType<Card>()` | An enum with `#[derive(Owned)]`, `matches!(o.payment, Payment::Card { .. })` | Rust has no inheritance: what all have in common is in the entity, and the rest in the variants. |
 | `HasConversion<string>()` | `#[db_enum(text)]` on the enum | It applies to the enum in every column, not to one property. |
 | `[Flags] enum`, `HasFlag` | `BitFlags<T>`, `contains` | Feature `enumflags2`, a crate for sets of flags, which Rust enums are not. |
 | `HasConversion(...)` with your own functions | `FromValue` and `SqlValue` for a type of your own | The conversion belongs to the type, not to one property. |
@@ -437,5 +439,5 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
-| Owned and complex types, table inheritance, shadow properties | Fields of the entity itself. |
+| Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |
 | Compiled queries, interceptors, retries on failure | Nothing yet. |

@@ -1236,6 +1236,59 @@ query!(db.member.where_(|m| m.id == 7).execute_update(|m| m.granted.set(m.grante
 - A number with a bit that is no flag of the enum is an error, `QueryError::Conversion`, where an enum in C# takes any number.
 - Without the feature, an integer column holds flags as well: `|m| m.mask & 4 != 0`.
 
+### Owned types and inheritance
+
+A struct in an entity can be columns of its table, like an owned or complex type of Entity Framework, and an enum stores what inheritance does there:
+
+```rust
+use linqrs::query::{Entity, Owned};
+
+#[derive(Owned)]
+struct Address {
+    street: Option<String>,
+    city: String,
+}
+
+#[derive(Owned)]
+enum Payment {
+    Card { number: String, year: i32 },
+    Transfer { iban: String },
+    Cash,
+}
+
+#[derive(Entity)]
+#[entity(table = "orders")]
+struct Order {
+    id: i64,
+    #[entity(owned)]
+    ship_to: Address,            // ship_to_street, ship_to_city
+    #[entity(owned)]
+    bill_to: Option<Address>,    // bill_to_street, bill_to_city, all NULL for None
+    #[entity(owned)]
+    payment: Payment,            // payment, payment_card_number, payment_card_year, payment_transfer_iban
+}
+
+let orders = query!(db.order.where_(|o| o.ship_to.city == "Huế" && matches!(o.payment, Payment::Card { year: 2030.., .. }))).to_list_async().await?;
+let moved = query!(db.order.where_(|o| o.id == 7).execute_update_async(|o| o.ship_to.city.set("Đà Nẵng"))).await?;
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `OwnsOne(o => o.ShipTo)`, `ComplexProperty(o => o.ShipTo)` | `#[entity(owned)] ship_to: Address`, with `#[derive(Owned)]` on `Address` |
+| Columns named `ShipTo_City` | `ship_to_city`. `#[entity(owned, column = "to")]` and `#[owned(column = "town")]` make it `to_town` |
+| An owned type in an owned type | `#[owned(owned)]` on the field |
+| A base class `Payment` with `Card` and `Transfer`, table per hierarchy | an enum. What all of them have belongs into the entity |
+| The column `Discriminator` | the column with the name of the field. `#[owned(name = "card")]` on a variant is its value |
+| `db.Payments.OfType<Card>()`, `p is Card { Year: > 2029 }` | `where_(\|o\| matches!(o.payment, Payment::Card { year: 2030.., .. }))` |
+
+- The columns of owned fields come after the others in the table. `update` writes the changed ones, as those of any field.
+- An `Option` of an owned type needs a field in that type that is no `Option`: its column tells whether there is a value. `o.bill_to == None` asks for it.
+- The columns of a variant are `NULL` in every other one, so all of them are nullable. In `select`, `Some(o.payment.card.year)` reads such a value.
+- A variant may have a struct with `#[derive(Owned)]` instead of fields: `Card(CardPayment)`.
+- `matches!` also asks about any other column: `matches!(o.status, Status::Open | Status::Paid)`, `matches!(o.age, 18..=65)`, `matches!(o.email, Some(_))`. A pattern gives no names to values.
+- An owned field has no key, foreign key, index or default. Put a column that needs one into the entity itself.
+- Table per type and table per concrete type have no counterpart. For several tables, use an entity for each and a navigation.
+
 ### Rows and errors
 
 Rows are read in the order of the select list:

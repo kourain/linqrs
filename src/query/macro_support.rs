@@ -10,6 +10,7 @@ pub use super::entity::first_temporary_key;
 pub use super::many_to_many::{ManyToMany, links, links_mut};
 #[cfg(feature = "dbctx")]
 pub use super::many_to_many::table_between;
+pub use super::owned::{Columns, Is, IsSome, Own, OwnedColumns, OwnedField, Part, Reach, bytes, check_names, count, names, size, types, unknown_variant, variant_column, variant_row, zeros};
 pub use super::navigation::{ManyRelated, Memory, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
 #[cfg(feature = "dbctx")]
 pub use super::filters::{ContextFilters, TableFilters};
@@ -286,10 +287,25 @@ pub fn outer<T>(expr: Expr<T>) -> Expr<T> {
     Expr::new(Node::Outer(boxed(expr)))
 }
 
-/// What `take` chooses of the entity that a navigation such as `p.blog` leads to.
-pub fn navigate<N: OneRelated, R: Through>(navigation: &N, take: impl FnOnce(&<N::Entity as Entity>::Columns) -> R) -> R {
-    let (table, hop) = navigation.hop();
-    take(&N::Entity::columns()).through(table, hop)
+/// What `take` chooses of the entity that a navigation such as `p.blog` leads to, or of an owned field such as
+/// `o.address`.
+pub fn navigate<N: Reach, R: Through>(place: &N, take: impl FnOnce(&N::Columns) -> R) -> R {
+    place.reach(take)
+}
+
+/// The same for the column that `set` changes, which is one of the entity itself.
+pub fn own<N: Own, R>(place: &N, take: impl FnOnce(&N::Columns) -> R) -> R {
+    place.own(take)
+}
+
+/// Whether the column or the enum in `place` is `value`, for a pattern in `matches!`.
+pub fn is<V: ?Sized>(place: &impl Is<V>, value: &V) -> Expr<bool> {
+    place.is(value)
+}
+
+/// The same for `Some(value)`.
+pub fn is_some_of<V: ?Sized>(place: &impl IsSome<V>, value: &V) -> Expr<bool> {
+    place.is_some(value)
 }
 
 /// How to find the entities of a navigation such as `b.posts`.

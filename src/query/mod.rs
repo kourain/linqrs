@@ -67,6 +67,7 @@ mod model_diff;
 mod navigation;
 #[cfg(feature = "dbctx")]
 mod order;
+mod owned;
 mod projection;
 #[cfg(feature = "sql")]
 mod batch;
@@ -131,11 +132,12 @@ pub use futures_core::Stream;
 pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, DateMath, DatePart, DurationUnit, Expr, Function, IntoExpr, LikeKind, Node, Number, NumberType, Setters};
 pub use group::{Group, GroupedQueryable};
 pub use joins::Hop;
-pub use linqrs_macros::{DbEnum, Entity};
+pub use linqrs_macros::{DbEnum, Entity, Owned};
 #[cfg(feature = "dbctx")]
 pub use linqrs_macros::DbContext;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};
 pub use navigation::{CollectionNavigation, FilteredNavigation, IncludedNavigation, Link, Navigation, Paged, ReferenceNavigation, RelatedRows, RequiredNavigation, Unpaged};
+pub use owned::Owned;
 pub use projection::Projection;
 pub use queryable::{JoinOperand, Ordered, QueryOperand, Queryable, Scalar, Unordered};
 pub use raw::{RawSql, SqlPart, SqlRow, SqlRows};
