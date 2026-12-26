@@ -32,7 +32,7 @@ fn filtering_after_paging_uses_a_subquery() {
     let sql = query!(User::query().order_by(|u| u.age).take(10).where_(|u| u.name == "a")).to_sql(&Postgres);
     assert_eq!(
         sql.sql,
-        r#"SELECT * FROM (SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" LIMIT 10) AS "t0" WHERE "name" = $1"#
+        r#"SELECT * FROM (SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" LIMIT 10) AS "t0" WHERE "name" = $1 ORDER BY "age""#
     );
 }
 
@@ -43,6 +43,53 @@ fn distinct_then_select_projects_distinct_rows() {
 
     let sql = query!(User::query().select(|u| u.name).distinct()).to_sql(&Postgres);
     assert_eq!(sql.sql, r#"SELECT DISTINCT "name" FROM "users""#);
+}
+
+#[test]
+fn a_page_keeps_its_order_and_every_column() {
+    // As in Entity Framework, the outer query repeats the order, which a subquery loses.
+    let page = query!(User::query().order_by_descending(|u| u.age).then_by(|u| u.id).select(|u| u.name).skip(1).take(2));
+    let inner = r#"(SELECT "id", "name", "age", "email" FROM "users" ORDER BY "age" DESC, "id" LIMIT 2 OFFSET 1) AS "t0""#;
+    assert_eq!(query!(page.where_(|u| u.id > 1)).to_sql(&Postgres).sql, format!(r#"SELECT "name" FROM {inner} WHERE "id" > $1 ORDER BY "age" DESC, "id""#));
+    assert_eq!(query!(page.order_by(|u| u.email)).to_sql(&Postgres).sql, format!(r#"SELECT "name" FROM {inner} ORDER BY "email""#));
+    assert_eq!(query!(page.sum(|u| u.age)).to_sql(&Postgres).sql, format!(r#"SELECT COALESCE(SUM("age"), $1) FROM {inner}"#));
+    // The order would have to be one of the distinct columns.
+    assert_eq!(page.distinct().to_sql(&Postgres).sql, format!(r#"SELECT DISTINCT "name" FROM {inner}"#));
+
+    let oldest = query!(User::query().count_by(|u| u.age).order_by_descending(|u| u.age).take(2).where_(|u| u.age < 60));
+    assert_eq!(
+        oldest.to_sql(&Postgres).sql,
+        r#"SELECT * FROM (SELECT "age", COUNT(*) FROM "users" GROUP BY "age" ORDER BY "age" DESC LIMIT 2) AS "t0" WHERE "age" < $1 ORDER BY "age" DESC"#
+    );
+    // Random rows have no order to repeat.
+    let any = query!(User::query().shuffle().take(2).where_(|u| u.id > 1)).to_sql(&Postgres);
+    assert!(any.sql.ends_with(r#"LIMIT 2) AS "t0" WHERE "id" > $1"#), "{}", any.sql);
+}
+
+#[test]
+#[should_panic(expected = "the query has no column `email` here")]
+fn a_column_that_distinct_dropped_panics() {
+    // SQLite would read the name `"email"` as a string for every row.
+    let _ = query!(User::query().select(|u| u.name).distinct().select(|u| u.email));
+}
+
+#[test]
+#[should_panic(expected = "the query has no column `id` here")]
+fn a_column_that_a_group_dropped_panics() {
+    let _ = query!(User::query().count_by(|u| u.age).where_(|u| u.id > 1));
+}
+
+#[test]
+#[should_panic(expected = "the query has no column `age` here")]
+fn a_column_that_a_union_dropped_panics() {
+    let names = query!(User::query().select(|u| u.name));
+    let _ = query!(names.union(&names).order_by(|u| u.age));
+}
+
+#[test]
+#[should_panic(expected = "a joined query cannot be wrapped in a subquery")]
+fn an_aggregate_over_a_page_of_a_join_panics() {
+    let _ = query!(User::query().join(User::query(), |u| u.id, |v| v.id).take(3).sum(|(u, _v)| u.age));
 }
 
 #[test]
@@ -65,13 +112,13 @@ fn dialects_differ_in_quoting_placeholders_and_paging() {
     let sql = query.to_sql(&Sqlite);
     assert_eq!(
         sql.sql,
-        r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "age" > ? AND "name" LIKE (("name") || '%') LIMIT -1 OFFSET 5"#
+        r#"SELECT "id", "name", "age", "email" FROM "users" WHERE "age" > ? AND SUBSTR("name", 1, LENGTH("name")) = "name" LIMIT -1 OFFSET 5"#
     );
 
     let sql = query.to_sql(&MySql);
     assert_eq!(
         sql.sql,
-        "SELECT `id`, `name`, `age`, `email` FROM `users` WHERE `age` > ? AND `name` LIKE (CONCAT((`name`), '%')) LIMIT 18446744073709551615 OFFSET 5"
+        "SELECT `id`, `name`, `age`, `email` FROM `users` WHERE `age` > ? AND SUBSTR(`name`, 1, CHAR_LENGTH(`name`)) = `name` LIMIT 18446744073709551615 OFFSET 5"
     );
 
     let sql = query!(User::query().where_(|u| u.name.contains("x") && u.name.len() > 1)).to_sql(&MySql);

@@ -113,6 +113,7 @@ fn builtin_params(query: SqlQuery) -> (String, Vec<SqliteValue>) {
             Value::Int(value) => SqliteValue::Integer(value),
             Value::Float(value) => SqliteValue::Real(value),
             Value::Text(value) => SqliteValue::Text(value),
+            Value::Blob(value) => SqliteValue::Blob(value),
         })
         .collect();
     (query.sql, params)
@@ -200,6 +201,51 @@ fn like_follows_sqlite_case_rules() {
     db.connection().execute_batch("PRAGMA case_sensitive_like = ON;").unwrap();
     for &backend in BACKENDS {
         assert_eq!(db.column::<i64>(&query, backend), [4], "{backend:?} case-sensitive LIKE");
+    }
+}
+
+#[test]
+fn contains_tells_letter_cases_apart() {
+    let db = TestDb::create();
+    let ids = |found: Queryable<User>, backend| db.column::<i64>(&query!(found.order_by(|u| u.id).select(|u| u.id)), backend);
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains("a"))), Backend::BuiltIn), [1, 4, 6]);
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains("A"))), Backend::BuiltIn), [1, 3]);
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains("l_") || u.name.contains("%"))), Backend::BuiltIn), [4]);
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains(""))), Backend::BuiltIn).len(), 7);
+    // `SeaQuery` does not know the database yet, so `LIKE` decides.
+    #[cfg(feature = "sea-query")]
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains("A"))), Backend::SeaQuery), [1, 3, 4, 6]);
+}
+
+#[test]
+fn a_column_to_look_for_has_no_wildcards() {
+    let db = TestDb::create();
+    db.connection().execute_batch(r"UPDATE users SET email = CASE id WHEN 1 THEN '%' WHEN 2 THEN 'Bo' WHEN 3 THEN 'al' WHEN 4 THEN 'l_x' WHEN 5 THEN '' WHEN 6 THEN '_ana' ELSE 'Eve?' END;").unwrap();
+    let ids = |found: Queryable<User>, backend| db.column::<i64>(&query!(found.order_by(|u| u.id).select(|u| u.id)), backend);
+    for &backend in BACKENDS {
+        assert_eq!(ids(query!(User::query().where_(|u| u.name.starts_with(u.email.unwrap_or("x")))), backend), [2, 5], "{backend:?}");
+        assert_eq!(ids(query!(User::query().where_(|u| u.name.ends_with(u.email.unwrap_or("x")))), backend), [4, 5], "{backend:?}");
+        assert_eq!(ids(query!(User::query().where_(|u| !u.name.starts_with(u.email.unwrap_or("x")) && u.id < 4)), backend), [1, 3], "{backend:?}");
+    }
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains(u.email.unwrap_or("x")))), Backend::BuiltIn), [2, 4, 5]);
+    // Its `LIKE` takes the `al` of `Alice` for the same.
+    #[cfg(feature = "sea-query")]
+    assert_eq!(ids(query!(User::query().where_(|u| u.name.contains(u.email.unwrap_or("x")))), Backend::SeaQuery), [2, 3, 4, 5]);
+}
+
+#[test]
+fn plus_joins_texts() {
+    let db = TestDb::create();
+    let greeting = "Hi ";
+    let greetings = query!(User::query().where_(|u| u.id < 3).order_by(|u| u.id).select(|u| greeting + u.name + "!"));
+    let addresses = query!(User::query().where_(|u| u.id < 3).order_by(|u| u.id).select(|u| Some(u.name + ": ") + u.email));
+    let found = query!(User::query().where_(|u| u.name + "@example.com" == "Anna@example.com").select(|u| u.id));
+    let within = query!(User::query().where_(|u| ("_" + u.name + "_").contains("_" + u.name) && (u.name + "x").len() == 4).order_by(|u| u.id).select(|u| u.id));
+    for &backend in BACKENDS {
+        assert_eq!(db.column::<String>(&greetings, backend), ["Hi Anna!", "Hi Bob!"], "{backend:?}");
+        assert_eq!(db.column::<String>(&addresses, backend), ["Anna: anna@example.com", "Bob: "], "{backend:?}");
+        assert_eq!(db.column::<i64>(&found, backend), [1], "{backend:?}");
+        assert_eq!(db.column::<i64>(&within, backend), [2, 7], "{backend:?}");
     }
 }
 

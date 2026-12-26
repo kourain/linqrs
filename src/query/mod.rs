@@ -22,35 +22,150 @@
 //! let sql = adults.to_sql(&Postgres);
 //! assert_eq!(sql.sql, r#"SELECT "id", "name", "age" FROM "users" WHERE "age" >= $1 AND "name" LIKE $2 ESCAPE '\' ORDER BY "name""#);
 //! ```
+//!
+//! A closure can use another query that returns one value, such as `any()` or `count()`, which becomes
+//! a subquery. What a closure cannot express is SQL written by hand with [`sql!`](macro@crate::sql):
+//! see [`RawSql`].
 
 #[cfg(feature = "sql")]
 mod dialect;
+#[cfg(feature = "dbctx")]
+mod dbctx;
+#[cfg(feature = "dbctx")]
+mod change;
+#[cfg(feature = "dbctx")]
+mod compiled;
+mod constraint;
+#[cfg(feature = "dbctx")]
+mod copies;
+#[cfg(feature = "dbctx")]
+mod distance;
 mod entity;
+#[cfg(feature = "sql")]
+mod entry;
+#[cfg(feature = "sql")]
+mod execute;
+#[cfg(feature = "sql")]
+mod include;
 mod expr;
+mod filters;
+#[cfg(feature = "enumflags2")]
+mod flags;
 pub mod functions;
+#[cfg(feature = "dbctx")]
+mod graph;
 mod group;
+#[cfg(feature = "dbctx")]
+mod interceptor;
+mod joins;
+#[cfg(feature = "dbctx")]
+mod loading;
+#[cfg(feature = "dbctx")]
+mod matching;
 #[doc(hidden)]
 pub mod macro_support;
+mod many_to_many;
 mod model;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+mod model_diff;
+mod navigation;
+#[cfg(feature = "dbctx")]
+mod order;
+mod owned;
 mod projection;
+#[cfg(feature = "sql")]
+mod batch;
 mod queryable;
+mod raw;
+mod required;
+mod row;
+#[cfg(any(feature = "sql", feature = "sea-query"))]
+mod scope;
+mod semantics;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+mod scaffold;
+#[cfg(feature = "dbctx")]
+mod schema;
+#[cfg(feature = "dbctx")]
+mod shared;
+#[cfg(feature = "dbctx")]
+mod temporary;
+#[cfg(feature = "dbctx")]
+mod tracker;
 #[cfg(feature = "sea-query")]
 mod sea;
 #[cfg(feature = "sql")]
 mod sql;
+mod snapshot;
+#[cfg(feature = "db-sqlite")]
+mod sqlite;
+#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+mod strategy;
+#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+mod sqlite_functions;
+#[cfg(any(feature = "time", feature = "uuid", feature = "rust_decimal"))]
+mod types;
+#[cfg(feature = "db-sqlite-async")]
+mod sqlx_sqlite;
 mod value;
 
 #[cfg(feature = "sql")]
 pub use dialect::{Dialect, MySql, Postgres, Sqlite};
-pub use entity::{Entity, QuerySource};
-pub use expr::{AggregateFunction, BinaryOp, Column, Expr, Function, IntoExpr, LikeKind, Node};
+#[cfg(feature = "sql")]
+pub use batch::{Batch, BatchItem};
+#[cfg(feature = "dbctx")]
+pub use change::{Added, Change, EntityState, TemporaryKey, Updated};
+#[cfg(feature = "dbctx")]
+pub use dbctx::{AsyncContext, AsyncDatabase, BlockingContext, BlockingDatabase, ChangeQueue, DataSource, DbContext, OnModelCreating, Table};
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+pub use scaffold::NewMigration;
+#[cfg(feature = "dbctx")]
+pub use schema::{Migration, TableSchema};
+#[cfg(feature = "dbctx")]
+pub use compiled::{CompiledQuery, Param, Params};
+#[cfg(feature = "dbctx")]
+pub use interceptor::Interceptor;
+#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+pub use strategy::ExecutionStrategy;
+#[cfg(feature = "dbctx")]
+pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
+pub use constraint::{DeleteBehavior, ForeignKey, Index};
+pub use entity::{Entity, EntityValues, KeyValue, QuerySource};
+#[cfg(feature = "sql")]
+pub use entry::{EntityEntry, Lookup, NavigationEntry};
+#[cfg(feature = "sql")]
+pub use execute::{AsyncExecutor, Executor};
+#[cfg(feature = "sql")]
+pub use include::{Include, IncludeScalar};
+#[cfg(feature = "db-sqlite-async")]
+pub use execute::AsyncStreamExecutor;
+#[cfg(feature = "db-sqlite-async")]
+pub use futures_core::Stream;
+pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, DateMath, DatePart, DurationUnit, Expr, Function, IntoExpr, LikeKind, Node, Number, NumberType, Setters};
 pub use group::{Group, GroupedQueryable};
-pub use linqrs_macros::Entity;
+pub use joins::Hop;
+pub use linqrs_macros::{DbEnum, Entity, Owned};
+#[cfg(feature = "dbctx")]
+pub use linqrs_macros::DbContext;
 pub use model::{Direction, JoinKind, QueryModel, SetOperator, Source, Statement, Translator};
+pub use navigation::{CollectionNavigation, FilteredNavigation, IncludedNavigation, Link, Navigation, Paged, ReferenceNavigation, RelatedRows, RequiredNavigation, Unpaged};
+pub use owned::Owned;
 pub use projection::Projection;
-pub use queryable::{Ordered, Queryable, Scalar, Unordered};
+pub use queryable::{JoinOperand, Ordered, QueryOperand, Queryable, Scalar, Unordered};
+pub use raw::{RawSql, SqlPart, SqlRow, SqlRows};
+pub use required::Required;
+pub use row::{FromRow, FromValue, QueryError, RowReader};
 #[cfg(feature = "sea-query")]
 pub use sea::SeaQuery;
+pub use snapshot::Snapshot;
 #[cfg(feature = "sql")]
 pub use sql::SqlQuery;
-pub use value::{SqlValue, Value};
+pub use value::{SqlValue, Value, ValueKind};
+
+/// The `rusqlite` crate that [`Executor`] is implemented for, version 0.43. A `rusqlite`
+/// dependency of your own must be the same version.
+#[cfg(feature = "db-sqlite")]
+pub use rusqlite;
+/// The `sqlx` crate that [`AsyncExecutor`] is implemented for, version 0.9.
+#[cfg(feature = "db-sqlite-async")]
+pub use sqlx;

@@ -2,7 +2,7 @@ mod query_common;
 
 use linqrs::query;
 use linqrs::query::{Entity, MySql, Postgres, Queryable, Scalar, Sqlite, Value, functions};
-use query_common::{Order, User};
+use query_common::{Order, OrderLine, User};
 
 const USER_COLUMNS: &str = r#""id", "name", "age", "email""#;
 
@@ -265,6 +265,38 @@ fn math_functions() {
         sql.sql
     );
     assert_eq!(sql.params, [Value::Float(1.0), Value::Int(2), Value::Float(9.0), Value::Float(0.0)]);
+}
+
+#[test]
+fn numbers_convert_with_as_and_from() {
+    let lines = query!(OrderLine::query().where_(|l| f64::from(l.quantity) * 1.5 > 4.0).select(|l| (l.order as f64 / 2.0, l.quantity as i64 + 1)));
+    let sql = lines.to_sql(&Postgres);
+    assert_eq!(
+        sql.sql,
+        r#"SELECT CAST("order_id" AS DOUBLE PRECISION) / $1, CAST("quantity" AS BIGINT) + $2 FROM "order_line" WHERE CAST("quantity" AS DOUBLE PRECISION) * $3 > $4"#
+    );
+    assert_eq!(sql.params, [Value::Float(2.0), Value::Int(1), Value::Float(1.5), Value::Float(4.0)]);
+    // SQLite has one type for all integers.
+    assert_eq!(
+        lines.to_sql(&Sqlite).sql,
+        r#"SELECT CAST("order_id" AS REAL) / ?, "quantity" + ? FROM "order_line" WHERE CAST("quantity" AS REAL) * ? > ?"#
+    );
+    assert_eq!(
+        lines.to_sql(&MySql).sql,
+        "SELECT CAST(`order_id` AS DOUBLE) / ?, `quantity` + ? FROM `order_line` WHERE CAST(`quantity` AS DOUBLE) * ? > ?"
+    );
+
+    // A fraction is cut off, which PostgreSQL and MySQL would round.
+    let whole = query!(Order::query().select(|o| ((o.total + 0.5) as i64, (o.id + 1) as i32 * 2)));
+    assert_eq!(whole.to_sql(&Postgres).sql, r#"SELECT CAST(TRUNC("total" + $1) AS BIGINT), CAST("id" + $2 AS INTEGER) * $3 FROM "orders""#);
+    assert_eq!(whole.to_sql(&MySql).sql, "SELECT CAST(TRUNCATE(`total` + ?, 0) AS SIGNED), (`id` + ?) * ? FROM `orders`");
+    assert_eq!(whole.to_sql(&Sqlite).sql, r#"SELECT CAST("total" + ? AS INTEGER), ("id" + ?) * ? FROM "orders""#);
+
+    // The mean of a group, and a value that is converted before the query.
+    let days = 7i32;
+    let sql = query!(Order::query().group_by(|o| o.user_id).select(|g| g.sum(|o| o.total) / g.count() as f64 * f64::from(days))).to_sql(&Postgres);
+    assert_eq!(sql.sql, r#"SELECT SUM("total") / CAST(COUNT(*) AS DOUBLE PRECISION) * $1 FROM "orders" GROUP BY "user_id""#);
+    assert_eq!(sql.params, [Value::Float(7.0)]);
 }
 
 #[test]

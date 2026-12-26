@@ -2,7 +2,7 @@
 
 use linqrs::query::Entity;
 
-#[derive(Entity, Debug)]
+#[derive(Entity, Debug, PartialEq)]
 #[entity(table = "users")]
 pub struct User {
     pub id: i64,
@@ -18,7 +18,7 @@ pub struct OrderLine {
     pub quantity: i32,
 }
 
-#[derive(Entity, Debug)]
+#[derive(Entity, Debug, PartialEq)]
 #[entity(table = "orders")]
 pub struct Order {
     pub id: i64,

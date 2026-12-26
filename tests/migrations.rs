@@ -1,0 +1,578 @@
+//! Migrations written from the changes of the entities, like `dotnet ef migrations add`.
+#![cfg(all(feature = "dbctx", feature = "db-sqlite"))]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use linqrs::query::{DbContext, DbEnum, Entity, Migration, NewMigration, QueryError, SharedConnection, Table};
+
+type Shared = SharedConnection<rusqlite::Connection>;
+
+/// A folder for migrations that is deleted at the end of the test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("linqrs-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+
+    fn write(&self, id: &str, sql: &str) {
+        std::fs::write(self.0.join(format!("{id}.sql")), sql).unwrap();
+    }
+
+    fn migrations(&self) -> Vec<Migration> {
+        read(&self.0)
+    }
+
+    /// The script of the last migration.
+    fn last(&self) -> String {
+        self.migrations().last().unwrap().sql().to_owned()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read(folder: &Path) -> Vec<Migration> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()).collect();
+    files.sort();
+    let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    files.iter().map(|file| Migration::new(leak(file.file_stem().unwrap().to_str().unwrap().to_owned()), leak(std::fs::read_to_string(file).unwrap()))).collect()
+}
+
+fn empty() -> Shared {
+    SharedConnection::new(rusqlite::Connection::open_in_memory().unwrap())
+}
+
+fn refusal<T: std::fmt::Debug>(result: Result<T, QueryError>) -> String {
+    match result {
+        Err(QueryError::MigrationNotAdded { reason }) => reason,
+        other => panic!("expected a refusal, found {other:?}"),
+    }
+}
+
+/// Versions of a model, each a module with the context `Db`.
+macro_rules! model {
+    ($name:ident { $($field:ident: $entity:ident,)+ } $($items:item)+) => {
+        mod $name {
+            #![allow(dead_code)]
+            use super::*;
+
+            $(#[derive(Entity)] $items)+
+
+            #[derive(DbContext)]
+            pub struct Db {
+                $(pub $field: Table<$entity, Shared>,)+
+            }
+        }
+    };
+}
+
+model! {
+    first { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors")]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: String, url: Option<String> }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, body: String, #[entity(foreign_key = Blog)] blog_id: i64 }
+}
+
+// Columns that `ALTER TABLE` can add, and indexes.
+model! {
+    second { author: Author, blog: Blog, post: Post, tag: Tag, }
+    #[entity(table = "authors")]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs", index(stars, descending(title)))]
+    pub struct Blog { id: i64, title: String, url: Option<String>, stars: i32, rating: f64, #[entity(unique)] code: Option<String> }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, body: String, #[entity(foreign_key = Blog)] blog_id: i64, #[entity(foreign_key = Author)] author_id: Option<i64> }
+    #[entity(table = "tags")]
+    pub struct Tag { #[entity(key, foreign_key = Post)] post_id: i64, #[entity(key)] name: String }
+}
+
+// Changes for which a table is rebuilt.
+model! {
+    third { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors")]
+    pub struct Author { id: i64, #[entity(unique)] name: String }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: String, url: String, #[entity(foreign_key = Author)] owner_id: i64 }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, body: Option<String>, #[entity(foreign_key = Blog, on_delete = SetNull)] blog_id: Option<i64> }
+}
+
+// Other keys and types, and a table less.
+model! {
+    fourth { author: Author, blog: Blog, }
+    #[entity(table = "authors")]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs", unique(title, url))]
+    pub struct Blog { #[entity(key)] title: String, id: String, url: Option<String>, #[entity(foreign_key = Author, on_delete = Restrict)] owner_id: Option<i64> }
+}
+
+// Defaults, computed columns and checks.
+model! {
+    fifth { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors", check("CK_name", "length(name) > 1"))]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: String, #[entity(default = "none")] url: String, #[entity(default = 5)] stars: i32, #[entity(default_sql = "abs(-2)")] rating: f64, #[entity(computed = "title || '!'")] loud: String }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, #[entity(default = "empty")] body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, #[entity(computed = "length(body)", stored)] size: Option<i64> }
+}
+
+// The same with other ones.
+model! {
+    sixth { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors", check("CK_name", "length(name) > 0"))]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs", check("CK_stars", "stars < 100"))]
+    pub struct Blog { id: i64, title: String, url: Option<String>, #[entity(default = 6)] stars: i32, rating: f64, #[entity(computed = "title || '?'")] loud: String }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, size: Option<i64>, #[entity(computed = "id + blog_id")] sum: i64 }
+}
+
+const TABLES: [&str; 4] = ["authors", "blogs", "posts", "tags"];
+
+fn rows(connection: &rusqlite::Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut statement = connection.prepare(sql).unwrap();
+    let width = statement.column_count();
+    statement.query_map([], |row| (0..width).map(|position| row.get(position)).collect()).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+fn names(connection: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    connection.prepare(sql).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// Adds the migration to the model `C`, with the values and the consent that it asks for.
+fn add_all<C: DbContext>(folder: &Folder) {
+    let mut migration = NewMigration::new(format!("change_{}", folder.migrations().len())).allow_data_loss();
+    let mut values = vec![
+        ("blogs.url", "'none'"),
+        ("blogs.owner_id", "(SELECT min(id) FROM authors)"),
+        ("posts.blog_id", "(SELECT min(rowid) FROM blogs)"),
+        ("posts.body", "''"),
+    ];
+    loop {
+        match C::add_migration(&folder.0, migration.clone()) {
+            Ok(_) => return,
+            Err(QueryError::MigrationNotAdded { reason }) => {
+                let position = values.iter().position(|(column, _)| reason.contains(&format!("`.default_value(\"{column}\""))).unwrap_or_else(|| panic!("{reason}"));
+                let (column, value) = values.remove(position);
+                migration = migration.default_value(column, value);
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+/// Goes from the model `A` to `B` in a database with rows.
+fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(create: fn(Shared) -> A, name: &str) {
+    let folder = Folder::new();
+    add_all::<A>(&folder);
+    assert!(!A::has_pending_model_changes(&folder.migrations()).unwrap(), "{name}");
+
+    let source = empty();
+    let context = create(source.clone());
+    context.migrate(&folder.migrations()).unwrap();
+    {
+        let connection = source.lock();
+        for table in TABLES {
+            // Without the computed ones.
+            let columns = names(&connection, &format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"));
+            for row in 1..=3 {
+                let value = |column: &String| match column.as_str() {
+                    // Post 2 is of blog 1, so a rebuild that deletes with the foreign keys would lose it.
+                    "blog_id" | "owner_id" | "author_id" => "1".to_owned(),
+                    "id" | "post_id" | "stars" => row.to_string(),
+                    "rating" => "0.5".to_owned(),
+                    other => format!("'{other} {row}'"),
+                };
+                if !columns.is_empty() {
+                    let values: Vec<String> = columns.iter().map(value).collect();
+                    connection.execute_batch(&format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(", "), values.join(", "))).unwrap();
+                }
+            }
+        }
+    }
+    let common = |connection: &rusqlite::Connection| -> Vec<(String, Vec<String>)> {
+        TABLES.iter().map(|table| (table.to_string(), names(connection, &format!("SELECT name FROM pragma_table_info('{table}') ORDER BY name")))).collect()
+    };
+    let before = common(&source.lock());
+
+    add_all::<B>(&folder);
+    assert!(!B::has_pending_model_changes(&folder.migrations()).unwrap(), "{name}");
+    let content = |tables: &[(String, Vec<String>)]| -> Vec<_> {
+        let connection = source.lock();
+        // A key may change its type from a number to a text.
+        tables.iter().map(|(table, columns)| rows(&connection, &format!("SELECT {} FROM {table} ORDER BY rowid", columns.iter().map(|column| format!("CAST({column} AS TEXT)")).collect::<Vec<_>>().join(", ")))).collect()
+    };
+    let probe = Folder::new();
+    add_all::<B>(&probe);
+    let target = empty();
+    target.migrate(&probe.migrations()).unwrap();
+    let after = common(&target.lock());
+    let shared: Vec<(String, Vec<String>)> =
+        before.iter().zip(&after).map(|((table, old), (_, new))| (table.clone(), old.iter().filter(|column| new.contains(column)).cloned().collect())).filter(|(_, columns): &(_, Vec<String>)| !columns.is_empty()).collect();
+    let expected = content(&shared);
+    context.migrate(&folder.migrations()).unwrap_or_else(|error| panic!("{name}: {error}\n{}", folder.last()));
+    assert_eq!(content(&shared), expected, "{name}\n{}", folder.last());
+    let connection = source.lock();
+    assert!(rows(&connection, "PRAGMA foreign_key_check").is_empty(), "{name}");
+    assert_eq!(rows(&connection, "PRAGMA foreign_keys"), [[rusqlite::types::Value::Integer(1)]]);
+    assert_eq!(rows(&connection, "SELECT name FROM sqlite_master WHERE name LIKE 'linqrs_new%'").len(), 0);
+}
+
+/// From every version to every other one, with the rows of the columns that both have.
+#[test]
+fn every_model_becomes_every_other_one_with_its_rows() {
+    macro_rules! pairs {
+        ($($from:ident => $($to:ident)+;)+) => { $($(change::<$from::Db, $to::Db>($from::Db::new, concat!(stringify!($from), " to ", stringify!($to)));)+)+ };
+    }
+    pairs! {
+        first => first second third fourth fifth sixth;
+        second => first second third fourth fifth sixth;
+        third => first second third fourth fifth sixth;
+        fourth => first second third fourth fifth sixth;
+        fifth => first second third fourth fifth sixth;
+        sixth => first second third fourth fifth sixth;
+    }
+}
+
+#[test]
+fn a_migration_is_readable_sql() {
+    let folder = Folder::new();
+    let path = first::Db::add_migration(&folder.0, "create").unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(name.len() == 25 && name.ends_with("_create.sql") && name.starts_with("20"), "{name}");
+    let expected = r#"CREATE TABLE "authors" (
+    "id" INTEGER NOT NULL CONSTRAINT "PK_authors" PRIMARY KEY AUTOINCREMENT,
+    "name" TEXT NOT NULL
+);
+CREATE TABLE "blogs" (
+    "id" INTEGER NOT NULL CONSTRAINT "PK_blogs" PRIMARY KEY AUTOINCREMENT,
+    "title" TEXT NOT NULL,
+    "url" TEXT
+);
+CREATE TABLE "posts" (
+    "id" INTEGER NOT NULL CONSTRAINT "PK_posts" PRIMARY KEY AUTOINCREMENT,
+    "body" TEXT NOT NULL,
+    "blog_id" INTEGER NOT NULL,
+    CONSTRAINT "FK_posts_blogs_blog_id" FOREIGN KEY ("blog_id") REFERENCES "blogs" ("id") ON DELETE CASCADE
+);
+CREATE INDEX "IX_posts_blog_id" ON "posts" ("blog_id");
+"#;
+    assert_eq!(folder.last(), expected);
+
+    second::Db::add_migration(&folder.0, "more").unwrap();
+    let expected = r#"CREATE TABLE "tags" (
+    "post_id" INTEGER NOT NULL,
+    "name" TEXT NOT NULL,
+    CONSTRAINT "PK_tags" PRIMARY KEY ("post_id", "name"),
+    CONSTRAINT "FK_tags_posts_post_id" FOREIGN KEY ("post_id") REFERENCES "posts" ("id") ON DELETE CASCADE
+);
+-- The rows that exist get 0 in "stars".
+ALTER TABLE "blogs" ADD "stars" INTEGER NOT NULL DEFAULT 0;
+-- The rows that exist get 0.0 in "rating".
+ALTER TABLE "blogs" ADD "rating" REAL NOT NULL DEFAULT 0.0;
+ALTER TABLE "blogs" ADD "code" TEXT;
+ALTER TABLE "posts" ADD "author_id" INTEGER CONSTRAINT "FK_posts_authors_author_id" REFERENCES "authors" ("id");
+CREATE UNIQUE INDEX "IX_blogs_code" ON "blogs" ("code");
+CREATE INDEX "IX_blogs_stars_title" ON "blogs" ("stars", "title" DESC);
+CREATE INDEX "IX_posts_author_id" ON "posts" ("author_id");
+"#;
+    assert_eq!(folder.last(), expected);
+
+    // Back again: columns of an index and of a foreign key.
+    first::Db::add_migration(&folder.0, NewMigration::new("less").allow_data_loss()).unwrap();
+    let script = folder.last();
+    assert!(script.contains("DROP INDEX \"IX_blogs_code\";\n") && script.contains("ALTER TABLE \"blogs\" DROP COLUMN \"stars\";\n") && script.contains("DROP TABLE \"tags\";\n"), "{script}");
+    assert!(script.contains("-- \"posts\" is created anew, to drop \"author_id\", which a constraint uses.\n"), "{script}");
+
+    // Without a change it is empty, for SQL by hand, and its name comes after a clock that is ahead.
+    folder.write("29990101000000_ahead", "SELECT 1;");
+    let path = first::Db::add_migration(&folder.0, "data".to_owned()).unwrap();
+    assert!(path.ends_with("29990101000001_data.sql"), "{path:?}");
+    assert!(folder.last().starts_with("-- The model has not changed."));
+    empty().migrate(&folder.migrations()).unwrap();
+    assert!(refusal(first::Db::add_migration(&folder.0, "Data")).contains("has this name already"));
+    for name in ["", "a b", "../a", "a.b"] {
+        assert!(refusal(first::Db::add_migration(&folder.0, name)).contains("no name for a migration"), "{name}");
+    }
+}
+
+/// The folder may not be there yet.
+#[test]
+fn the_first_migration_creates_the_folder() {
+    let folder = Folder::new();
+    let inner = folder.0.join("database").join("migrations");
+    first::Db::add_migration(&inner, "create").unwrap();
+    assert_eq!(read(&inner).len(), 1);
+    assert!(first::Db::has_pending_model_changes(&[]).unwrap());
+}
+
+model! {
+    titled { blog: Blog, }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: String, #[entity(index)] url: Option<String> }
+}
+
+model! {
+    named { site: Site, }
+    #[entity(table = "sites")]
+    pub struct Site { id: i64, name: String, #[entity(index)] url: Option<String> }
+}
+
+#[derive(DbEnum, Clone, Copy)]
+pub enum Kind {
+    Draft = 1,
+}
+
+model! {
+    typed { blog: Blog, }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: String, #[entity(index)] url: Option<String>, kind: Kind, slug: String }
+}
+
+model! {
+    numbered { blog: Blog, }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: i32, #[entity(index)] url: Option<String> }
+}
+
+#[test]
+fn nothing_is_guessed_that_could_lose_data() {
+    let folder = Folder::new();
+    titled::Db::add_migration(&folder.0, "create").unwrap();
+    let source = empty();
+    source.migrate(&folder.migrations()).unwrap();
+    source.lock().execute_batch("INSERT INTO blogs (title, url) VALUES ('One', 'a'), ('Two', 'b')").unwrap();
+
+    let reason = refusal(named::Db::add_migration(&folder.0, "rename"));
+    assert!(reason.contains("the table `blogs` is not in the model. If it has a new name, use `.rename(\"blogs\", \"sites\")`."), "{reason}");
+    assert!(reason.contains(".allow_data_loss()") && reason.contains("exclude_from_migrations(\"blogs\")"), "{reason}");
+    let reason = refusal(named::Db::add_migration(&folder.0, NewMigration::new("rename").rename("blogs", "sites")));
+    assert!(reason.contains("the column `sites.title` is not in the model. If it has a new name, use `.rename(\"sites.title\", \"name\")`."), "{reason}");
+    assert_eq!(folder.migrations().len(), 1, "nothing was written");
+
+    // The column may be named with either name of the table.
+    for table in ["blogs", "sites"] {
+        let copy = Folder::new();
+        copy.write(folder.migrations()[0].id(), folder.migrations()[0].sql());
+        named::Db::add_migration(&copy.0, NewMigration::new("rename").rename(format!("{table}.title"), "name").rename("blogs", "sites")).unwrap();
+        let expected = "ALTER TABLE \"blogs\" RENAME TO \"sites\";\nALTER TABLE \"sites\" RENAME COLUMN \"title\" TO \"name\";\nDROP INDEX \"IX_blogs_url\";\nCREATE INDEX \"IX_sites_url\" ON \"sites\" (\"url\");\n";
+        assert_eq!(copy.last(), expected);
+        if table == "sites" {
+            source.migrate(&copy.migrations()).unwrap();
+            assert_eq!(names(&source.lock(), "SELECT name FROM sites ORDER BY id"), ["One", "Two"]);
+        }
+    }
+
+    let reason = refusal(typed::Db::add_migration(&folder.0, "kind"));
+    assert_eq!(reason, "a new required column has no value that fits every row: give the rows of `blogs` a value for `kind` with `.default_value(\"blogs.kind\", \"<sql>\")`.", "a number that no variant has would not be read");
+    typed::Db::add_migration(&folder.0, NewMigration::new("kind").default_value("blogs.kind", "1").default_value("blogs.slug", "lower(title)")).unwrap();
+    let source = empty();
+    source.migrate(&folder.migrations()[..1]).unwrap();
+    source.lock().execute_batch("INSERT INTO blogs (title, url) VALUES ('One', 'a')").unwrap();
+    source.migrate(&folder.migrations()).unwrap();
+    assert_eq!(names(&source.lock(), "SELECT kind || slug FROM blogs"), ["1one"]);
+
+    let folder = Folder::new();
+    titled::Db::add_migration(&folder.0, "create").unwrap();
+    let reason = refusal(numbered::Db::add_migration(&folder.0, "number"));
+    assert!(reason.contains("`blogs.title` changes from TEXT to INTEGER"), "{reason}");
+    for (migration, message) in [
+        (NewMigration::new("a").rename("blogs.name", "title"), "the migrations make no table or column `blogs.name`"),
+        (NewMigration::new("a").rename("blogs.title", "names"), "the model has no column `blogs.names`"),
+        (NewMigration::new("a").rename("blogs", "sites"), "the model has no table `sites`"),
+        (NewMigration::new("a").default_value("blogs.title", "''"), "it is no column that is added or that becomes required"),
+    ] {
+        let reason = refusal(titled::Db::add_migration(&folder.0, migration));
+        assert!(reason.contains(message), "{reason}");
+    }
+}
+
+/// SQL written by hand counts like SQL that was generated, and what an entity cannot say is no change.
+#[test]
+fn migrations_by_hand_are_understood() {
+    let by_hand = "\u{feff}create table Blogs (ID integer primary key, title varchar(50) not null, url text, created text default (datetime('now')) , unique (url));\n\
+        create index IX_blogs_url on blogs(url); -- a comment\n\
+        CREATE INDEX lower_title ON blogs (lower(title)); CREATE INDEX nocase ON blogs (title COLLATE NOCASE);\n\
+        CREATE VIEW titles AS SELECT title FROM blogs; CREATE VIEW long_titles AS SELECT title FROM titles WHERE length(title) > 9;\n\
+        CREATE TABLE log (text TEXT); CREATE TRIGGER keep AFTER DELETE ON blogs BEGIN INSERT INTO log VALUES (old.title); END;\n\
+        CREATE TRIGGER of_log AFTER INSERT ON log BEGIN UPDATE blogs SET url = url; END;\n\
+        CREATE VIRTUAL TABLE search USING fts5(title);";
+    #[derive(Entity)]
+    #[entity(table = "blogs")]
+    #[allow(dead_code)]
+    struct Blog {
+        id: i64,
+        title: String,
+        #[entity(index)]
+        url: Option<String>,
+        created: Option<String>,
+    }
+    #[derive(DbContext)]
+    #[db_context(exclude_from_migrations("log"))]
+    #[allow(dead_code)]
+    struct Db {
+        blog: Table<Blog, Shared>,
+    }
+    let folder = Folder::new();
+    folder.write("1_by_hand", by_hand);
+    Db::add_migration(&folder.0, "simpler").unwrap();
+    let script = folder.last();
+    // The rebuild keeps the default, the indexes, the views and the triggers.
+    for part in ["-- \"Blogs\" is created anew, to drop a unique constraint.", "\"created\" TEXT DEFAULT (datetime('now'))", "CREATE INDEX lower_title", "CREATE INDEX nocase", "DROP VIEW \"titles\";\nDROP VIEW \"long_titles\";\nDROP TRIGGER \"of_log\";", "CREATE TRIGGER keep", "CREATE TRIGGER of_log"] {
+        assert!(script.contains(part), "{part}\n{script}");
+    }
+    assert!(!script.contains("DROP TRIGGER \"keep\"") && !script.contains("search"), "{script}");
+    let source = empty();
+    source.migrate(&folder.migrations()[..1]).unwrap();
+    source.lock().execute_batch("INSERT INTO blogs (title) VALUES ('A long title')").unwrap();
+    source.migrate(&folder.migrations()).unwrap();
+    let connection = source.lock();
+    assert_eq!(names(&connection, "SELECT title FROM long_titles"), ["A long title"]);
+    connection.execute_batch("DELETE FROM blogs").unwrap();
+    assert_eq!(names(&connection, "SELECT text FROM log"), ["A long title"]);
+    drop(connection);
+    assert!(!Db::has_pending_model_changes(&folder.migrations()).unwrap());
+    assert_eq!(Db::excluded_from_migrations(), ["log"]);
+}
+
+/// A rebuild would lose what the model does not know of the table, so it is not written.
+#[test]
+fn a_rebuild_that_loses_a_constraint_is_refused() {
+    for (column, part) in [
+        ("url INTEGER CHECK (url <> 3)", "a `CHECK` constraint without a name"),
+        ("url INTEGER COLLATE NOCASE", "a `COLLATE`"),
+
+        ("url INTEGER REFERENCES blogs (id) ON UPDATE CASCADE", "an `ON UPDATE`"),
+    ] {
+        let folder = Folder::new();
+        folder.write("1_create", &format!("CREATE TABLE blogs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, {column}); CREATE INDEX IX_blogs_url ON blogs (url);"));
+        let reason = refusal(titled::Db::add_migration(&folder.0, NewMigration::new("change").allow_data_loss()));
+        assert!(reason.contains("SQLite needs `blogs` rebuilt") && reason.contains(part) && reason.contains("by hand"), "{reason}");
+    }
+    // An unnamed check that the model has too is no change, whatever quotes it has.
+    let folder = Folder::new();
+    folder.write("1_create", "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (LENGTH(\"name\")  > 1)); CREATE TABLE log (id INTEGER PRIMARY KEY CHECK (id > 0))");
+    #[derive(Entity)]
+    #[entity(table = "authors", check("CK_name", "length(name) > 1"))]
+    #[allow(dead_code)]
+    struct Author {
+        id: i64,
+        name: String,
+    }
+    #[derive(DbContext)]
+    #[db_context(exclude_from_migrations("log"))]
+    #[allow(dead_code)]
+    struct Authors {
+        author: Table<Author, Shared>,
+    }
+    assert!(!Authors::has_pending_model_changes(&folder.migrations()).unwrap());
+    // A column with such a name is none.
+    let folder = Folder::new();
+    folder.write("1_create", "CREATE TABLE blogs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, url INTEGER, \"check\" TEXT);");
+    titled::Db::add_migration(&folder.0, NewMigration::new("change").allow_data_loss()).unwrap();
+}
+
+#[test]
+fn defaults_checks_and_computed_columns_are_migrated() {
+    let folder = Folder::new();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    let source = empty();
+    source.migrate(&folder.migrations()).unwrap();
+    source.lock().execute_batch("INSERT INTO authors (name) VALUES ('Ann'); INSERT INTO blogs (title) VALUES ('One'); INSERT INTO posts (body, blog_id) VALUES ('text', 1)").unwrap();
+    // The defaults are the values of the rows that exist, so none has to be given.
+    fifth::Db::add_migration(&folder.0, "made").unwrap();
+    source.migrate(&folder.migrations()).unwrap();
+    assert_eq!(names(&source.lock(), "SELECT url || stars || rating || loud || (SELECT body || size FROM posts) FROM blogs"), ["none52.0One!text4"]);
+
+    #[derive(Entity)]
+    #[entity(table = "blogs")]
+    #[allow(dead_code)]
+    struct Blog {
+        id: i64,
+        title: String,
+        #[entity(default = 5)]
+        stars: i32,
+        #[entity(computed = "title || stars")]
+        label: String,
+    }
+    #[derive(DbContext)]
+    #[allow(dead_code)]
+    struct Db {
+        blog: Table<Blog, Shared>,
+    }
+    let folder = Folder::new();
+    folder.write("1_create", "CREATE TABLE blogs (id INTEGER PRIMARY KEY, title TEXT NOT NULL)");
+    Db::add_migration(&folder.0, "simple").unwrap();
+    assert_eq!(folder.last(), "ALTER TABLE \"blogs\" ADD \"stars\" INTEGER NOT NULL DEFAULT 5;\nALTER TABLE \"blogs\" ADD \"label\" TEXT NOT NULL AS (title || stars);\n");
+
+    // Values that a calculation replaces are lost.
+    let folder = Folder::new();
+    folder.write("1_create", "CREATE TABLE blogs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, stars INTEGER NOT NULL DEFAULT (5), label TEXT NOT NULL)");
+    let reason = refusal(Db::add_migration(&folder.0, "computed"));
+    assert_eq!(reason, "`blogs.label` becomes a computed column, which replaces its values. To delete them, use `.allow_data_loss()`.");
+}
+
+/// A key that a deleted row has had is not given again after a rebuild.
+#[test]
+fn a_rebuild_keeps_the_sequence_of_the_key() {
+    let folder = Folder::new();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    let source = empty();
+    source.migrate(&folder.migrations()).unwrap();
+    source.lock().execute_batch("INSERT INTO blogs (title) VALUES ('a'), ('b'), ('c'); INSERT INTO posts (body, blog_id) VALUES ('p', 1), ('q', 3); DELETE FROM blogs WHERE id = 3; DELETE FROM posts;").unwrap();
+    third::Db::add_migration(&folder.0, NewMigration::new("change").default_value("blogs.url", "''").default_value("blogs.owner_id", "1")).unwrap();
+    source.lock().execute_batch("INSERT INTO authors VALUES (1, 'Ann')").unwrap();
+    source.migrate(&folder.migrations()).unwrap();
+    let connection = source.lock();
+    connection.execute_batch("INSERT INTO blogs (title, url, owner_id) VALUES ('d', '', 1); INSERT INTO posts (blog_id) VALUES (1)").unwrap();
+    assert_eq!(names(&connection, "SELECT group_concat(id) FROM blogs UNION ALL SELECT CAST(id AS TEXT) FROM posts"), ["1,2,4", "3"], "also of a table without rows");
+}
+
+#[test]
+fn a_migration_that_fails_is_named() {
+    let error = first::Db::has_pending_model_changes(&[Migration::new("1_wrong", "CREATE TABL x (y)")]).unwrap_err();
+    assert!(matches!(&error, QueryError::Migration { id, .. } if id == "1_wrong"), "{error}");
+}
+
+model! {
+    loose { node: Node, }
+    #[entity(table = "nodes")]
+    pub struct Node { id: i64, name: Option<String>, #[entity(foreign_key = Node, on_delete = Cascade)] parent_id: Option<i64> }
+}
+
+model! {
+    strict { node: Node, }
+    #[entity(table = "nodes")]
+    pub struct Node { id: i64, name: String, #[entity(foreign_key = Node, on_delete = Cascade)] parent_id: Option<i64> }
+}
+
+/// The foreign key of the new table refers to the new table, and its rows are not deleted with the old one.
+#[test]
+fn a_table_that_refers_to_itself_is_rebuilt() {
+    let folder = Folder::new();
+    loose::Db::add_migration(&folder.0, "create").unwrap();
+    let source = empty();
+    source.migrate(&folder.migrations()).unwrap();
+    source.lock().execute_batch("INSERT INTO nodes (name, parent_id) VALUES ('root', NULL), (NULL, 1), ('leaf', 2)").unwrap();
+    let reason = refusal(strict::Db::add_migration(&folder.0, "strict"));
+    assert!(reason.starts_with("a column that is NULL in some rows becomes required: give the rows of `nodes` a value for `name`"), "{reason}");
+    strict::Db::add_migration(&folder.0, NewMigration::new("strict").default_value("nodes.name", "'node ' || id")).unwrap();
+    source.migrate(&folder.migrations()).unwrap();
+    let connection = source.lock();
+    assert_eq!(names(&connection, "SELECT name || ' ' || IFNULL(parent_id, 0) FROM nodes ORDER BY id"), ["root 0", "node 2 1", "leaf 2"]);
+    assert_eq!(names(&connection, "SELECT \"table\" FROM pragma_foreign_key_list('nodes')"), ["nodes"]);
+    connection.execute_batch("DELETE FROM nodes WHERE id = 1").unwrap();
+    assert!(names(&connection, "SELECT name FROM nodes").is_empty(), "the key still cascades");
+}

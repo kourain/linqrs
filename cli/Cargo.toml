@@ -1,0 +1,13 @@
+[package]
+name = "cargo-linqrs"
+version = "0.2.0"
+edition = "2024"
+authors = ["kourain <maiquyen16503@gmail.com>"]
+license = "MPL-2.0"
+description = "Generates migrations from the entities of a linqrs context, like `dotnet ef`"
+
+[[bin]]
+name = "cargo-linqrs"
+path = "src/main.rs"
+
+[dependencies]

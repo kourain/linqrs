@@ -1,7 +1,7 @@
 mod query_common;
 
 use linqrs::query;
-use linqrs::query::{Entity, Postgres, Value};
+use linqrs::query::{DbEnum, Entity, MySql, Postgres, Sqlite, Value};
 use query_common::{OrderLine, User};
 
 #[test]
@@ -70,6 +70,46 @@ fn contains_on_a_captured_collection_becomes_in() {
 }
 
 #[test]
+fn enums_are_numbers_or_names() {
+    #[derive(DbEnum)]
+    enum Status {
+        Open = 1,
+        Closed,
+    }
+
+    #[derive(DbEnum)]
+    #[db_enum(text)]
+    enum Color {
+        Red,
+        #[db_enum(name = "dark blue")]
+        Blue,
+    }
+
+    #[derive(Entity)]
+    #[entity(table = "tickets")]
+    struct Ticket {
+        id: i64,
+        status: Status,
+        color: Option<Color>,
+    }
+
+    let colors = [Color::Red, Color::Blue];
+    let tickets = query!(Ticket::query().where_(|t| t.status == Status::Closed && t.color != None && !(t.status > Status::Open)).select(|t| (t.id, t.color)));
+    let sql = tickets.to_sql(&Postgres);
+    assert_eq!(sql.sql, r#"SELECT "id", "color" FROM "tickets" WHERE "status" = $1 AND "color" IS NOT NULL AND NOT "status" > $2"#);
+    assert_eq!(sql.params, [Value::Int(2), Value::Int(1)]);
+    let sql = query!(Ticket::query().where_(|t| colors.contains(&t.color.unwrap_or(Color::Red))).select(|t| t.id)).to_sql(&Postgres);
+    assert_eq!(sql.sql, r#"SELECT "id" FROM "tickets" WHERE COALESCE("color", $1) IN ($2, $3)"#);
+    assert_eq!(sql.params, ["Red", "Red", "dark blue"].map(|name| Value::Text(name.into())));
+
+    // `as` converts one that is stored as a number, which is a 64-bit integer.
+    let codes = query!(Ticket::query().select(|t| (t.status as i64, t.status as i32, t.status as f64)));
+    assert_eq!(codes.to_sql(&Postgres).sql, r#"SELECT "status", CAST("status" AS INTEGER), CAST("status" AS DOUBLE PRECISION) FROM "tickets""#);
+    assert_eq!(codes.to_sql(&Sqlite).sql, r#"SELECT "status", "status", CAST("status" AS REAL) FROM "tickets""#);
+    assert_eq!(codes.to_sql(&MySql).sql, "SELECT `status`, `status`, CAST(`status` AS DOUBLE) FROM `tickets`");
+}
+
+#[test]
 fn string_functions() {
     let sql = query!(User::query().where_(|u| u.name.to_lowercase().contains("ann") && u.name.len() > 3)).to_sql(&Postgres);
     assert!(sql.sql.ends_with(r#"WHERE LOWER("name") LIKE $1 ESCAPE '\' AND LENGTH("name") > $2"#), "{}", sql.sql);
@@ -77,9 +117,66 @@ fn string_functions() {
 }
 
 #[test]
-fn column_patterns_use_concatenation() {
-    let sql = query!(User::query().where_(|u| u.name.starts_with(u.name.to_uppercase()))).to_sql(&Postgres);
-    assert!(sql.sql.ends_with(r#"WHERE "name" LIKE ((UPPER("name")) || '%')"#), "{}", sql.sql);
+fn a_column_to_start_or_end_with_is_no_pattern() {
+    let starts = query!(User::query().where_(|u| !u.name.starts_with(u.email.unwrap_or("x"))).select(|u| u.id));
+    let sql = starts.to_sql(&Postgres);
+    assert_eq!(sql.sql, r#"SELECT "id" FROM "users" WHERE NOT SUBSTR("name", 1, LENGTH(COALESCE("email", $1))) = COALESCE("email", $2)"#);
+    assert_eq!(sql.params, ["x", "x"].map(|text| Value::Text(text.into())));
+    assert_eq!(starts.to_sql(&MySql).sql, "SELECT `id` FROM `users` WHERE NOT SUBSTR(`name`, 1, CHAR_LENGTH(COALESCE(`email`, ?))) = COALESCE(`email`, ?)");
+
+    let ends = query!(User::query().where_(|u| u.name.ends_with(u.name.to_uppercase()) == (u.age > 1)).select(|u| u.id));
+    assert_eq!(
+        ends.to_sql(&Sqlite).sql,
+        r#"SELECT "id" FROM "users" WHERE (SUBSTR("name", LENGTH("name") - LENGTH(UPPER("name")) + 1) = UPPER("name")) = ("age" > ?)"#
+    );
+}
+
+#[test]
+fn plus_joins_texts() {
+    let title = String::from("Dr. ");
+    let query = query!(User::query().select(|u| (&title + u.name + "!", u.age + 1)));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT ? || "name" || ?, "age" + ? FROM "users""#);
+    assert_eq!(query.to_sql(&Postgres).sql, r#"SELECT $1 || "name" || $2, "age" + $3 FROM "users""#);
+    assert_eq!(query.to_sql(&Postgres).params, [Value::Text("Dr. ".into()), Value::Text("!".into()), Value::Int(1)]);
+    assert_eq!(query.to_sql(&MySql).sql, "SELECT CONCAT(CONCAT(?, `name`), ?), `age` + ? FROM `users`");
+
+    // One operator, whatever the parentheses say, and beside others.
+    let query = query!(User::query().where_(|u| u.name + (" " + u.name) == "a a" && !(u.name + "b").starts_with("b") && (u.name + "c").len() > 1).select(|u| u.id));
+    let condition = r#"SELECT "id" FROM "users" WHERE "name" || ? || "name" = ? AND NOT "name" || ? LIKE ? ESCAPE '\' AND LENGTH("name" || ?) > ?"#;
+    assert_eq!(query.to_sql(&Sqlite).sql, condition);
+    // An operand of its own kind is in parentheses.
+    let query = query!(User::query().select(|u| if u.age > 1 { u.name } else { "a" } + "b"));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT CASE WHEN "age" > ? THEN "name" ELSE ? END || ? FROM "users""#);
+}
+
+#[test]
+fn a_missing_text_is_empty_for_plus() {
+    let query = query!(User::query().select(|u| (u.email + Some("!"), Some(u.name) + u.email, Some(u.name) + None, u.name + u.email.unwrap_or("-"))));
+    assert_eq!(
+        query.to_sql(&Sqlite).sql,
+        r#"SELECT COALESCE("email", ?) || ?, "name" || COALESCE("email", ?), "name" || ?, "name" || COALESCE("email", ?) FROM "users""#
+    );
+    let text = |text: &str| Value::Text(text.into());
+    assert_eq!(query.to_sql(&Sqlite).params, [text(""), text("!"), text(""), text(""), text("-")]);
+    // So the result is there, and a comparison with it needs no check.
+    let query = query!(User::query().where_(|u| u.email + Some("!") != Some("a!")).select(|u| u.id));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT "id" FROM "users" WHERE COALESCE("email", ?) || ? <> ?"#);
+}
+
+#[test]
+fn contains_looks_for_the_text_as_it_is() {
+    // `LIKE` ignores the case of letters on SQLite, and Entity Framework does not use it for `Contains`.
+    let query = query!(User::query().where_(|u| u.name.contains("50%") && !u.name.contains("a")).select(|u| u.id));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT "id" FROM "users" WHERE INSTR("name", ?) > 0 AND NOT INSTR("name", ?) > 0"#);
+    assert_eq!(query.to_sql(&Sqlite).params, [Value::Text("50%".into()), Value::Text("a".into())]);
+    assert_eq!(query.to_sql(&Postgres).sql, r#"SELECT "id" FROM "users" WHERE "name" LIKE $1 ESCAPE '\' AND NOT "name" LIKE $2 ESCAPE '\'"#);
+    assert_eq!(query.to_sql(&Postgres).params[0], Value::Text(r"%50\%%".into()));
+
+    // The `%` of a column would be a wildcard in a pattern.
+    let query = query!(User::query().where_(|u| u.name.contains(u.email.unwrap_or("x"))).select(|u| u.id));
+    assert_eq!(query.to_sql(&Sqlite).sql, r#"SELECT "id" FROM "users" WHERE INSTR("name", COALESCE("email", ?)) > 0"#);
+    assert_eq!(query.to_sql(&Postgres).sql, r#"SELECT "id" FROM "users" WHERE STRPOS("name", COALESCE("email", $1)) > 0"#);
+    assert_eq!(query.to_sql(&MySql).sql, "SELECT `id` FROM `users` WHERE INSTR(`name`, COALESCE(`email`, ?)) > 0");
 }
 
 #[test]
