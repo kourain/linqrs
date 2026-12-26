@@ -161,7 +161,8 @@ mod shared {
     use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, find_table, plain};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
-    use crate::query::shared::{Scope, Sealed, row_of};
+    use crate::query::change::next_number;
+    use crate::query::shared::{SavepointStatement, Scope, Sealed, row_of};
     use crate::query::tracker::TransactionEnd;
     use crate::query::{Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, TableSchema, Value};
 
@@ -579,6 +580,54 @@ mod shared {
             let rolled_back = self.connection().lock().execute_batch("ROLLBACK");
             rolled_back.map_err(QueryError::database)?;
             self.finish(TransactionEnd::RolledBack);
+            Ok(())
+        }
+
+        /// Creates a savepoint, to which [`rollback_to_savepoint`](Self::rollback_to_savepoint) returns, like
+        /// `CreateSavepoint`. Another one with the same name hides it until that is released.
+        ///
+        /// ```ignore
+        /// transaction.create_savepoint("before_orders")?;
+        /// if import_orders(&db).is_err() {
+        ///     transaction.rollback_to_savepoint("before_orders")?;
+        /// }
+        /// transaction.commit()?;
+        /// ```
+        pub fn create_savepoint(&self, name: &str) -> Result<(), QueryError> {
+            let connection = self.connection().lock();
+            let number = next_number();
+            run(&connection, &SavepointStatement::Create.sql(number))?;
+            self.connection().tracker().create_savepoint(name, number);
+            Ok(())
+        }
+
+        /// Takes back what was written since the savepoint was created, like `RollbackToSavepoint`. The
+        /// savepoint stays, and those that were created after it are gone. The context knows the rows as it
+        /// did then, so `update` writes an entity again whose save was taken back. In Entity Framework it is
+        /// `Unchanged` and stays unsaved. Changes that wait for `save_changes` go on waiting.
+        ///
+        /// ```ignore
+        /// transaction.rollback_to_savepoint("before_orders")?;
+        /// ```
+        pub fn rollback_to_savepoint(&self, name: &str) -> Result<(), QueryError> {
+            let connection = self.connection().lock();
+            let number = self.savepoint(name)?;
+            run(&connection, &SavepointStatement::RollBack.sql(number))?;
+            self.connection().tracker().rollback_to_savepoint(number);
+            Ok(())
+        }
+
+        /// Forgets the savepoint and those that were created after it, like `ReleaseSavepoint`. What was
+        /// written since stays a part of the transaction.
+        ///
+        /// ```ignore
+        /// transaction.release_savepoint("before_orders")?;
+        /// ```
+        pub fn release_savepoint(&self, name: &str) -> Result<(), QueryError> {
+            let connection = self.connection().lock();
+            let number = self.savepoint(name)?;
+            run(&connection, &SavepointStatement::Release.sql(number))?;
+            self.connection().tracker().release_savepoint(number);
             Ok(())
         }
     }

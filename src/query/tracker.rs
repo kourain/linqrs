@@ -206,6 +206,27 @@ impl KnownRow {
     }
 }
 
+/// A transaction or a savepoint in it, to which a rollback returns.
+#[derive(Default)]
+struct Level {
+    /// What the program calls a savepoint, and its number in the database.
+    name: String,
+    number: u64,
+    /// What was known of each row before a save first wrote it since: `None` when it was not known, or was
+    /// forgotten since.
+    before: HashMap<RowId, Option<KnownRow>>,
+}
+
+/// What was known of the rows before the first of `levels`, of which each one is in the one before it.
+fn before_all(levels: Vec<Level>) -> HashMap<RowId, Option<KnownRow>> {
+    let mut levels = levels.into_iter().map(|level| level.before);
+    let mut first = levels.next().unwrap_or_default();
+    for (row, known) in levels.flatten() {
+        first.entry(row).or_insert(known);
+    }
+    first
+}
+
 /// How a transaction ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransactionEnd {
@@ -336,9 +357,8 @@ pub(crate) struct Tracker {
     /// The rows that the queue adds and whose key the database generates, by their temporary keys.
     /// Those that a save has written stay when an entity may still have the temporary key.
     added: HashMap<i64, AddedRow>,
-    /// While a transaction is open, what was known of each row before a save of the transaction
-    /// first wrote it, for a rollback: `None` when it was not known, or was forgotten since.
-    before: Option<HashMap<RowId, Option<KnownRow>>>,
+    /// The transaction that is open, and then its savepoints, the last one created last.
+    levels: Vec<Level>,
     /// The entities with others in their navigations.
     pub(crate) graphs: Graphs,
     /// The save that is running, if any: a cancelled one is dropped.
@@ -373,9 +393,7 @@ impl Tracker {
         self.rows.clear();
         self.added.clear();
         self.graphs = Graphs::default();
-        if let Some(before) = &mut self.before {
-            before.values_mut().for_each(|known| *known = None);
-        }
+        self.levels.iter_mut().flat_map(|level| level.before.values_mut()).for_each(|known| *known = None);
     }
 
     // Rows
@@ -384,9 +402,11 @@ impl Tracker {
     /// known before.
     fn record_write(&mut self, row: RowId, written: Option<KnownRow>) {
         let previous = self.rows.remove(&row);
-        if let Some(before) = &mut self.before {
-            let before = before.entry(row.clone()).or_insert(previous);
-            if let (Some(before), Some(written)) = (before, &written) {
+        if let Some(last) = self.levels.last_mut() {
+            last.before.entry(row.clone()).or_insert(previous);
+        }
+        for before in self.levels.iter_mut().filter_map(|level| level.before.get_mut(&row)?.as_mut()) {
+            if let Some(written) = &written {
                 before.add_versions_of(written);
             }
         }
@@ -1080,9 +1100,7 @@ impl Tracker {
             self.graphs.forget(&row);
             self.graphs.lose(&row);
             self.forget(&row);
-            if let Some(known) = self.before.as_mut().and_then(|before| before.get_mut(&row)) {
-                *known = None;
-            }
+            self.levels.iter_mut().filter_map(|level| level.before.get_mut(&row)).for_each(|known| *known = None);
         }
     }
 
@@ -1219,7 +1237,7 @@ impl Tracker {
             changes,
             returned: Vec::new(),
             keys: HashMap::new(),
-            in_transaction: self.before.is_some(),
+            in_transaction: !self.levels.is_empty(),
             _running: running,
         })
     }
@@ -1250,11 +1268,11 @@ impl Tracker {
         // The changes queued since the save started may have the temporary keys of its rows.
         let changes = std::mem::take(&mut self.changes);
         self.changes = changes.into_iter().map(|change| self.with_covered_keys(change)).collect();
-        self.graphs.finish_save(&save.changes, &self.changes, save.in_transaction);
+        self.graphs.finish_save(&save.changes, &self.changes, if save.in_transaction { self.levels.len().max(1) } else { 0 });
         // A transaction that was dropped while the save ran rolls back what the save wrote.
-        let rolled_back = save.in_transaction && self.before.is_none();
+        let rolled_back = save.in_transaction && self.levels.is_empty();
         if rolled_back {
-            self.graphs.end_transaction(false);
+            self.graphs.end_levels(1, false);
         }
         for change in &save.changes {
             let Some(row) = change.row() else {
@@ -1306,25 +1324,55 @@ impl Tracker {
     // Transactions
 
     pub(crate) fn begin_transaction(&mut self) {
-        self.before = Some(HashMap::new());
+        self.levels = vec![Level::default()];
     }
 
-    /// Records the end of the transaction. A rollback puts back what was known of the rows before
-    /// it, so that an entity it saved is written again by the next update. The changes still
-    /// pending may start from rows that were rolled back, so the next change of a row replaces
-    /// them.
-    pub(crate) fn end_transaction(&mut self, end: TransactionEnd) {
-        let Some(before) = self.before.take() else {
+    /// The number of the last savepoint that the program has named `name`. Names have no case, as in SQLite.
+    pub(crate) fn savepoint(&self, name: &str) -> Option<u64> {
+        self.levels.iter().skip(1).rev().find(|level| level.name.eq_ignore_ascii_case(name)).map(|level| level.number)
+    }
+
+    pub(crate) fn create_savepoint(&mut self, name: &str, number: u64) {
+        self.levels.push(Level { name: name.to_owned(), number, before: HashMap::new() });
+    }
+
+    /// Takes the savepoint with this number and those in it off the levels, with how many levels there were
+    /// before it.
+    fn take_savepoint(&mut self, number: u64) -> Option<(usize, Vec<Level>)> {
+        let position = self.levels.iter().skip(1).position(|level| level.number == number)? + 1;
+        Some((position, self.levels.split_off(position)))
+    }
+
+    /// Records that the database is as it was when the savepoint was created, which stays. What was known of the
+    /// rows then is known again, as after the rollback of a transaction.
+    pub(crate) fn rollback_to_savepoint(&mut self, number: u64) {
+        let Some((position, levels)) = self.take_savepoint(number) else {
             return;
         };
-        self.graphs.end_transaction(end == TransactionEnd::Committed);
-        if end == TransactionEnd::Committed {
+        let name = levels[0].name.clone();
+        self.graphs.end_levels(position + 1, false);
+        self.put_back(before_all(levels), true);
+        self.create_savepoint(&name, number);
+    }
+
+    /// Records that the savepoint and those in it are gone, while what was written since stays, as a part of the
+    /// level around it.
+    pub(crate) fn release_savepoint(&mut self, number: u64) {
+        let Some((position, levels)) = self.take_savepoint(number) else {
             return;
+        };
+        self.graphs.end_levels(position + 1, true);
+        let outer = &mut self.levels[position - 1].before;
+        for (row, known) in before_all(levels) {
+            outer.entry(row).or_insert(known);
         }
-        // A save that was cancelled while it committed is rolled back with the transaction.
-        self.end_commit(false);
+    }
+
+    /// Makes each row what was known `before`, unless that `is_certain` no more. The changes still pending may
+    /// start from rows that were rolled back, so the next change of a row replaces them.
+    fn put_back(&mut self, before: HashMap<RowId, Option<KnownRow>>, is_certain: bool) {
         for (row, known) in before {
-            let known = known.filter(|_| end == TransactionEnd::RolledBack);
+            let known = known.filter(|_| is_certain);
             self.graphs.reset(&row, known.as_ref().map(|known| &known.values), true);
             match known {
                 Some(known) => self.rows.insert(row, known),
@@ -1333,5 +1381,21 @@ impl Tracker {
         }
         self.failed = self.changes.len();
         self.refresh_pending();
+    }
+
+    /// Records the end of the transaction. A rollback puts back what was known of the rows before
+    /// it, so that an entity it saved is written again by the next update.
+    pub(crate) fn end_transaction(&mut self, end: TransactionEnd) {
+        if self.levels.is_empty() {
+            return;
+        }
+        let levels = std::mem::take(&mut self.levels);
+        self.graphs.end_levels(1, end == TransactionEnd::Committed);
+        if end == TransactionEnd::Committed {
+            return;
+        }
+        // A save that was cancelled while it committed is rolled back with the transaction.
+        self.end_commit(false);
+        self.put_back(before_all(levels), end == TransactionEnd::RolledBack);
     }
 }

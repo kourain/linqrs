@@ -42,9 +42,9 @@ pub(crate) struct Graphs {
     /// The rows that the context deleted or no longer tracks, and since when. The graphs of the program may
     /// still have their entities.
     gone: HashMap<RowId, u64>,
-    /// The numbers of the entities without a key that saves have added, each with whether that was in the
-    /// transaction that is open.
-    written: HashMap<u64, bool>,
+    /// The numbers of the entities without a key that saves have added, each with how many levels were open: `0`
+    /// without a transaction, `1` in one, and one more for each savepoint.
+    written: HashMap<u64, usize>,
     /// The tables of entities without the key that a save generated for them, by the row of the entity
     /// that `add` or `update` was given.
     unassigned: HashMap<Option<RowId>, Missing>,
@@ -498,7 +498,7 @@ impl Graphs {
     }
 
     /// Records that a save has written the changes `saved`, while those `queued` came later.
-    pub(crate) fn finish_save(&mut self, saved: &[Change], queued: &[Change], in_transaction: bool) {
+    pub(crate) fn finish_save(&mut self, saved: &[Change], queued: &[Change], levels: usize) {
         let in_use: HashSet<u64> = queued.iter().map(|change| change.lineage().holder).filter(|number| *number != 0).collect();
         self.holders.retain(|_, number| in_use.contains(number));
         self.held.clear();
@@ -512,7 +512,7 @@ impl Graphs {
         }
         for change in saved {
             let (Some(queued), Some(row)) = (change.queued_row(), change.row()) else {
-                self.written.insert(change.lineage().number, in_transaction);
+                self.written.insert(change.lineage().number, levels);
                 continue;
             };
             if change.is_delete() {
@@ -540,10 +540,11 @@ impl Graphs {
         }
     }
 
-    /// Records the end of a transaction, and whether the database kept what it wrote.
-    pub(crate) fn end_transaction(&mut self, kept: bool) {
-        self.written.retain(|_, in_transaction| kept || !*in_transaction);
-        self.written.values_mut().for_each(|in_transaction| *in_transaction = false);
+    /// Records the end of the level with this number and those in it, the transaction being the first, and
+    /// whether the database kept what was written since.
+    pub(crate) fn end_levels(&mut self, first: usize, kept: bool) {
+        self.written.retain(|_, level| kept || *level < first);
+        self.written.values_mut().for_each(|level| *level = (*level).min(first - 1));
     }
 
     /// What the program had of `entity`, which has the row `row`: the copy that it is most like, and the

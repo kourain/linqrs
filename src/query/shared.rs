@@ -3,13 +3,15 @@
 // Only the database drivers use the crate-private parts.
 #![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code, unused_imports))]
 
+#[cfg(feature = "db-sqlite-async")]
+use std::borrow::Cow;
 use std::fmt;
 #[cfg(feature = "db-sqlite-async")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::tracker::{Tracker, TransactionEnd};
-use super::{Added, Change, DataSource, EntityValues, Lookup, Queryable, RawSql, Scalar, Snapshot, SqlRow, SqlRows, Unordered, Updated, Value};
+use super::{Added, Change, DataSource, EntityValues, Lookup, QueryError, Queryable, RawSql, Scalar, Snapshot, SqlRow, SqlRows, Unordered, Updated, Value};
 
 mod sealed {
     pub trait Sealed {}
@@ -114,7 +116,7 @@ struct Inner<C: SharedDriver> {
     /// transactions and savepoints of async operations that were cancelled, since `Drop`
     /// cannot wait for the database.
     #[cfg(feature = "db-sqlite-async")]
-    deferred: Mutex<Vec<&'static str>>,
+    deferred: Mutex<Vec<Cow<'static, str>>>,
     /// Whether a transaction from `begin_transaction_async` may be open.
     #[cfg(feature = "db-sqlite-async")]
     transaction_open: AtomicBool,
@@ -161,13 +163,13 @@ impl<C: SharedDriver> SharedConnection<C> {
 
     /// Runs `statements` before the next use of the connection.
     #[cfg(feature = "db-sqlite-async")]
-    pub(crate) fn defer(&self, statements: &[&'static str]) {
-        lock(&self.inner.deferred).extend_from_slice(statements);
+    pub(crate) fn defer(&self, statements: impl IntoIterator<Item = Cow<'static, str>>) {
+        lock(&self.inner.deferred).extend(statements);
     }
 
     /// The statements waiting to run before the next use of the connection.
     #[cfg(feature = "db-sqlite-async")]
-    pub(crate) fn deferred(&self) -> Vec<&'static str> {
+    pub(crate) fn deferred(&self) -> Vec<Cow<'static, str>> {
         lock(&self.inner.deferred).clone()
     }
 
@@ -326,7 +328,7 @@ impl<C: SharedDriver> super::ChangeQueue for SharedConnection<C> {
 /// A transaction on a [`SharedConnection`], from `begin_transaction`. It covers every query
 /// and `save_changes` on the connection until `commit` or `rollback`. Dropping it without
 /// either rolls it back, and so does a `commit` that fails, as disposing an uncommitted
-/// `IDbContextTransaction` does.
+/// `IDbContextTransaction` does. A savepoint in it takes back only a part.
 #[must_use = "a transaction is rolled back when it is dropped without `commit`"]
 pub struct SharedTransaction<C: SharedDriver> {
     connection: SharedConnection<C>,
@@ -351,6 +353,12 @@ impl<C: SharedDriver> SharedTransaction<C> {
         &self.connection
     }
 
+    /// The number of the savepoint that `create_savepoint` has named `name`.
+    pub(crate) fn savepoint(&self, name: &str) -> Result<u64, QueryError> {
+        let number = self.connection.tracker().savepoint(name);
+        number.ok_or_else(|| QueryError::database(format!("no such savepoint: {name}")))
+    }
+
     /// Marks whether a commit is running. While it is, dropping the transaction leaves unknown
     /// what the database kept.
     #[cfg(feature = "db-sqlite-async")]
@@ -362,6 +370,25 @@ impl<C: SharedDriver> SharedTransaction<C> {
     pub(crate) fn finish(&mut self, end: TransactionEnd) {
         self.finished = true;
         self.connection.tracker().end_transaction(end);
+    }
+}
+
+/// The statements for the savepoint with this number. Its name in the database is one of its own, so that a
+/// statement which comes too late, after an operation was cancelled, is about no other one.
+pub(crate) enum SavepointStatement {
+    Create,
+    RollBack,
+    Release,
+}
+
+impl SavepointStatement {
+    pub(crate) fn sql(&self, number: u64) -> String {
+        let statement = match self {
+            SavepointStatement::Create => "SAVEPOINT",
+            SavepointStatement::RollBack => "ROLLBACK TO",
+            SavepointStatement::Release => "RELEASE",
+        };
+        format!("{statement} linqrs_savepoint_{number}")
     }
 }
 

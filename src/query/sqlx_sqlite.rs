@@ -151,7 +151,8 @@ mod shared {
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, find_table, plain};
-    use crate::query::shared::{Scope, Sealed, row_of};
+    use crate::query::change::next_number;
+    use crate::query::shared::{SavepointStatement, Scope, Sealed, row_of};
     use crate::query::sqlite_functions::in_transaction;
     use crate::query::tracker::TransactionEnd;
     use crate::query::{AsyncContext, AsyncDatabase, AsyncExecutor, AsyncStreamExecutor, Batch, EntityValues, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, TableSchema, Value};
@@ -195,7 +196,7 @@ mod shared {
 
         fn abandon_transaction(shared: &SharedConnection<Self>) {
             // `Drop` cannot wait for the database: the next use of the connection rolls back.
-            shared.defer(&["ROLLBACK"]);
+            shared.defer(["ROLLBACK".into()]);
             shared.set_transaction_open(false);
         }
 
@@ -210,6 +211,11 @@ mod shared {
 
     async fn run(connection: &mut SqliteConnection, sql: &'static str) -> Result<(), QueryError> {
         sqlx::query(sql).execute(connection).await.map(drop).map_err(QueryError::database)
+    }
+
+    /// The same for a statement with a number in it.
+    async fn run_text(connection: &mut SqliteConnection, sql: String) -> Result<(), QueryError> {
+        sqlx::query(AssertSqlSafe(sql)).execute(connection).await.map(drop).map_err(QueryError::database)
     }
 
     /// Commits the group of statements of `scope` when `result` is `Ok`, and undoes it when it is
@@ -249,7 +255,36 @@ mod shared {
     impl Drop for Cleanup<'_> {
         fn drop(&mut self) {
             if !self.statements.is_empty() {
-                self.connection.defer(self.statements);
+                self.connection.defer(self.statements.iter().map(|statement| (*statement).into()));
+            }
+        }
+    }
+
+    /// The statement for a savepoint that ends an operation whose future is dropped before: it runs on the next
+    /// use of the connection.
+    struct Undo<'a> {
+        connection: &'a SharedConnection<SqliteConnection>,
+        number: u64,
+        statement: Option<SavepointStatement>,
+    }
+
+    impl Undo<'_> {
+        /// Records that `statement` has run, or will before anything else.
+        fn record(&self, statement: Option<SavepointStatement>) {
+            let mut tracker = self.connection.tracker();
+            match statement {
+                Some(SavepointStatement::RollBack) => tracker.rollback_to_savepoint(self.number),
+                Some(SavepointStatement::Release) => tracker.release_savepoint(self.number),
+                Some(SavepointStatement::Create) | None => {}
+            }
+        }
+    }
+
+    impl Drop for Undo<'_> {
+        fn drop(&mut self) {
+            if let Some(statement) = self.statement.take() {
+                self.connection.defer([statement.sql(self.number).into()]);
+                self.record(Some(statement));
             }
         }
     }
@@ -295,22 +330,29 @@ mod shared {
         /// sqlx::raw_sql("CREATE TABLE users (id INTEGER PRIMARY KEY)").execute(&mut *conn.lock().await?).await?;
         /// ```
         pub async fn lock(&self) -> Result<MappedMutexGuard<'_, SqliteConnection>, QueryError> {
-            let mut cell = self.cell().lock().await;
-            let deferred = self.deferred();
-            if !deferred.is_empty() {
-                for statement in &deferred {
-                    // What a cancelled operation started may have ended already, and then
-                    // there is nothing to undo: the error is expected.
-                    let _ = run(&mut cell, statement).await;
-                }
-                self.ran_deferred(deferred.len());
-            }
+            let mut cell = self.lock_cell().await;
             if self.tracker().is_committing() {
                 // A save was cancelled while it committed. When it fails now, its changes wait
                 // for the next save, which returns the error.
                 let _ = self.commit_save(&mut cell, true).await;
             }
             Ok(MutexGuard::map(cell, |cell| &mut **cell))
+        }
+
+        /// Locks the connection, once what cancelled operations have started is undone, but without an end for
+        /// a save that was cancelled while it committed.
+        async fn lock_cell(&self) -> MutexGuard<'_, SqliteCell> {
+            let mut cell = self.cell().lock().await;
+            let deferred = self.deferred();
+            if !deferred.is_empty() {
+                for statement in &deferred {
+                    // What a cancelled operation started may have ended already, and then
+                    // there is nothing to undo: the error is expected.
+                    let _ = run_text(&mut cell, statement.clone().into_owned()).await;
+                }
+                self.ran_deferred(deferred.len());
+            }
+            cell
         }
 
         /// Commits the save the tracker holds as committing, and records the outcome. When the
@@ -755,6 +797,74 @@ mod shared {
         /// ```
         pub async fn rollback_async(mut self) -> Result<(), QueryError> {
             self.end("ROLLBACK", TransactionEnd::RolledBack).await
+        }
+
+        /// Creates a savepoint, to which [`rollback_to_savepoint_async`](Self::rollback_to_savepoint_async)
+        /// returns, like `CreateSavepointAsync`. Another one with the same name hides it until that is
+        /// released. Cancelled, it creates none.
+        ///
+        /// ```ignore
+        /// transaction.create_savepoint_async("before_orders").await?;
+        /// if import_orders(&db).await.is_err() {
+        ///     transaction.rollback_to_savepoint_async("before_orders").await?;
+        /// }
+        /// transaction.commit_async().await?;
+        /// ```
+        pub async fn create_savepoint_async(&self, name: &str) -> Result<(), QueryError> {
+            let shared = self.connection();
+            let mut connection = shared.lock().await?;
+            let number = next_number();
+            let mut undo = Undo { connection: shared, number, statement: Some(SavepointStatement::Release) };
+            let created = run_text(&mut connection, SavepointStatement::Create.sql(number)).await;
+            undo.statement = None;
+            created?;
+            shared.tracker().create_savepoint(name, number);
+            Ok(())
+        }
+
+        /// Takes back what was written since the savepoint was created, like `RollbackToSavepointAsync`. The
+        /// savepoint stays, and those that were created after it are gone. The context knows the rows as it
+        /// did then, so `update` writes an entity again whose save was taken back. In Entity Framework it is
+        /// `Unchanged` and stays unsaved. Changes that wait for `save_changes_async` go on waiting.
+        ///
+        /// Cancelled while it waits for another operation on the connection, it does nothing. Cancelled later,
+        /// it is done on the next use of the connection.
+        ///
+        /// ```ignore
+        /// transaction.rollback_to_savepoint_async("before_orders").await?;
+        /// ```
+        pub async fn rollback_to_savepoint_async(&self, name: &str) -> Result<(), QueryError> {
+            let shared = self.connection();
+            let mut connection = shared.lock_cell().await;
+            let number = self.savepoint(name)?;
+            // Whether a cancelled save was committed no longer matters: it began after the savepoint.
+            shared.tracker().end_commit(false);
+            self.end_savepoint(&mut connection, number, SavepointStatement::RollBack).await
+        }
+
+        /// Forgets the savepoint and those that were created after it, like `ReleaseSavepointAsync`. What was
+        /// written since stays a part of the transaction. Cancelled, it is like
+        /// [`rollback_to_savepoint_async`](Self::rollback_to_savepoint_async).
+        ///
+        /// ```ignore
+        /// transaction.release_savepoint_async("before_orders").await?;
+        /// ```
+        pub async fn release_savepoint_async(&self, name: &str) -> Result<(), QueryError> {
+            let mut connection = self.connection().lock().await?;
+            let number = self.savepoint(name)?;
+            self.end_savepoint(&mut connection, number, SavepointStatement::Release).await
+        }
+
+        /// Runs `statement` for a savepoint, and records it. Once it may have run, it cannot be cancelled any
+        /// more: then it runs again on the next use of the connection, where a second time does nothing.
+        async fn end_savepoint(&self, connection: &mut SqliteConnection, number: u64, statement: SavepointStatement) -> Result<(), QueryError> {
+            let sql = statement.sql(number);
+            let mut undo = Undo { connection: self.connection(), number, statement: Some(statement) };
+            let ended = run_text(connection, sql).await;
+            let statement = undo.statement.take();
+            ended?;
+            undo.record(statement);
+            Ok(())
         }
 
         /// Runs `COMMIT` or `ROLLBACK`. Only success ends the transaction: otherwise dropping

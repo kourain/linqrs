@@ -308,6 +308,7 @@ The database generates a key that is a single integer, when it is `0`. `[Key]` i
 | --- | --- | --- |
 | `using var tx = db.Database.BeginTransaction()` | `let tx = db.begin_transaction()`, `db.begin_transaction_async()` | It covers all tables of the context. |
 | `tx.Commit()`, `tx.Rollback()` | `tx.commit()`, `tx.rollback()`, `commit_async()`, `rollback_async()` | A transaction that is dropped without a commit is rolled back, as a disposed one is. |
+| `tx.CreateSavepoint("a")`, `tx.RollbackToSavepoint("a")`, `tx.ReleaseSavepoint("a")` | `tx.create_savepoint("a")`, `tx.rollback_to_savepoint("a")`, `tx.release_savepoint("a")`, `_async` | After the rollback, `update` writes an entity again whose save was taken back. Entity Framework takes it for saved. |
 | `BeginTransaction(deferred: true)` of `SqliteConnection` | `db.source().begin_deferred_transaction()` | It takes the write lock only when it first writes. |
 | `CancellationToken` | Drop the future, for example with a timeout | What the operation had begun is rolled back on the next use of the connection. Its changes stay queued. |
 | Several queries in a transaction, to read one state of the database | `db.source().batch((db.user.count(), db.order.count()))`, `batch_async` | One call for a tuple of up to eight queries, or a `Vec`. It adds consistency, not speed: SQLite runs inside your program, so there are no round trips to save. |
@@ -436,5 +437,4 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
 | Owned and complex types, table inheritance, shadow properties | Fields of the entity itself. |
-| `CreateSavepoint()` in a transaction | `save_changes` has a savepoint of its own. For others, use `execute_sql`. |
 | Compiled queries, interceptors, retries on failure | Nothing yet. |
