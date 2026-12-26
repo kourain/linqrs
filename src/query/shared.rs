@@ -74,21 +74,22 @@ impl Scope {
 
     pub(crate) const SAVE: Scope = Scope {
         begin: "SAVEPOINT linqrs_save_changes",
-        commit: "RELEASE linqrs_save_changes",
-        rollback: &["ROLLBACK TO linqrs_save_changes", "RELEASE linqrs_save_changes"],
+        commit: "RELEASE SAVEPOINT linqrs_save_changes",
+        rollback: &["ROLLBACK TO linqrs_save_changes", "RELEASE SAVEPOINT linqrs_save_changes"],
     };
 
     pub(crate) const BATCH: Scope = Scope {
         begin: "SAVEPOINT linqrs_batch",
-        commit: "RELEASE linqrs_batch",
-        rollback: &["ROLLBACK TO linqrs_batch", "RELEASE linqrs_batch"],
+        commit: "RELEASE SAVEPOINT linqrs_batch",
+        rollback: &["ROLLBACK TO linqrs_batch", "RELEASE SAVEPOINT linqrs_batch"],
     };
 
     /// A change of the schema inside a transaction of the caller.
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async", feature = "db-postgres"))]
     pub(crate) const SCHEMA: Scope = Scope {
         begin: "SAVEPOINT linqrs_schema",
-        commit: "RELEASE linqrs_schema",
-        rollback: &["ROLLBACK TO linqrs_schema", "RELEASE linqrs_schema"],
+        commit: "RELEASE SAVEPOINT linqrs_schema",
+        rollback: &["ROLLBACK TO linqrs_schema", "RELEASE SAVEPOINT linqrs_schema"],
     };
 }
 
@@ -458,7 +459,7 @@ impl SavepointStatement {
         let statement = match self {
             SavepointStatement::Create => "SAVEPOINT",
             SavepointStatement::RollBack => "ROLLBACK TO",
-            SavepointStatement::Release => "RELEASE",
+            SavepointStatement::Release => "RELEASE SAVEPOINT",
         };
         format!("{statement} linqrs_savepoint_{number}")
     }

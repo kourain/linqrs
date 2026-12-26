@@ -25,6 +25,8 @@ db-sqlite = ["sql", "dep:rusqlite"]
 db-sqlite-async = ["_async", "sqlx/sqlite", "dep:rusqlite"]
 # Runs queries on PostgreSQL through `sqlx`, async on the Tokio runtime and blocking.
 db-postgres = ["_async", "sqlx/postgres"]
+# Runs queries on MySQL through `sqlx`, async on the Tokio runtime and blocking.
+db-mysql = ["_async", "sqlx/mysql"]
 # What every driver on `sqlx` needs. Not for use on its own.
 _async = ["sql", "dep:sqlx", "dep:tokio", "dep:futures-core", "dep:async-stream"]
 # Date and time columns of the crate time, stored as text in the formats of Entity Framework on SQLite.

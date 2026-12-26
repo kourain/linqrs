@@ -1,4 +1,5 @@
-use super::{DateMath, DatePart, NumberType, StoreType, ValueKind};
+use super::stored_times::{DAY, date_time_text, parse_date_time, parse_interval};
+use super::{DateMath, DatePart, DurationUnit, NumberType, StoreType, Value, ValueKind};
 
 /// SQL syntax that differs between databases.
 pub trait Dialect {
@@ -120,8 +121,8 @@ pub trait Dialect {
     }
 
     /// The SQL expression that calculates with dates, times and durations, or `None` when this crate does not
-    /// calculate with them on the database: a query that does then panics when it becomes SQL. That is so for
-    /// MySQL. On SQLite, it is a function that this crate defines on the connection. `of` tells what the date or time
+    /// calculate with them on the database: a query that does then panics when it becomes SQL.
+    /// On SQLite, it is a function that this crate defines on the connection. `of` tells what the date or time
     /// is: a [`StoreType::Date`], [`Time`](StoreType::Time), [`DateTime`](StoreType::DateTime) or
     /// [`Instant`](StoreType::Instant), or a [`Duration`](StoreType::Duration) where there is only one.
     ///
@@ -130,7 +131,7 @@ pub trait Dialect {
     ///
     /// assert_eq!(Sqlite.date_math(DateMath::After, &["a", "b"], StoreType::DateTime).unwrap(), "linqrs_date_add(a, b)");
     /// assert_eq!(Postgres.date_math(DateMath::After, &["a", "b"], StoreType::DateTime).unwrap(), "(a + b)");
-    /// assert_eq!(MySql.date_math(DateMath::After, &["a", "b"], StoreType::DateTime), None);
+    /// assert_eq!(MySql.date_math(DateMath::After, &["a", "b"], StoreType::DateTime).unwrap(), "DATE_ADD(a, INTERVAL b MICROSECOND)");
     /// ```
     fn date_math(&self, math: DateMath, operands: &[&str], of: StoreType) -> Option<String> {
         let _ = (math, operands, of);
@@ -175,6 +176,107 @@ pub trait Dialect {
         format!("SUBSTR({text}, {start}, {length})")
     }
 
+    /// The parameter for `value`, which goes with a column or expression that holds `of`. MySQL does not know what a
+    /// parameter is, and reads durations and times with an offset from other texts than SQLite.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, StoreType, Value};
+    ///
+    /// let day = Value::Text("1.02:00:00".into());
+    /// assert_eq!(MySql.parameter(day, StoreType::Duration), Value::Text("26:00:00".into()));
+    /// ```
+    fn parameter(&self, value: Value, of: StoreType) -> Value {
+        let _ = of;
+        value
+    }
+
+    /// The SQL of a parameter with a value that holds `of`, where nothing beside it tells its type: between two others, or
+    /// where the type of the whole expression depends on it.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, StoreType};
+    ///
+    /// assert_eq!(MySql.typed_placeholder("?", StoreType::Decimal), "CAST(? AS DECIMAL(65, 30))");
+    /// assert_eq!(Postgres.typed_placeholder("$1", StoreType::Decimal), "$1");
+    /// ```
+    fn typed_placeholder(&self, placeholder: &str, of: StoreType) -> String {
+        let _ = of;
+        placeholder.to_owned()
+    }
+
+    /// The SQL of `value` where the database takes two parameters with the same value for different ones, in `GROUP BY` and
+    /// in what repeats it. `None` where it does not matter or where a parameter has a number.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Sqlite, Value};
+    ///
+    /// assert_eq!(MySql.literal(&Value::Int(5)), Some("5".into()));
+    /// assert_eq!(Sqlite.literal(&Value::Int(5)), None);
+    /// ```
+    fn literal(&self, value: &Value) -> Option<String> {
+        let _ = value;
+        None
+    }
+
+    /// The number of microseconds in `operand`, a column with a duration, for a database that calculates with such numbers.
+    /// The functions of [`date_math`](Self::date_math) then take and return them.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres};
+    ///
+    /// assert_eq!(Postgres.microseconds("a"), None);
+    /// ```
+    fn microseconds(&self, operand: &str) -> Option<String> {
+        let _ = operand;
+        None
+    }
+
+    /// The value for a column with a duration from a number of [`microseconds`](Self::microseconds).
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql};
+    ///
+    /// assert_eq!(MySql.duration("a"), "SEC_TO_TIME((a) * 0.000001)");
+    /// ```
+    fn duration(&self, microseconds: &str) -> String {
+        microseconds.to_owned()
+    }
+
+    /// The operator that divides two integers and cuts the fraction off.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres};
+    ///
+    /// assert_eq!((Postgres.integer_division(), MySql.integer_division()), ("/", "DIV"));
+    /// ```
+    fn integer_division(&self) -> &'static str {
+        "/"
+    }
+
+    /// Whether a subquery of an `UPDATE` or `DELETE` can read the table that the statement changes, and one in `IN` can have
+    /// a `LIMIT`. Where it cannot, the rows are read in a subquery of the subquery first.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres};
+    ///
+    /// assert!(Postgres.reads_changed_table());
+    /// assert!(!MySql.reads_changed_table());
+    /// ```
+    fn reads_changed_table(&self) -> bool {
+        true
+    }
+
+    /// What stands after the name of the table in an `INSERT` of a row that is all defaults.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres};
+    ///
+    /// assert_eq!((Postgres.default_values(), MySql.default_values()), ("DEFAULT VALUES", "() VALUES ()"));
+    /// ```
+    fn default_values(&self) -> &'static str {
+        "DEFAULT VALUES"
+    }
+
     /// The function that counts the characters of a string.
     ///
     /// ```no_run
@@ -214,8 +316,8 @@ pub trait Dialect {
 
     /// Whether an `UPDATE` reads all that it needs before it changes the first row, as the SQL
     /// standard says. On SQLite, a subquery in `SET` that reads the same table sees the rows that the
-    /// statement has already changed, so `execute_update` reads the values first, with
-    /// `UPDATE ... FROM`.
+    /// statement has already changed, and MySQL reads a column that it has set before in the same row. So
+    /// `execute_update` reads the values first there, in a subquery beside the table.
     ///
     /// ```no_run
     /// use linqrs::query::{Dialect, Postgres, Sqlite};
@@ -258,6 +360,10 @@ pub trait Dialect {
             (None, None) => String::new(),
         }
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A part of a date or time in standard SQL.
@@ -501,6 +607,111 @@ impl Dialect for MySql {
             DatePart::Date => call("DATE"),
             DatePart::Time => call("TIME"),
         }
+    }
+
+    fn sum(&self, argument: &str, of: StoreType) -> String {
+        match of {
+            StoreType::Int16 | StoreType::Int32 | StoreType::Int64 | StoreType::Duration => format!("CAST(SUM({argument}) AS SIGNED)"),
+            _ => format!("SUM({argument})"),
+        }
+    }
+
+    fn average(&self, argument: &str) -> String {
+        // The average of integers has only four digits after the point.
+        format!("AVG(CAST({argument} AS DOUBLE))")
+    }
+
+    fn date_math(&self, math: DateMath, operands: &[&str], of: StoreType) -> Option<String> {
+        let moved = |date: &str, sign: &str, by: &str| match of {
+            // Rust counts whole days.
+            StoreType::Date => format!("DATE_ADD({date}, INTERVAL {sign}(({by}) DIV {DAY}) DAY)"),
+            StoreType::Time => format!("TIME(DATE_ADD(TIMESTAMP('2000-01-01', {date}), INTERVAL {sign}(({by}) MOD {DAY}) MICROSECOND))"),
+            _ if sign.is_empty() => format!("DATE_ADD({date}, INTERVAL {by} MICROSECOND)"),
+            _ => format!("DATE_SUB({date}, INTERVAL {by} MICROSECOND)"),
+        };
+        let units = |unit: DurationUnit| unit.ticks() / 10;
+        Some(match (math, operands) {
+            (DateMath::After, [date, by]) => moved(date, "", by),
+            (DateMath::Before, [date, by]) => moved(date, "-", by),
+            (DateMath::Between, [end, start]) => match of {
+                StoreType::Date => format!("(DATEDIFF({end}, {start}) * {DAY})"),
+                StoreType::Time => format!("TIMESTAMPDIFF(MICROSECOND, TIMESTAMP('2000-01-01', {start}), TIMESTAMP('2000-01-01', {end}))"),
+                _ => format!("TIMESTAMPDIFF(MICROSECOND, {start}, {end})"),
+            },
+            (DateMath::AddMonths, [date, months]) => format!("DATE_ADD({date}, INTERVAL {months} MONTH)"),
+            (DateMath::AddDurations, [left, right]) => format!("({left} + {right})"),
+            (DateMath::SubtractDurations, [left, right]) => format!("({left} - {right})"),
+            (DateMath::Of(unit), [number]) => format!("(({number}) * {})", units(unit)),
+            (DateMath::Whole(unit), [duration]) => format!("(({duration}) DIV {})", units(unit)),
+            (DateMath::Seconds, [duration]) => format!("CAST(({duration}) * 0.000001 AS DOUBLE)"),
+            _ => return None,
+        })
+    }
+
+    fn parameter(&self, value: Value, of: StoreType) -> Value {
+        let Value::Text(text) = &value else {
+            return value;
+        };
+        let text = match of {
+            StoreType::Duration => parse_interval(text).map(|length| {
+                let (sign, length) = (if length < 0 { "-" } else { "" }, length.unsigned_abs());
+                let (seconds, fraction) = (length / 1_000_000, length % 1_000_000);
+                let fraction = if fraction == 0 { String::new() } else { format!(".{fraction:06}") };
+                format!("{sign}{:02}:{:02}:{:02}{fraction}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+            }),
+            StoreType::Instant => parse_date_time(text).map(|(time, offset)| date_time_text(time - offset.unwrap_or(0))),
+            _ => None,
+        };
+        text.map_or(value, Value::Text)
+    }
+
+    fn typed_placeholder(&self, placeholder: &str, of: StoreType) -> String {
+        let name = match of {
+            StoreType::Decimal => "DECIMAL(65, 30)",
+            StoreType::Date => "DATE",
+            // MySQL takes the parameter of such a cast for a date and time.
+            StoreType::Time | StoreType::Duration => return format!("CAST(CAST({placeholder} AS CHAR) AS TIME(6))"),
+            StoreType::DateTime | StoreType::Instant => "DATETIME(6)",
+            _ => return placeholder.to_owned(),
+        };
+        format!("CAST({placeholder} AS {name})")
+    }
+
+    fn literal(&self, value: &Value) -> Option<String> {
+        Some(match value {
+            Value::Null => "NULL".to_owned(),
+            Value::Bool(flag) => i32::from(*flag).to_string(),
+            Value::Int(number) => number.to_string(),
+            Value::Float(number) => format!("{number:e}"),
+            // Whatever is in it, this is no other SQL.
+            Value::Text(text) if text.is_empty() => "''".to_owned(),
+            Value::Text(text) => format!("CONVERT(0x{} USING utf8mb4)", hex(text.as_bytes())),
+            Value::Blob(bytes) => format!("x'{}'", hex(bytes)),
+        })
+    }
+
+    fn microseconds(&self, operand: &str) -> Option<String> {
+        Some(format!("TIMESTAMPDIFF(MICROSECOND, '2000-01-01', TIMESTAMP('2000-01-01', {operand}))"))
+    }
+
+    fn duration(&self, microseconds: &str) -> String {
+        format!("SEC_TO_TIME(({microseconds}) * 0.000001)")
+    }
+
+    fn integer_division(&self) -> &'static str {
+        "DIV"
+    }
+
+    fn reads_changed_table(&self) -> bool {
+        false
+    }
+
+    fn reads_before_update(&self) -> bool {
+        false
+    }
+
+    fn default_values(&self) -> &'static str {
+        "() VALUES ()"
     }
 
     fn length_function(&self) -> &'static str {

@@ -2,7 +2,7 @@
 
 `linqrs` gives Rust the data layer that an ASP.NET Core developer knows: a `DbContext` with its tables, LINQ queries, change tracking, `SaveChanges`, `Include` and migrations. It follows Entity Framework Core 10, and every operation that reaches the database has a blocking and an async form. This page sets each part of Entity Framework beside its Rust form, and says where the two differ and why.
 
-Queries run on SQLite and [PostgreSQL](../README.md#postgresql). For MySQL, the crate writes the SQL and you run it. The [README](../README.md#running-queries) explains each feature at length, and [LINQ on iterators](linq_iterator.md) covers LINQ on lists in memory.
+Queries run on SQLite, [PostgreSQL](../README.md#postgresql) and [MySQL](../README.md#mysql). The [README](../README.md#running-queries) explains each feature at length, and [LINQ on iterators](linq_iterator.md) covers LINQ on lists in memory.
 
 | Part | What it covers |
 | --- | --- |
@@ -30,6 +30,7 @@ No Cargo feature is on by default. Choose the blocking driver, the async one or 
 linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite-async"] }    # async, with sqlx and Tokio
 # linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite"] }        # blocking, with rusqlite
 # linqrs = { path = "../linqrs", features = ["dbctx", "db-postgres"] }      # PostgreSQL, async and blocking
+# linqrs = { path = "../linqrs", features = ["dbctx", "db-mysql"] }         # MySQL, async and blocking
 ```
 
 ```rust
@@ -387,7 +388,7 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `db.Database.Migrate()` | `db.migrate(MIGRATIONS)`, `db.migrate_async(MIGRATIONS)` | A migration is SQL, in a file or in the program. |
 | `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list` and `has-pending-model-changes`. |
 | `dotnet ef database update` | `cargo linqrs database update` | Only to the last migration: there is no `Down`, so add another migration to take one back. |
-| `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For PostgreSQL, comments in the migrations are the snapshot. |
+| `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For PostgreSQL and MySQL, comments in the migrations are the snapshot. |
 | A renamed property | `--rename blogs.title=name` | Entity Framework guesses that it is a rename. Here you say so, since a wrong guess puts the values into another column. |
 | A migration that loses data has a warning | It needs `--allow-data-loss` | So that no table is dropped by accident. |
 | `ExcludeFromMigrations()` | `#[db_context(exclude_from_migrations("audit"))]` | On the context. |
@@ -417,7 +418,7 @@ Each migration runs in a transaction of its own. The names of keys, indexes and 
 
 ## Column types
 
-Values are stored as Entity Framework stores them, on SQLite as text where it has no type, and on PostgreSQL with [the types of Npgsql](../README.md#postgresql), so an ASP.NET Core application and a Rust one can use the same database.
+Values are stored as Entity Framework stores them, on SQLite as text where it has no type, and on PostgreSQL and MySQL with the types of [Npgsql](../README.md#postgresql) and [Pomelo](../README.md#mysql), so an ASP.NET Core application and a Rust one can use the same database.
 
 | .NET | Rust | Difference and reason |
 | --- | --- | --- |
@@ -458,7 +459,7 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 
 | Entity Framework | Instead |
 | --- | --- |
-| Queries on MySQL and other databases | `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
+| Queries on SQL Server and other databases | `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Dialect` and `Executor` or `AsyncExecutor`. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |

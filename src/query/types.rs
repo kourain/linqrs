@@ -65,7 +65,11 @@ mod time_types {
             return parse_date_time(text).map(PlainDateTime::assume_utc);
         }
         let (date, time) = text.split_once([' ', 'T'])?;
-        let (time, offset) = time.split_at(time.find(['+', '-'])?);
+        // One without an offset is in UTC, as from Entity Framework 10 on.
+        let Some(place) = time.find(['+', '-']) else {
+            return parse_date_time(text).map(PlainDateTime::assume_utc);
+        };
+        let (time, offset) = time.split_at(place);
         Some(OffsetDateTime::new_in_offset(parse_date(date)?, parse_time(time)?, UtcOffset::parse(offset, &OFFSET).ok()?))
     }
 
@@ -212,6 +216,10 @@ mod time_types {
         const SQL_ZERO: Option<&'static str> = Some("'00:00:00'");
 
         fn from_value(value: Value) -> Result<Self, Value> {
+            // What a database calculates that has no type for more than 838 hours.
+            if let Value::Int(microseconds) = value {
+                return Ok(Duration::microseconds(microseconds));
+            }
             parsed(value, parse_duration)
         }
     }

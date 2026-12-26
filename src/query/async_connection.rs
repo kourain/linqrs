@@ -39,6 +39,13 @@ pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>>
     /// of SQLite may never have begun.
     const ENDS_WHEN_DROPPED: bool;
 
+    /// What begins another transaction when `error` has ended the one of the caller, so that what is written after it is
+    /// rolled back with it, and [`COMMIT`](Self::COMMIT) fails.
+    fn restart(error: &QueryError) -> Option<&'static str> {
+        let _ = error;
+        None
+    }
+
     /// Commits a transaction of the caller.
     const COMMIT: &'static str = "COMMIT";
 
@@ -53,6 +60,11 @@ pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>>
 
     /// Runs a statement and returns the number of rows it changed.
     fn execute_query(&mut self, query: SqlQuery) -> impl Future<Output = Result<u64, QueryError>> + Send;
+
+    /// Runs a change without `RETURNING`, and returns the number of rows and the last key that it generated.
+    fn execute_insert(&mut self, query: SqlQuery) -> impl Future<Output = Result<(u64, i64), QueryError>> + Send {
+        async { self.execute_query(query).await.map(|rows| (rows, 0)) }
+    }
 
     fn stream_rows(&mut self, query: SqlQuery) -> impl futures_core::Stream<Item = Result<Vec<Value>, QueryError>> + Send;
 
@@ -339,6 +351,17 @@ impl<C: AsyncDriver> SharedConnection<C> {
         self.begin(C::BEGIN_DEFERRED).await
     }
 
+    /// Sees to it that nothing is written outside of a transaction which an error has ended.
+    fn guard<T>(&self, result: Result<T, QueryError>) -> Result<T, QueryError> {
+        if let Err(error) = &result
+            && self.is_transaction_open()
+            && let Some(begin) = C::restart(error)
+        {
+            self.defer([begin.into()]);
+        }
+        result
+    }
+
     async fn begin(&self, begin: &'static str) -> Result<SharedTransaction<C>, QueryError> {
         let mut connection = self.lock().await?;
         if connection.has_transaction(self.is_transaction_open()).await? {
@@ -414,7 +437,30 @@ impl<C: AsyncDriver> SharedConnection<C> {
                 }
             };
             let query = Running::command(&running, &query).clone();
-            let result = if returns {
+            let result = if returns && !C::dialect().supports_returning() {
+                match Running::end(running, connection.execute_insert(query).await) {
+                    Ok((0, _)) => Ok(0),
+                    Ok((count, key)) => {
+                        let mut row: Vec<Value> = change.known_number(key).into_iter().collect();
+                        let made = match change.select_made(C::dialect(), key) {
+                            Some(query) => match self.interceptors().start(&query) {
+                                Ok(running) => {
+                                    let query = Running::command(&running, &query).clone();
+                                    Running::end(running, connection.fetch_rows(query).await).map(|mut rows| rows.pop().unwrap_or_default())
+                                }
+                                Err(error) => Err(error),
+                            },
+                            None => Ok(Vec::new()),
+                        };
+                        made.and_then(|made| {
+                            row.extend(made);
+                            save.record(position, row)?;
+                            Ok(rows(count))
+                        })
+                    }
+                    Err(error) => Err(error),
+                }
+            } else if returns {
                 Running::end(running, connection.fetch_rows(query).await).and_then(|mut rows| {
                     let count = rows.len();
                     if count > 0 {
@@ -438,7 +484,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
             }
         }
         if let Some((error, conflict)) = failure {
-            let failed = end_scope(connection, scope, Err(error)).await;
+            let failed = self.guard(end_scope(connection, scope, Err(error)).await);
             cleanup.disarm();
             self.tracker().fail_save(save, conflict);
             return failed;
@@ -477,7 +523,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
         let cleanup = Cleanup::new(self, scope.rollback);
         connection.run(scope.begin.into()).await?;
         let results = fetch_each(self.interceptors(), &mut *connection, queries).await;
-        let results = end_scope(&mut *connection, scope, results).await;
+        let results = self.guard(end_scope(&mut *connection, scope, results).await);
         cleanup.disarm();
         drop(connection);
         let results = results?;
@@ -619,14 +665,14 @@ impl<C: AsyncDriver> AsyncExecutor for &SharedConnection<C> {
         let running = self.interceptors().start(&query)?;
         let query = Running::command(&running, &query).clone();
         let rows = self.lock().await?.fetch_rows(query).await;
-        Running::end(running, rows)
+        Running::end(running, self.guard(rows))
     }
 
     async fn execute_non_query(self, query: SqlQuery) -> Result<u64, QueryError> {
         let running = self.interceptors().start(&query)?;
         let query = Running::command(&running, &query).clone();
         let changed = self.lock().await?.execute_query(query).await;
-        Running::end(running, changed)
+        Running::end(running, self.guard(changed))
     }
 
     async fn create_tables(self, tables: Vec<TableSchema>) -> Result<bool, QueryError> {

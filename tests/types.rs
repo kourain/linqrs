@@ -930,8 +930,14 @@ fn calculations_in_the_sql_of_each_database() {
         query.to_sql(&Postgres).sql,
         r#"SELECT (CAST("days" AS DOUBLE PRECISION) * INTERVAL '3600000000 microseconds'), CAST(TRUNC(EXTRACT(EPOCH FROM ("planned" + "planned")) * 1000000 / 86400000000) AS BIGINT) FROM "tasks" WHERE ("started" + CAST($1 AS INTERVAL)) > $2 AND (CAST($3 AS TIMESTAMP) - "started") > "planned""#
     );
-    let message = std::panic::catch_unwind(|| query.to_sql(&MySql)).unwrap_err();
-    assert!(message.downcast_ref::<String>().map(String::as_str).or(message.downcast_ref::<&str>().copied()).unwrap().contains("only translated to SQL for SQLite"));
+    // A duration is a number of microseconds there, unless it is a column.
+    let sql = query.to_sql(&MySql);
+    assert_eq!(
+        sql.sql,
+        "SELECT ((`days`) * 3600000000), (((TIMESTAMPDIFF(MICROSECOND, '2000-01-01', TIMESTAMP('2000-01-01', `planned`)) + TIMESTAMPDIFF(MICROSECOND, '2000-01-01', TIMESTAMP('2000-01-01', `planned`)))) DIV 86400000000) FROM `tasks` \
+         WHERE DATE_ADD(`started`, INTERVAL ? MICROSECOND) > ? AND TIMESTAMPDIFF(MICROSECOND, `started`, CAST(? AS DATETIME(6))) > TIMESTAMPDIFF(MICROSECOND, '2000-01-01', TIMESTAMP('2000-01-01', `planned`))"
+    );
+    assert_eq!(sql.params[0], Value::Int(604_800_000_000));
 }
 
 /// The type of a literal comes from the column beside it, on either side.
@@ -964,7 +970,9 @@ fn offsets_are_read_in_every_form_and_written_in_one() {
         assert_eq!(read(written), Ok(moment), "{written}");
     }
     assert_eq!(read("2024-03-01 12:34:00-02:00").unwrap().offset(), offset!(-2), "the offset is kept, not only the moment");
-    for wrong in ["2024-03-01 12:34:00", "2024-03-01+02:00", "2024-03-01 12:34:00+2", "2024-02-30 12:34:00+02:00", "24-03-01 12:34:00+02:00"] {
+    // One without an offset is in UTC, as in Entity Framework 10.
+    assert_eq!(read("2024-03-01 10:34:00"), Ok(moment));
+    for wrong in ["2024-03-01", "2024-03-01+02:00", "2024-03-01 12:34:00+2", "2024-02-30 12:34:00+02:00", "24-03-01 12:34:00+02:00"] {
         assert_eq!(read(wrong), Err(Value::Text(wrong.into())));
     }
     // An offset of less than an hour has its sign too, and one with seconds, which .NET does not

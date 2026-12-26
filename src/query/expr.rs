@@ -454,7 +454,7 @@ pub enum DateMath {
 
 /// Why a query with a [`DateMath`] is no SQL for a database.
 #[cfg_attr(not(any(feature = "sql", feature = "sea-query")), allow(dead_code))]
-pub(crate) const NO_DATE_MATH: &str = "calculating with a date or time column is only translated to SQL for SQLite and PostgreSQL: calculate with the value it is compared with";
+pub(crate) const NO_DATE_MATH: &str = "calculating with a date or time column is not translated for this database: calculate with the value it is compared with";
 
 /// A unit of a duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -713,6 +713,7 @@ impl<T> Column<T> {
     pub fn set(self, value: Expr<T>) -> Assignment {
         Assignment {
             column: self.name,
+            store: self.store,
             value: value.into_node(),
         }
     }
@@ -804,10 +805,17 @@ impl<T> IntoExpr for Expr<T> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assignment {
     column: &'static str,
+    store: StoreType,
     value: Node,
 }
 
 impl Assignment {
+    /// What the column holds.
+    #[cfg(feature = "sql")]
+    pub(crate) fn store(&self) -> StoreType {
+        self.store
+    }
+
     /// The column that is set.
     ///
     /// ```no_run

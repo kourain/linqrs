@@ -241,8 +241,6 @@ pub enum StoreType {
     /// Only [`SQL_TYPE`](FromValue::SQL_TYPE) tells.
     #[default]
     Unknown,
-    /// The type that `#[entity(sql_type = "...")]` gives, whatever the database is.
-    Given,
     Bool,
     Int16,
     Int32,
@@ -262,6 +260,10 @@ pub enum StoreType {
     Uuid,
     Decimal,
 }
+
+/// What a column holds, and whether its SQL type is given, as `#[entity(sql_type = "...")]` does, whatever the database is.
+#[doc(hidden)]
+pub type ColumnStore = (StoreType, bool);
 
 /// The default of a column: a value, or SQL that calculates it.
 #[doc(hidden)]

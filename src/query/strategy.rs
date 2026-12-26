@@ -135,6 +135,11 @@ fn is_transient_on_server(error: &(dyn Error + 'static)) -> bool {
         Some(sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut) => return true,
         Some(sqlx::Error::Database(failure)) => {
             const CODES: [&str; 13] = ["40001", "40P01", "53000", "53100", "53200", "53300", "53400", "55006", "55P03", "57P03", "57P05", "58000", "58030"];
+            #[cfg(feature = "db-mysql")]
+            if let Some(failure) = failure.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+                // Too many connections, a lost one, a lock that was waited for too long, a deadlock and a server that stops.
+                return matches!(failure.number(), 1040 | 1042 | 1043 | 1053 | 1129 | 1158..=1161 | 1203 | 1205 | 1213 | 1226 | 4031);
+            }
             return failure.code().is_some_and(|code| code.len() == 5 && (code.starts_with("08") || CODES.contains(&&*code)));
         }
         _ => {}

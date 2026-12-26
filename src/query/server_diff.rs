@@ -387,8 +387,8 @@ struct Comparison<'a> {
     used: Vec<bool>,
     plan: Plan,
     script: Script,
-    /// The foreign keys that go before their columns change and come back after it: the table and the name.
-    suspended: Vec<(&'a str, &'a str)>,
+    /// Tables and columns, or all with no name, whose foreign keys go before a change and come back after it.
+    suspended: Vec<(String, String)>,
 }
 
 /// What takes `old` to the model, whose tables are `definitions`, without those that are `excluded`.
@@ -508,6 +508,11 @@ impl<'a> Comparison<'a> {
         // A calculation cannot stay when a column changes that it may read.
         let is_changed = |before: &Column| before.computed.is_none() && find_in(&model.columns, &before.name).is_none_or(|column| !same_type(&before.sql_type, &column.sql_type) || column.computed.is_some());
         let recalculates = old.columns.iter().any(is_changed);
+        let is_rekeyed = old.key.len() != model.key.len() || !old.key.iter().zip(&model.key).all(|(one, other)| same(one, other));
+        // MySQL only counts in a column that is a key at every moment.
+        let counts_later = is_rekeyed && database == Database::MySql;
+        let mut key_parts = Vec::new();
+        let mut counted = Vec::new();
 
         let mut computed_adds = Vec::new();
         for (position, column) in model.columns.iter().enumerate() {
@@ -515,6 +520,10 @@ impl<'a> Comparison<'a> {
             let quoted = database.quote(&column.name);
             let Some(before) = find_in(&old.columns, &column.name) else {
                 self.plan.changes.push(format!("add column `{full_name}`"));
+                if column.is_generated && counts_later {
+                    key_parts.push(format!("ADD {}", database.column(column)));
+                    continue;
+                }
                 let add = |column: &Column| format!("ALTER TABLE {table} ADD {}", database.column(column));
                 if column.computed.is_some() {
                     computed_adds.push(add(column));
@@ -544,7 +553,11 @@ impl<'a> Comparison<'a> {
             };
 
             if before.computed.is_some() || column.computed.is_some() {
-                let is_same = before.computed.as_ref().map(|(sql, _)| sql) == column.computed.as_ref().map(|(sql, _)| sql) && same_type(&before.sql_type, &column.sql_type) && before.is_required == column.is_required;
+                let is_alike = match (&before.computed, &column.computed) {
+                    (Some((sql, is_stored)), Some((new_sql, new_is_stored))) => sql == new_sql && (is_stored == new_is_stored || database == Database::Postgres),
+                    _ => false,
+                };
+                let is_same = is_alike && same_type(&before.sql_type, &column.sql_type) && before.is_required == column.is_required;
                 if !is_same {
                     let (change, reason) = match (&before.computed, &column.computed) {
                         (None, _) => ("make", "a computed column"),
@@ -558,7 +571,7 @@ impl<'a> Comparison<'a> {
                 }
                 match (&before.computed, &column.computed) {
                     // What is computed gives the values.
-                    (Some(_), None) => self.script.alter.extend(database.keep_computed(name, column)),
+                    (Some((_, is_stored)), None) => self.script.alter.extend(database.keep_computed(name, column, *is_stored)),
                     _ if is_same && !recalculates => {}
                     _ => {
                         self.script.drop_others.push(format!("ALTER TABLE {table} DROP COLUMN {quoted}"));
@@ -578,7 +591,7 @@ impl<'a> Comparison<'a> {
                 if !widens(&from, &to) && !self.wishes.allow_data_loss {
                     self.plan.problems.push(Problem::Conversion { table: name.clone(), column: column.name.clone(), from, to });
                 }
-                self.suspended.push((name, &column.name));
+                self.suspended.push((name.clone(), column.name.clone()));
             }
             if before.default != column.default {
                 is_altered = true;
@@ -603,14 +616,29 @@ impl<'a> Comparison<'a> {
                     }
                 }
             }
+            let mut before = before.clone();
+            let mut column = column.clone();
+            if counts_later && before.is_generated {
+                let uncounted = Column { is_generated: false, ..before.clone() };
+                self.script.drop_others.extend(database.alter_column(name, &before, &uncounted));
+                before = uncounted;
+            }
+            if counts_later && column.is_generated {
+                let uncounted = Column { is_generated: false, ..column.clone() };
+                counted.extend(database.alter_column(name, &uncounted, &column));
+                column = uncounted;
+            }
+            if is_altered && database == Database::MySql {
+                self.suspended.push((name.clone(), column.name.clone()));
+            }
             if let Some(update) = filled {
                 // The value is one of the new type.
                 let optional = Column { is_required: false, ..column.clone() };
-                self.script.alter.extend(database.alter_column(name, before, &optional));
+                self.script.alter.extend(database.alter_column(name, &before, &optional));
                 self.script.alter.push(update);
-                self.script.alter.extend(database.alter_column(name, &optional, column));
+                self.script.alter.extend(database.alter_column(name, &optional, &column));
             } else if is_altered {
-                self.script.alter.extend(database.alter_column(name, before, column));
+                self.script.alter.extend(database.alter_column(name, &before, &column));
             }
         }
         self.script.add.extend(computed_adds);
@@ -622,16 +650,28 @@ impl<'a> Comparison<'a> {
                 let is_alike = |name: &&String| find_in(&model.columns, name).is_some_and(|other| same_type(&other.sql_type, &column.sql_type));
                 self.plan.problems.push(Problem::DropColumn { table: name.clone(), column: column.name.clone(), added: added.iter().filter(is_alike).cloned().collect() });
             }
+            if counts_later && column.is_generated {
+                self.script.drop_others.extend(database.alter_column(name, column, &Column { is_generated: false, ..column.clone() }));
+            }
             let drop = format!("ALTER TABLE {table} DROP COLUMN {}", database.quote(&column.name));
             if column.computed.is_some() { self.script.drop_others.push(drop) } else { self.script.drop_columns.push(drop) }
         }
 
-        if old.key.len() != model.key.len() || !old.key.iter().zip(&model.key).all(|(one, other)| same(one, other)) {
+        if is_rekeyed {
             self.plan.changes.push(format!("change the primary key of `{name}` from ({}) to ({})", old.key.join(", "), model.key.join(", ")));
             self.script.drop_others.push(database.drop_key(name));
             // The key is there before the columns of the old one go, and after those of the new one come.
-            self.script.alter.push(database.add_key(name, &model.key));
-            self.suspended.push((name, ""));
+            let add = database.add_key(name, &model.key);
+            // A column that MySQL counts in comes in one statement with its key.
+            let add = if key_parts.is_empty() { add } else { add.replacen(" ADD ", &format!(" {}, ADD ", key_parts.join(", ")), 1) };
+            self.script.alter.push(add);
+            self.script.alter.extend(counted);
+            self.suspended.push((name.clone(), String::new()));
+        }
+        if database == Database::MySql {
+            // A foreign key needs an index, and keeps it from being dropped.
+            let gone = old.indexes.iter().filter(|index| !model.indexes.contains(index));
+            self.suspended.extend(gone.flat_map(|index| &index.columns).map(|(column, _)| (name.clone(), column.clone())));
         }
 
         self.compare_items(old, model, |table| &table.checks[..], |table, check| format!("ALTER TABLE {} ADD {}", database.quote(table), database.check(check)), Database::drop_check);
@@ -711,6 +751,8 @@ fn type_parts(sql_type: &str) -> (String, Vec<u64>) {
         "float4" => "real",
         "timestamp" => "timestamp without time zone",
         "timestamptz" => "timestamp with time zone",
+        "float" => "real",
+        "double" => "double precision",
         "time" => "time without time zone",
         other => other,
     };
@@ -737,10 +779,10 @@ fn widens(from: &str, to: &str) -> bool {
     match (from.as_str(), to.as_str()) {
         ("smallint", "integer" | "bigint" | "numeric" | "real" | "double precision") => is_free,
         ("integer", "bigint" | "numeric" | "double precision") | ("bigint", "numeric") | ("real", "double precision") => is_free,
-        ("date", "timestamp without time zone") => true,
+        ("date", "timestamp without time zone" | "datetime") => true,
         ("varchar" | "char", "varchar") => from_size.first().is_some_and(|from| to_size.first().is_none_or(|to| from <= to)) || is_free,
-        ("bytea", "text") => false,
-        (_, "text") => true,
+        ("bytea" | "longblob" | "varbinary" | "longtext", "text") | ("longblob" | "varbinary", "longtext") => false,
+        ("varbinary", "longblob") | (_, "text" | "longtext") => true,
         _ => false,
     }
 }
@@ -749,34 +791,60 @@ impl Database {
     fn rename_table(self, from: &str, to: &str) -> Vec<String> {
         let key = |table: &str| self.quote(&format!("PK_{table}"));
         let table = format!("ALTER TABLE {} RENAME TO {}", self.quote(from), self.quote(to));
+        if self == Database::MySql {
+            return vec![table];
+        }
         vec![table, format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", self.quote(to), key(from), key(to))]
     }
 
     /// The statement that only gives a check, an index or a foreign key another name, if there is one.
     fn rename(self, kind: &str, table: &str, from: &str, to: &str) -> Option<String> {
         let (from, to) = (self.quote(from), self.quote(to));
+        if self == Database::MySql {
+            return (kind == Indexed::KIND).then(|| format!("ALTER TABLE {} RENAME INDEX {from} TO {to}", self.quote(table)));
+        }
         Some(if kind == Indexed::KIND { format!("ALTER INDEX {from} RENAME TO {to}") } else { format!("ALTER TABLE {} RENAME CONSTRAINT {from} TO {to}", self.quote(table)) })
     }
 
     fn drop_foreign_key(self, table: &str, name: &str) -> String {
-        format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote(table), self.quote(name))
+        let kind = if self == Database::MySql { "FOREIGN KEY" } else { "CONSTRAINT" };
+        format!("ALTER TABLE {} DROP {kind} {}", self.quote(table), self.quote(name))
     }
 
     fn drop_check(self, table: &str, name: &str) -> String {
-        format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote(table), self.quote(name))
+        let kind = if self == Database::MySql { "CHECK" } else { "CONSTRAINT" };
+        format!("ALTER TABLE {} DROP {kind} {}", self.quote(table), self.quote(name))
     }
 
-    fn drop_index(self, _table: &str, name: &str) -> String {
-        format!("DROP INDEX {}", self.quote(name))
+    fn drop_index(self, table: &str, name: &str) -> String {
+        if self == Database::MySql { format!("DROP INDEX {} ON {}", self.quote(name), self.quote(table)) } else { format!("DROP INDEX {}", self.quote(name)) }
     }
 
     fn drop_key(self, table: &str) -> String {
+        if self == Database::MySql {
+            return format!("ALTER TABLE {} DROP PRIMARY KEY", self.quote(table));
+        }
         format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote(table), self.quote(&format!("PK_{table}")))
     }
 
     /// Makes a computed column a common one with the values that it has.
-    fn keep_computed(self, table: &str, column: &Column) -> Vec<String> {
+    fn keep_computed(self, table: &str, column: &Column, is_stored: bool) -> Vec<String> {
         let before = Column { default: None, ..column.clone() };
+        if self == Database::MySql {
+            let (table, new) = (self.quote(table), Column { name: format!("linqrs_new_{}", column.name), ..column.clone() });
+            if is_stored {
+                return vec![format!("ALTER TABLE {table} MODIFY COLUMN {}", self.column(column))];
+            }
+            // A column that is not stored has no values to keep.
+            let (name, new_name) = (self.quote(&column.name), self.quote(&new.name));
+            let copied = Column { is_required: false, default: None, ..new };
+            return vec![
+                format!("ALTER TABLE {table} ADD {}", self.column(&copied)),
+                format!("UPDATE {table} SET {new_name} = {name}"),
+                format!("ALTER TABLE {table} DROP COLUMN {name}"),
+                format!("ALTER TABLE {table} CHANGE COLUMN {new_name} {}", self.column(column)),
+            ];
+        }
         let drop = format!("ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION", self.quote(table), self.quote(&column.name));
         [drop].into_iter().chain(self.alter_column(table, &before, column)).collect()
     }
@@ -784,6 +852,9 @@ impl Database {
     /// The statements that change `old` into `new`, which has the same name.
     fn alter_column(self, table: &str, old: &Column, new: &Column) -> Vec<String> {
         let (table_name, name) = (self.quote(table), self.quote(&new.name));
+        if self == Database::MySql {
+            return if old == new { Vec::new() } else { vec![format!("ALTER TABLE {table_name} MODIFY COLUMN {}", self.column(new))] };
+        }
         let alter = |what: String| format!("ALTER TABLE {table_name} ALTER COLUMN {name} {what}");
         let mut statements = Vec::new();
         let is_retyped = !same_type(&old.sql_type, &new.sql_type);
@@ -858,6 +929,12 @@ mod tests {
             ("uuid", "text", true),
             ("date", "timestamp", true),
             ("timestamp", "timestamp with time zone", false),
+            ("int", "longtext", true),
+            ("longtext", "varchar(255)", false),
+            ("varchar(255)", "longtext", true),
+            ("longblob", "longtext", false),
+            ("float", "double", true),
+            ("datetime(6)", "datetime(3)", false),
         ] {
             assert_eq!(widens(from, to), expected, "{from} to {to}");
         }

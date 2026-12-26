@@ -41,7 +41,7 @@ pub trait Owned: Sized {
     const COLUMN_ZEROS: &'static [Option<&'static str>];
 
     #[doc(hidden)]
-    const COLUMN_STORES: &'static [super::StoreType];
+    const COLUMN_STORES: &'static [super::row::ColumnStore];
 
     /// The columns with their whole `names`. All can be `NULL` when it is in an `Option` or a variant.
     #[doc(hidden)]
@@ -309,7 +309,7 @@ pub struct Columns {
     pub names: &'static [&'static str],
     pub types: &'static [(&'static str, bool)],
     pub zeros: &'static [Option<&'static str>],
-    pub stores: &'static [super::StoreType],
+    pub stores: &'static [super::row::ColumnStore],
     /// Whether all of them can be `NULL`.
     pub optional: bool,
 }
@@ -412,8 +412,8 @@ pub const fn types<const COUNT: usize>(lists: &[Columns]) -> [(&'static str, boo
     all
 }
 
-pub const fn stores<const COUNT: usize>(lists: &[Columns]) -> [super::StoreType; COUNT] {
-    let mut all = [super::StoreType::Unknown; COUNT];
+pub const fn stores<const COUNT: usize>(lists: &[Columns]) -> [super::row::ColumnStore; COUNT] {
+    let mut all = [(super::StoreType::Unknown, false); COUNT];
     let (mut count, mut list) = (0, 0);
     while list < lists.len() {
         let mut index = 0;

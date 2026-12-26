@@ -240,7 +240,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             owned::names_of(&lists),
             owned::others_of(&lists, "types", quote!((&'static str, bool))),
             owned::others_of(&lists, "zeros", quote!(::core::option::Option<&'static str>)),
-            owned::others_of(&lists, "stores", quote!(::linqrs::query::StoreType)),
+            owned::others_of(&lists, "stores", quote!((::linqrs::query::StoreType, bool))),
         )
     };
     let owned_handles = owned_fields.iter().map(OwnedField::field);
@@ -333,7 +333,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
             const COLUMN_TYPES: &'static [(&'static str, bool)] = #types_constant;
             const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = #zeros_constant;
-            const COLUMN_STORES: &'static [::linqrs::query::StoreType] = #stores_constant;
+            const COLUMN_STORES: &'static [(::linqrs::query::StoreType, bool)] = #stores_constant;
             #constraint_constants
             #checks
             #tables_between

@@ -5,6 +5,7 @@ use super::navigation::Link;
 use super::queryable::{and, join_operand};
 use super::required::columns_of;
 use super::scope::Scopes;
+use super::stored_times::parse_interval;
 use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, StoreType, Translator, Value, ValueKind, semantics};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
@@ -26,7 +27,7 @@ pub(crate) fn delete<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
     let mut writer = Writer::about(dialect, table);
     writer.sql.push_str("DELETE FROM ");
     writer.identifier(table);
-    writer.rows_of(key, model);
+    writer.rows_of(table, key, model);
     writer.finish()
 }
 
@@ -40,16 +41,20 @@ pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
     writer.sql.push_str("UPDATE ");
     writer.identifier(table);
     writer.sql.push_str(" SET ");
-    if !dialect.reads_before_update() && assignments.iter().any(|assignment| assignment.value().reads(table)) {
+    // SQLite sees the rows that have changed, and MySQL the columns.
+    let reads_set = |(position, assignment): (usize, &Assignment)| assignments[..position].iter().any(|earlier| has_column(assignment.value(), earlier.column()));
+    let is_too_late = !dialect.reads_changed_table() && assignments.iter().enumerate().any(reads_set);
+    if !dialect.reads_before_update() && (is_too_late || assignments.iter().any(|assignment| assignment.value().reads(table))) {
+        writer.sql.truncate("UPDATE ".len());
         writer.values_first(table, key, model, &assignments);
         return writer.finish();
     }
     writer.list(&assignments, |writer, assignment| {
         writer.identifier(assignment.column());
         writer.sql.push_str(" = ");
-        writer.node(assignment.value());
+        writer.assigned(assignment);
     });
-    writer.rows_of(key, model);
+    writer.rows_of(table, key, model);
     writer.finish()
 }
 
@@ -258,6 +263,27 @@ fn type_of(node: &Node) -> StoreType {
     }
 }
 
+/// Whether `node` has the column `name` of the row itself.
+fn has_column(node: &Node, name: &str) -> bool {
+    matches!(node, Node::Column { name: other, .. } if *other == name) || node.children().into_iter().any(|child| has_column(child, name))
+}
+
+/// Whether a duration is as in a column, and not calculated.
+fn is_stored(node: &Node) -> bool {
+    match node {
+        Node::Column { .. } | Node::Value(_) => true,
+        Node::Outer(node) | Node::Aggregate(AggregateFunction::Min | AggregateFunction::Max, Some(node)) => is_stored(node),
+        Node::Subquery(query) => query.projection.as_ref().and_then(|nodes| nodes.first()).is_none_or(is_stored),
+        Node::Coalesce(left, right) => is_stored(left) && is_stored(right),
+        Node::Case { branches, otherwise } => is_stored(otherwise) && branches.iter().all(|(_, value)| is_stored(value)),
+        _ => false,
+    }
+}
+
+fn is_integer(store: StoreType) -> bool {
+    matches!(store, StoreType::Int16 | StoreType::Int32 | StoreType::Int64)
+}
+
 /// Whether a parameter is in `node`.
 fn has_value(node: &Node) -> bool {
     matches!(node, Node::Value(_) | Node::In { .. }) || node.children().into_iter().any(has_value)
@@ -344,6 +370,12 @@ struct Writer<'d, D: ?Sized> {
     /// The keys of `GROUP BY` or `DISTINCT` in the query that is written, and their SQL once it is there. An expression
     /// with a parameter is only the same as another one, for the database, when both have the same parameter.
     repeated: Vec<(Node, Option<String>)>,
+    /// Whether the values of such a key are written as literals, since a parameter has no number.
+    writes_literals: bool,
+    /// What the expression beside the next value holds, or the one around it.
+    beside: StoreType,
+    /// Whether that is all that tells what the next value is.
+    is_alone: bool,
 }
 
 impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
@@ -354,6 +386,9 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             params: Vec::new(),
             scopes: Scopes::default(),
             repeated: Vec::new(),
+            writes_literals: false,
+            beside: StoreType::Unknown,
+            is_alone: false,
         }
     }
 
@@ -402,9 +437,84 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     }
 
     fn param(&mut self, value: Value) {
+        if let Some(literal) = self.writes_literals.then(|| self.dialect.literal(&value)).flatten() {
+            self.sql.push_str(&literal);
+            return;
+        }
         self.params.push(value);
         let placeholder = self.dialect.placeholder(self.params.len());
         self.sql.push_str(&placeholder);
+    }
+
+    /// A value beside an expression that holds `of`, or in one if it `is_alone` there.
+    fn value(&mut self, value: &Value, of: StoreType, is_alone: bool) {
+        let value = self.dialect.parameter(value.clone(), of);
+        // A text beside a decimal would be compared as a floating-point number.
+        let is_typed = value != Value::Null && (is_alone || of == StoreType::Decimal);
+        let before = std::mem::take(&mut self.sql);
+        self.param(value);
+        let written = std::mem::replace(&mut self.sql, before);
+        self.sql.push_str(&if is_typed { self.dialect.typed_placeholder(&written, of) } else { written });
+    }
+
+    /// `node` beside an expression that holds `of`, or in one if it `is_alone` there.
+    fn beside(&mut self, of: StoreType, is_alone: bool, write: impl FnOnce(&mut Self)) {
+        let before = (std::mem::replace(&mut self.beside, of), std::mem::replace(&mut self.is_alone, is_alone));
+        write(self);
+        (self.beside, self.is_alone) = before;
+    }
+
+    /// The value of a column that is set.
+    fn assigned(&mut self, assignment: &Assignment) {
+        let value = assignment.value();
+        let of = type_of(value);
+        if of == StoreType::Duration && !is_stored(value) && self.dialect.microseconds("").is_some() {
+            let number = self.text(value);
+            self.sql.push_str(&self.dialect.duration(&number));
+        } else {
+            self.beside(assignment.store(), false, |writer| writer.node(value));
+        }
+    }
+
+    /// Whether these durations are compared or chosen from as numbers of microseconds.
+    fn counts(&self, durations: &[&Node]) -> bool {
+        let is_one = |node: &&Node| type_of(node) == StoreType::Duration;
+        self.dialect.microseconds("").is_some() && durations.iter().any(is_one) && !durations.iter().all(|node| is_stored(node))
+    }
+
+    /// A duration as a number of microseconds.
+    fn count(&mut self, node: &Node) {
+        match node {
+            Node::Value(Value::Text(text)) => match parse_interval(text) {
+                Some(length) => self.param(Value::Int(length)),
+                None => self.node(node),
+            },
+            Node::Coalesce(value, fallback) => {
+                self.sql.push_str("COALESCE(");
+                self.count(value);
+                self.sql.push_str(", ");
+                self.count(fallback);
+                self.sql.push(')');
+            }
+            Node::Case { branches, otherwise } => {
+                self.sql.push_str("CASE");
+                for (condition, value) in branches {
+                    self.sql.push_str(" WHEN ");
+                    self.node(condition);
+                    self.sql.push_str(" THEN ");
+                    self.count(value);
+                }
+                self.sql.push_str(" ELSE ");
+                self.count(otherwise);
+                self.sql.push_str(" END");
+            }
+            node if is_stored(node) && !matches!(node, Node::Value(_)) => {
+                let text = self.text(node);
+                let number = self.dialect.microseconds(&text).unwrap_or(text);
+                self.sql.push_str(&number);
+            }
+            node => self.child(node, ATOM, false),
+        }
     }
 
     fn list<T>(&mut self, items: &[T], mut write: impl FnMut(&mut Self, &T)) {
@@ -460,7 +570,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     fn rows(&mut self, state: &QueryModel, is_subquery: bool) {
         let around = self.scopes.enter(&state.source, is_subquery);
         // Where a parameter has a number, it can be used again.
-        let is_numbered = self.dialect.placeholder(1) != self.dialect.placeholder(2);
+        let is_numbered = self.dialect.placeholder(1) != self.dialect.placeholder(2) || self.dialect.literal(&Value::Null).is_some();
         let keys = match &state.projection {
             Some(nodes) if state.distinct && !state.ordering.is_empty() => &nodes[..],
             _ => &[],
@@ -613,19 +723,25 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         if model.ordering.is_empty() && !model.is_paged() {
             self.rows(model, is_subquery);
         } else {
-            self.sql.push_str("SELECT * FROM (");
-            self.rows(model, is_subquery);
-            self.sql.push(')');
-            self.new_name();
+            self.derived(model, is_subquery);
         }
+    }
+
+    /// All rows of `model` as a subquery of their own.
+    fn derived(&mut self, model: &QueryModel, is_subquery: bool) {
+        self.sql.push_str("SELECT * FROM (");
+        self.rows(model, is_subquery);
+        self.sql.push(')');
+        self.new_name();
     }
 
     /// The `WHERE` clause of an `UPDATE` or `DELETE` that changes the rows `model` selects:
     /// its own filter, or else `key IN (SELECT key ...)`, as Entity Framework does for a query
     /// with `Skip`, `Take` or `FromSql`.
-    fn rows_of(&mut self, key: &[&'static str], model: &QueryModel) {
+    fn rows_of(&mut self, table: &str, key: &[&'static str], model: &QueryModel) {
         let joined = model.with_joins();
-        if filters_only(&joined) {
+        let can_read = self.dialect.reads_changed_table() || !joined.filter.as_ref().is_some_and(|filter| filter.reads(table));
+        if filters_only(&joined) && can_read {
             self.filter(&joined);
             return;
         }
@@ -635,7 +751,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             self.filter(&model);
             return;
         }
-        assert!(!key.is_empty(), "execute_update and execute_delete need a key on a query with skip, take, distinct or from_sql");
+        assert!(!key.is_empty(), "execute_update and execute_delete need a key on a query with skip, take, distinct or from_sql, and on MySQL on one that reads the table in a subquery");
         let columns: Vec<Node> = key.iter().map(|name| Node::column(name)).collect();
         self.sql.push_str(" WHERE ");
         if key.len() > 1 {
@@ -648,40 +764,72 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         self.sql.push_str(" IN (");
         let mut rows = joined.into_owned();
         rows.projection = Some(columns);
-        self.select(&rows);
+        if self.dialect.reads_changed_table() {
+            self.select(&rows);
+        } else {
+            // MySQL reads the rows before it changes one, unless it merges the subquery into the statement. A limit prevents that.
+            rows.take = rows.take.or(Some(MOST_ROWS));
+            self.derived(&rows, false);
+        }
         self.sql.push(')');
     }
 
     /// The rest of an `UPDATE` after `SET`, whose values a query in `FROM` reads together with the key
     /// of their row. SQLite runs that query to its end before it changes the first row.
     fn values_first(&mut self, table: &'static str, key: &[&'static str], model: &QueryModel, assignments: &[Assignment]) {
-        // Every table without a key has this one.
+        // On SQLite, every table without a key has this one.
         let row_key = if key.is_empty() { &["rowid"] } else { key };
+        let is_beside = !self.dialect.reads_changed_table();
+        assert!(!key.is_empty() || !is_beside, "execute_update needs a key on MySQL for a value that depends on another one that is set, or that reads the table in a subquery");
         let values = self.scopes.alias();
         let column = |writer: &mut Self, index: usize| {
             writer.identifier(&values);
             writer.sql.push('.');
             writer.identifier(&format!("c{index}"));
         };
-        for (index, assignment) in assignments.iter().enumerate() {
-            self.sql.push_str(if index > 0 { ", " } else { "" });
-            self.identifier(assignment.column());
-            self.sql.push_str(" = ");
-            column(self, row_key.len() + index);
+        let set = |writer: &mut Self| {
+            writer.sql.push_str(" SET ");
+            writer.list(&assignments.iter().enumerate().collect::<Vec<_>>(), |writer, (index, assignment)| {
+                if is_beside {
+                    writer.identifier(table);
+                    writer.sql.push('.');
+                }
+                writer.identifier(assignment.column());
+                writer.sql.push_str(" = ");
+                column(writer, row_key.len() + index);
+            });
+        };
+        self.identifier(table);
+        if is_beside {
+            self.sql.push_str(", (SELECT ");
+        } else {
+            set(self);
+            self.sql.push_str(" FROM (SELECT ");
         }
-        self.sql.push_str(" FROM (SELECT ");
         let columns: Vec<Node> = row_key.iter().map(|name| Node::column(name)).collect();
-        for (index, node) in columns.iter().chain(assignments.iter().map(Assignment::value)).enumerate() {
-            self.sql.push_str(if index > 0 { ", " } else { "" });
+        for (index, node) in columns.iter().enumerate() {
             self.node(node);
             self.sql.push_str(" AS ");
             self.identifier(&format!("c{index}"));
+            self.sql.push_str(", ");
         }
+        self.list(&assignments.iter().enumerate().collect::<Vec<_>>(), |writer, (index, assignment)| {
+            writer.assigned(assignment);
+            writer.sql.push_str(" AS ");
+            writer.identifier(&format!("c{}", row_key.len() + index));
+        });
         self.sql.push_str(" FROM ");
         self.identifier(table);
-        self.rows_of(key, model);
+        self.rows_of(table, key, model);
+        if is_beside {
+            // Merged into the statement, the subquery could not read the table.
+            self.sql.push_str(&self.dialect.limit_offset(Some(MOST_ROWS), None));
+        }
         self.sql.push_str(") AS ");
         self.identifier(&values);
+        if is_beside {
+            set(self);
+        }
         for (index, name) in row_key.iter().enumerate() {
             self.sql.push_str(if index > 0 { " AND " } else { " WHERE " });
             self.identifier(table);
@@ -797,7 +945,9 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Some(sql) => sql,
             None => {
                 let before = std::mem::take(&mut self.sql);
+                let literals = std::mem::replace(&mut self.writes_literals, true);
                 self.write(node);
+                self.writes_literals = literals;
                 std::mem::replace(&mut self.sql, before)
             }
         };
@@ -806,6 +956,8 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     }
 
     fn write(&mut self, node: &Node) {
+        // Only the value itself is beside it, and not one in a node around it.
+        let (beside, is_alone) = (std::mem::take(&mut self.beside), std::mem::take(&mut self.is_alone));
         match node {
             Node::Column { table, name, .. } => {
                 self.qualifier(*table);
@@ -817,7 +969,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.node(node);
                 self.scopes.leave(subquery);
             }
-            Node::Value(value) => self.param(value.clone()),
+            Node::Value(value) => self.value(value, beside, is_alone),
             Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), operand, null) | Node::Binary(op @ (BinaryOp::Eq | BinaryOp::Ne), null, operand) if is_null(null) => {
                 self.child(operand, COMPARISON, true);
                 self.sql.push_str(if *op == BinaryOp::Eq { " IS NULL" } else { " IS NOT NULL" });
@@ -826,15 +978,22 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 let kind = if self.kind(left) == ValueKind::Plain { self.kind(right) } else { self.kind(left) };
                 self.typed_operator(kind, *op, left, right);
             }
+            Node::Binary(op, left, right) if binary_precedence(*op) == COMPARISON && self.counts(&[left, right]) => {
+                self.count(left);
+                self.sql.push_str(&format!(" {} ", operator(*op)));
+                self.count(right);
+            }
             Node::Binary(op, left, right) => {
                 let own = binary_precedence(*op);
                 let chains = matches!(op, BinaryOp::And | BinaryOp::Or);
-                self.child(left, own, own == COMPARISON);
+                let (left_type, right_type) = if chains { Default::default() } else { (type_of(left), type_of(right)) };
+                let divides = *op == BinaryOp::Div && is_integer(left_type) && is_integer(right_type);
+                self.beside(right_type, false, |writer| writer.child(left, own, own == COMPARISON));
                 self.sql.push(' ');
-                self.sql.push_str(operator(*op));
+                self.sql.push_str(if divides { self.dialect.integer_division() } else { operator(*op) });
                 self.sql.push(' ');
                 let same_chain = chains && matches!(&**right, Node::Binary(right_op, ..) if right_op == op);
-                self.child(right, own, !same_chain);
+                self.beside(left_type, false, |writer| writer.child(right, own, !same_chain));
             }
             Node::Not(operand) => {
                 self.sql.push_str("NOT ");
@@ -890,7 +1049,12 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                     _ => self.collated(target),
                 }
                 self.sql.push_str(" IN (");
-                self.list(values, |writer, value| writer.param(value.clone()));
+                let of = type_of(target);
+                if of == StoreType::Duration && self.counts(&[target]) {
+                    self.list(values, |writer, value| writer.count(&Node::Value(value.clone())));
+                } else {
+                    self.list(values, |writer, value| writer.value(value, of, false));
+                }
                 self.sql.push(')');
             }
             Node::Subquery(query) => {
@@ -920,7 +1084,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                     }
                 }
                 self.sql.push_str(" IN (");
-                self.rows(query, true);
+                if self.dialect.reads_changed_table() { self.rows(query, true) } else { self.operand(query, true) }
                 self.sql.push(')');
             }
             Node::Function(Function::Concat, texts) => {
@@ -942,7 +1106,23 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push_str(&self.dialect.date_part(*part, &operand, kind));
             }
             Node::Function(Function::DateMath(math, of), args) => {
-                let operands: Vec<String> = args.iter().map(|arg| self.text(arg)).collect();
+                let counts = self.dialect.microseconds("").is_some();
+                let is_duration = |position: usize| match math {
+                    DateMath::After | DateMath::Before => position == 1,
+                    DateMath::AddDurations | DateMath::SubtractDurations | DateMath::Whole(_) | DateMath::Seconds => true,
+                    DateMath::Between | DateMath::AddMonths | DateMath::Of(_) => false,
+                };
+                let operand = |(position, arg): (usize, &Node)| {
+                    let before = std::mem::take(&mut self.sql);
+                    if counts && is_duration(position) {
+                        self.count(arg);
+                    } else {
+                        let of = if is_duration(position) { StoreType::Duration } else if matches!(math, DateMath::Between) || position == 0 { *of } else { StoreType::Unknown };
+                        self.beside(of, true, |writer| writer.node(arg));
+                    }
+                    std::mem::replace(&mut self.sql, before)
+                };
+                let operands: Vec<String> = args.iter().enumerate().map(operand).collect();
                 let operands: Vec<&str> = operands.iter().map(String::as_str).collect();
                 self.sql.push_str(&self.dialect.date_math(*math, &operands, *of).expect(NO_DATE_MATH));
             }
@@ -959,7 +1139,9 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             }
             Node::Aggregate(AggregateFunction::Sum, Some(argument)) if self.kind(argument) == ValueKind::Decimal => self.call("linqrs_sum", &[argument]),
             Node::Aggregate(AggregateFunction::Sum, Some(argument)) => {
-                let text = self.text(argument);
+                let before = std::mem::take(&mut self.sql);
+                if type_of(argument) == StoreType::Duration && self.dialect.microseconds("").is_some() { self.count(argument) } else { self.node(argument) }
+                let text = std::mem::replace(&mut self.sql, before);
                 self.sql.push_str(&self.dialect.sum(&text, type_of(argument)));
             }
             Node::Aggregate(AggregateFunction::Average, Some(argument)) => {
@@ -985,25 +1167,32 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                     None => self.sql.push_str(&format!("({text})")),
                 }
             }
+            Node::Coalesce(value, fallback) if self.counts(&[value, fallback]) => self.count(node),
             Node::Coalesce(value, fallback) => {
+                let of = if type_of(node) == StoreType::Unknown { beside } else { type_of(node) };
                 self.sql.push_str("COALESCE(");
-                self.node(value);
+                self.beside(of, true, |writer| writer.node(value));
                 self.sql.push_str(", ");
-                self.node(fallback);
+                self.beside(of, true, |writer| writer.node(fallback));
                 self.sql.push(')');
             }
+            Node::Case { .. } if self.counts(&[node]) => self.count(node),
             Node::Case { branches, otherwise } => {
+                let of = if type_of(node) == StoreType::Unknown { beside } else { type_of(node) };
                 self.sql.push_str("CASE");
                 for (condition, value) in branches {
                     self.sql.push_str(" WHEN ");
                     self.node(condition);
                     self.sql.push_str(" THEN ");
-                    self.node(value);
+                    self.beside(of, true, |writer| writer.node(value));
                 }
                 self.sql.push_str(" ELSE ");
-                self.node(otherwise);
+                self.beside(of, true, |writer| writer.node(otherwise));
                 self.sql.push_str(" END");
             }
         }
     }
 }
+
+/// More rows than a table has.
+const MOST_ROWS: u64 = i64::MAX as u64;

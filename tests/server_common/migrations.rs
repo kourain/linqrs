@@ -134,7 +134,7 @@ model! {
     #[entity(table = "blogs", check("CK_stars", "stars < 100"))]
     pub struct Blog { id: i64, title: String, url: Option<String>, #[entity(default = 6)] stars: i32, rating: f64, #[entity(computed = "title || '?'")] loud: String }
     #[entity(table = "posts")]
-    pub struct Post { id: i64, body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, size: Option<i64>, #[entity(computed = "id + blog_id")] sum: i64 }
+    pub struct Post { id: i64, body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, size: Option<i64>, #[entity(computed = "blog_id * 2")] sum: i64 }
 }
 
 /// Adds the migration to the model `C`, with the values and the consent that it asks for.
@@ -276,7 +276,7 @@ model! {
     #[entity(table = "sites")]
     pub struct Site { id: i64, title: String, #[entity(unique)] code: Option<String> }
     #[entity(table = "pages")]
-    pub struct Page { id: i32, #[entity(foreign_key = Site)] site_id: i64, #[entity(index)] text: String, note: Option<i32> }
+    pub struct Page { id: i32, #[entity(foreign_key = Site)] site_id: i64, #[entity(index)] text: String, note: Option<i32>, #[entity(computed = "site_id + 5")] next: i64 }
 }
 
 model! {
@@ -284,7 +284,7 @@ model! {
     #[entity(table = "places")]
     pub struct Place { pub id: i64, pub name: String, #[entity(unique)] pub code: Option<String> }
     #[entity(table = "pages")]
-    pub struct Page { pub id: i64, #[entity(foreign_key = Place)] pub site_id: i64, #[entity(index)] pub body: String, pub kind: Kind, #[entity(default = "none")] pub note: String }
+    pub struct Page { pub id: i64, #[entity(foreign_key = Place)] pub site_id: i64, #[entity(index)] pub body: String, pub kind: Kind, #[entity(default = "none")] pub note: String, pub next: i64 }
 }
 
 #[tokio::test]
@@ -310,10 +310,10 @@ async fn names_and_types_change_with_what_is_there() {
     let context = after::Db::new(source.clone());
     context.migrate_async(&folder.migrations()).await.unwrap_or_else(|error| panic!("{error}\n{}", folder.last()));
     // The key counts on in the renamed table.
-    context.page.add(&after::Page { id: 0, site_id: 1, body: "y".into(), kind: Kind::Draft, note: "n".into() });
+    context.page.add(&after::Page { id: 0, site_id: 1, body: "y".into(), kind: Kind::Draft, note: "n".into(), next: 1 });
     context.place.add(&after::Place { id: 0, name: "two".into(), code: None });
     context.save_changes_async().await.unwrap();
-    assert_eq!(query!(context.page.order_by(|p| p.id).select(|p| (p.id, p.body, p.kind, p.note))).to_list_async().await.unwrap(), [(1, "x".into(), Kind::Done, "none".into()), (2, "y".into(), Kind::Draft, "n".into())]);
+    assert_eq!(query!(context.page.order_by(|p| p.id).select(|p| (p.id, p.body, p.kind, p.note, p.next))).to_list_async().await.unwrap(), [(1, "x".into(), Kind::Done, "none".into(), 6), (2, "y".into(), Kind::Draft, "n".into(), 1)]);
     assert_eq!(query!(context.place.order_by(|p| p.id).select(|p| p.name)).to_list_async().await.unwrap(), ["one", "two"]);
 
     let other = after::Db::new(target.clone());

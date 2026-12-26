@@ -193,7 +193,7 @@ pub trait EntityValues: Entity {
 
     /// What each column holds, in the order of [`COLUMNS`](Entity::COLUMNS), for databases with more types than SQLite.
     #[doc(hidden)]
-    const COLUMN_STORES: &'static [super::StoreType] = &[];
+    const COLUMN_STORES: &'static [super::row::ColumnStore] = &[];
 
     /// The [`SQL_ZERO`](super::FromValue::SQL_ZERO) of each column, in the order of
     /// [`COLUMNS`](Entity::COLUMNS), for `add_migration`.

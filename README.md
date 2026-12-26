@@ -54,6 +54,7 @@ Operators that throw in .NET return a value instead. `first`, `element_at` and `
 | `db-sqlite` | Runs queries on SQLite with `rusqlite`: `to_list_on(&connection)` and `execute_on(&connection)`. Includes `sql`. |
 | `db-sqlite-async` | Runs queries on SQLite with `sqlx` and Tokio: `to_list_on_async(&pool)` and `execute_on_async(&pool)`. Includes `sql`. |
 | `db-postgres` | Runs queries on [PostgreSQL](#postgresql) with `sqlx` and Tokio, and with `dbctx` also in blocking programs. Includes `sql`. |
+| `db-mysql` | Runs queries on [MySQL](#mysql) with `sqlx` and Tokio, and with `dbctx` also in blocking programs. Includes `sql`. |
 | `dbctx` | Binds a query to a connection or pool, like `DbSet<T>`: `Table<E, S>`, `to_list()`, `first_async()`. Combine it with a feature whose name starts with `db-`. |
 | `time` | Date and time columns of the crate `time`: `PlainDateTime`, `UtcDateTime`, `OffsetDateTime`, `Date`, `Time`. |
 | `uuid` | GUID columns: `Uuid`. |
@@ -69,8 +70,9 @@ linqrs = { path = "../linqrs", features = ["sql"] }
 linqrs = { path = "../linqrs", features = ["sea-query"] }
 # Run queries on SQLite, blocking and async, on tables bound to the database
 linqrs = { path = "../linqrs", features = ["db-sqlite", "db-sqlite-async", "dbctx"] }
-# Run queries on PostgreSQL
+# Run queries on PostgreSQL, or on MySQL
 linqrs = { path = "../linqrs", features = ["db-postgres", "dbctx"] }
+linqrs = { path = "../linqrs", features = ["db-mysql", "dbctx"] }
 ```
 
 Rust cannot inspect a closure at run time, so the `query!` macro reads the closures of a method chain at compile time and turns them into an expression tree. A translator then renders the tree.
@@ -281,7 +283,7 @@ let blogs = query!(db.blog
 
 ## Running queries
 
-With `db-sqlite` or `db-sqlite-async`, a query runs on SQLite and returns Rust values. With `db-postgres`, it runs on [PostgreSQL](#postgresql): the examples use SQLite, and only the connection differs. There are two ways to give it the database: bind it to a source once, like a `DbContext`, or pass a connection each time it runs.
+With `db-sqlite` or `db-sqlite-async`, a query runs on SQLite and returns Rust values. With `db-postgres`, it runs on [PostgreSQL](#postgresql), and with `db-mysql` on [MySQL](#mysql): the examples use SQLite, and only the connection differs. There are two ways to give it the database: bind it to a source once, like a `DbContext`, or pass a connection each time it runs.
 
 ### Tables bound to a database (`dbctx`)
 
@@ -943,7 +945,7 @@ What the entities do not tell, `migrations add` asks for, and writes nothing unt
 - What an entity cannot say, such as a trigger, a view, a `CHECK` without a name or an index on an expression, is no change of the model. Types are compared as SQLite uses them, so `VARCHAR(50)` is `TEXT`, and a field that changes from a date to a GUID, which are both `TEXT`, is not seen.
 - A table that only your own SQL knows would be dropped as one that has lost its entity. Name it on the context: `#[db_context(exclude_from_migrations("audit"))]`.
 
-For [PostgreSQL](#postgresql), the same commands write its SQL, and need no server. The connection of the context, a `SharedConnection`, `BlockingConnection` or pool, tells for which database. What differs:
+For [PostgreSQL](#postgresql) and [MySQL](#mysql), the same commands write their SQL, and need no server. The connection of the context, a `SharedConnection`, `BlockingConnection` or pool, tells for which database. What differs:
 
 - Each file ends with comments that say what it changes, and all of them together are what the next `migrations add` compares with the entities, as Entity Framework does with its model snapshot. Keep these lines. Two branches that change different things have no conflict.
 
@@ -1155,7 +1157,7 @@ let count: usize = User::query().count().execute_on_async(&mut *transaction).awa
 | A transaction | `&rusqlite::Transaction` | `&mut *transaction` |
 | A pool | | `&sqlx::SqlitePool` |
 
-With `db-postgres`, `&mut sqlx::PgConnection`, `&mut *transaction` and `&sqlx::PgPool` take their place.
+With `db-postgres`, `&mut sqlx::PgConnection`, `&mut *transaction` and `&sqlx::PgPool` take their place, and with `db-mysql`, `&mut sqlx::MySqlConnection`, `&mut *transaction` and `&sqlx::MySqlPool`.
 
 ### PostgreSQL
 
@@ -1207,9 +1209,44 @@ What differs from SQLite:
 - A `CompiledQuery` is made with `CompiledQuery::on(&Postgres, ...)`.
 - For TLS, add `sqlx` to your `Cargo.toml` with one of its TLS features, such as `tls-rustls`.
 
+### MySQL
+
+The feature `db-mysql` does the same for MySQL 8, with the column types of the provider Pomelo for Entity Framework. It is tested with 8.4. `intersect` and `except` need 8.0.31, and MariaDB is not tested. The connection is `SharedConnection::connect_mysql`, `BlockingConnection::open_mysql` or a `sqlx::MySqlPool`:
+
+```rust
+let db = AppDb::new(SharedConnection::connect_mysql("mysql://app:secret@localhost/shop").await?);
+let db = AppDb::new(BlockingConnection::open_mysql("mysql://app:secret@localhost/shop")?);
+```
+
+| Rust | MySQL |
+| --- | --- |
+| `bool` | `tinyint(1)` |
+| `i8`, `u8`, `i16`; `u16`, `i32`; `u32`, `i64`, `u64` | `smallint`; `int`; `bigint` |
+| `f32`, `f64`, `Decimal` | `float`, `double`, `decimal(65,30)` |
+| `String`, `Vec<u8>` | `longtext`, `longblob`; in a key, foreign key or index `varchar(255)`, `varbinary(255)` |
+| `Uuid` | `char(36)` |
+| `Date`, `Time` and `Duration` | `date`, `time(6)` |
+| `PlainDateTime`, `UtcDateTime`, `OffsetDateTime` | `datetime(6)`, in UTC for the last two |
+| An enum, `#[db_enum(text)]`, `BitFlags` | `int`, `longtext`, the type of its number |
+| A key that the database generates | `bigint AUTO_INCREMENT` |
+
+What differs from SQLite:
+
+- Texts are equal without regard to case, and `contains` and the others find them so, with the default collation of the server: `"ann" == "Ann"`. A unique index takes them for the same, too. Choose another collation for the database, such as `utf8mb4_0900_as_cs`, or for a column in its `sql_type`.
+- A `time(6)` holds up to 838 hours, so a longer `Duration` cannot be stored in a column. Queries calculate with longer ones. For longer ones in a column, use an `i64` with the seconds.
+- Times have six digits of a second, and an `OffsetDateTime` comes back in UTC, as on PostgreSQL.
+- There is no `RETURNING`. The key comes from the server with the `INSERT`, and for [defaults and computed columns](#defaults-computed-columns-and-checks) `save_changes` runs one more query for each row, as Entity Framework does. A computed column cannot read a key that the database generates.
+- A statement such as `CREATE TABLE` commits the open transaction, so `ensure_created`, `ensure_deleted` and `migrate` refuse to run in one. A migration that fails keeps what the statements before the failure have changed in the tables, as in Entity Framework, and has no record: repair the database by hand and run it again. Keep migrations small. A lock of the server lets only one connection at a time migrate.
+- After a deadlock, the server has already rolled the whole transaction back. What the program does in it afterwards is not written, and `commit` is an error. Use an [`ExecutionStrategy`](#locks-retries-and-compiled-queries) around the whole transaction.
+- `set_command_timeout` limits a `SELECT`, and how long a change waits for another transaction. It is 30 seconds on a connection from `connect_mysql` or `open_mysql`.
+- `execute_update` and `execute_delete` may read the table that they change, which MySQL refuses: the crate reads the rows in a subquery first.
+- A user with the default `caching_sha2_password` needs TLS, or the RSA encryption of the password: add `sqlx` to your `Cargo.toml` with the feature `tls-rustls` or `mysql-rsa`.
+- `NULL` sorts first, as on SQLite. An index with a `filter` is an error, since MySQL has none.
+- `CompiledQuery::on(&MySql, ...)` translates for it, and [`cargo linqrs`](#generating-migrations) writes its migrations.
+
 ### Dates, times, GUIDs and decimals
 
-With the `time`, `uuid` and `rust_decimal` features, entities can have date, time, GUID and decimal fields. On [PostgreSQL](#postgresql), they have types of their own. On SQLite, they are stored as text in the formats Entity Framework Core and Microsoft.Data.Sqlite use there, so a database written by an ASP.NET Core application reads back the same, and the reverse.
+With the `time`, `uuid` and `rust_decimal` features, entities can have date, time, GUID and decimal fields. On [PostgreSQL](#postgresql) and [MySQL](#mysql), they have types of their own. On SQLite, they are stored as text in the formats Entity Framework Core and Microsoft.Data.Sqlite use there, so a database written by an ASP.NET Core application reads back the same, and the reverse.
 
 | .NET | Rust | Stored as |
 | --- | --- | --- |
@@ -1287,8 +1324,8 @@ let due = query!(db.event.where_(|e| functions::add_months(e.at, 1) < now)).to_l
 - As in Rust, a `Date` moves by the whole days of a duration, a `Time` goes on after midnight, and the difference of two `Time` is negative when the first one is earlier.
 - A result before the year 1 or after 9999 is `NULL`, so a row whose time stands for "never", such as `9999-12-31`, does not fail the query, but is not found either.
 - No index is used for a calculated column. Calculate with the value where you can: `e.at > now - Duration::days(7)`.
-- On PostgreSQL, they are its own, such as `at + CAST($1 AS INTERVAL)`, exact to a microsecond. A result out of range is an error there.
-- `to_sql(&MySql)` and `SeaQuery` panic for these calculations, which they do not translate yet. `Dialect::date_math` adds them to a dialect of your own.
+- On PostgreSQL, they are its own, such as `at + CAST($1 AS INTERVAL)`, exact to a microsecond. A result out of range is an error there. On MySQL, they are `DATE_ADD` and `TIMESTAMPDIFF`, with durations as numbers of microseconds.
+- `SeaQuery` panics for these calculations, which it does not translate. `Dialect::date_math` adds them to a dialect of your own.
 
 A type of your own that wraps one of them, such as `struct Price(Decimal)`, sets `const KIND: ValueKind = ValueKind::Decimal` in its `FromValue`, and `const SQL_TYPE: &'static str = Decimal::SQL_TYPE` and `const STORE: StoreType = Decimal::STORE` for the tables that `ensure_created` creates on SQLite and on other databases. To calculate with it in a query, implement `Number` for it, with `const TYPE: NumberType = NumberType::Decimal`.
 

@@ -15,6 +15,7 @@ use super::{ColumnDefault, DeleteBehavior, Dialect, EntityValues, ForeignKey, In
 pub enum Database {
     Sqlite,
     Postgres,
+    MySql,
 }
 
 impl Database {
@@ -23,6 +24,7 @@ impl Database {
     pub(crate) const fn named(name: &str) -> Self {
         match name.as_bytes() {
             [b'P', ..] => Database::Postgres,
+            [b'M', ..] => Database::MySql,
             _ => Database::Sqlite,
         }
     }
@@ -30,7 +32,7 @@ impl Database {
     /// The type of a column whose values are `store`, or that SQLite calls `sql_type`.
     pub(crate) fn column_type(self, store: StoreType, sql_type: &'static str) -> &'static str {
         match (self, store) {
-            (Database::Sqlite, _) | (_, StoreType::Given) => sql_type,
+            (Database::Sqlite, _) => sql_type,
             (Database::Postgres, StoreType::Unknown) => match sql_type {
                 "INTEGER" => "bigint",
                 "REAL" => "double precision",
@@ -38,6 +40,26 @@ impl Database {
                 "NUMERIC" => "numeric",
                 _ => "text",
             },
+            (Database::MySql, StoreType::Unknown) => match sql_type {
+                "INTEGER" => "bigint",
+                "REAL" => "double",
+                "BLOB" => "longblob",
+                "NUMERIC" => "decimal(65,30)",
+                _ => "longtext",
+            },
+            (Database::MySql, StoreType::Bool) => "tinyint(1)",
+            (Database::MySql, StoreType::Int16) => "smallint",
+            (Database::MySql, StoreType::Int32) => "int",
+            (Database::MySql, StoreType::Int64) => "bigint",
+            (Database::MySql, StoreType::Float32) => "float",
+            (Database::MySql, StoreType::Float64) => "double",
+            (Database::MySql, StoreType::Text) => "longtext",
+            (Database::MySql, StoreType::Blob) => "longblob",
+            (Database::MySql, StoreType::Date) => "date",
+            (Database::MySql, StoreType::Time | StoreType::Duration) => "time(6)",
+            (Database::MySql, StoreType::DateTime | StoreType::Instant) => "datetime(6)",
+            (Database::MySql, StoreType::Uuid) => "char(36)",
+            (Database::MySql, StoreType::Decimal) => "decimal(65,30)",
             (Database::Postgres, StoreType::Bool) => "boolean",
             (Database::Postgres, StoreType::Int16) => "smallint",
             (Database::Postgres, StoreType::Int32) => "integer",
@@ -71,6 +93,8 @@ impl Database {
             (ColumnDefault::Sql(sql), _) => format!("({sql})"),
             (ColumnDefault::Value(Value::Bool(flag)), Database::Postgres) => if *flag { "TRUE" } else { "FALSE" }.to_owned(),
             (ColumnDefault::Value(Value::Blob(bytes)), Database::Postgres) => format!("'\\x{}'", hex(bytes)),
+            // A default in parentheses may be of any type, also a `longtext`.
+            (ColumnDefault::Value(value), Database::MySql) => format!("({})", literal(value).replace('\\', "\\\\")),
             (ColumnDefault::Value(value), _) => literal(value),
         }
     }
@@ -228,7 +252,7 @@ impl TableSchema {
     fn on_server<E: EntityValues>(database: Database) -> Self {
         let layout = Layout::of::<E>(database);
         let parts = layout.parts(database);
-        let zero = |(position, zero): (usize, &Option<&'static str>)| zero.map(|zero| database.zero(E::COLUMN_STORES.get(position).copied().unwrap_or_default(), zero));
+        let zero = |(position, zero): (usize, &Option<&'static str>)| zero.map(|zero| database.zero(E::COLUMN_STORES.get(position).copied().unwrap_or_default().0, zero));
         TableSchema {
             name: E::TABLE,
             create: format!("CREATE TABLE IF NOT EXISTS {} ({})", database.quote(E::TABLE), parts.join(", ")),

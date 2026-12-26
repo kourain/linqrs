@@ -83,18 +83,18 @@ fn constants(lists: &TokenStream) -> TokenStream {
     let names = names_of(lists);
     let types = others_of(lists, "types", quote!((&'static str, bool)));
     let zeros = others_of(lists, "zeros", quote!(::core::option::Option<&'static str>));
-    let stores = others_of(lists, "stores", quote!(::linqrs::query::StoreType));
+    let stores = others_of(lists, "stores", quote!((::linqrs::query::StoreType, bool)));
     quote! {
-        const COLUMN_STORES: &'static [::linqrs::query::StoreType] = #stores;
+        const COLUMN_STORES: &'static [(::linqrs::query::StoreType, bool)] = #stores;
         const COLUMNS: &'static [&'static str] = #names;
         const COLUMN_TYPES: &'static [(&'static str, bool)] = #types;
         const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = #zeros;
     }
 }
 
-/// What the column of a field holds, unless its type is `given`.
+/// What the column of a field holds, and whether its SQL type is `given`.
 pub fn store_of(given: bool, ty: &Type) -> TokenStream {
-    if given { quote!(::linqrs::query::StoreType::Given) } else { quote!(<#ty as ::linqrs::query::FromRow>::STORE) }
+    quote!((<#ty as ::linqrs::query::FromRow>::STORE, #given))
 }
 
 /// The options of `#[owned(...)]`.
@@ -365,7 +365,7 @@ fn expand_enum(input: &DeriveInput, variants: &Punctuated<syn::Variant, Token![,
     }
     let lists = quote! {
         &[
-            ::linqrs::query::macro_support::Columns { prefix: "", names: &[""], types: &[("TEXT", false)], zeros: &[::core::option::Option::None], stores: &[::linqrs::query::StoreType::Text], optional: false },
+            ::linqrs::query::macro_support::Columns { prefix: "", names: &[""], types: &[("TEXT", false)], zeros: &[::core::option::Option::None], stores: &[(::linqrs::query::StoreType::Text, false)], optional: false },
             #(#lists),*
         ]
     };
@@ -429,7 +429,7 @@ fn list_of(prefix: &str, lists: &TokenStream) -> TokenStream {
     let names = names_of(lists);
     let types = others_of(lists, "types", quote!((&'static str, bool)));
     let zeros = others_of(lists, "zeros", quote!(::core::option::Option<&'static str>));
-    let stores = others_of(lists, "stores", quote!(::linqrs::query::StoreType));
+    let stores = others_of(lists, "stores", quote!((::linqrs::query::StoreType, bool)));
     quote!(::linqrs::query::macro_support::Columns { prefix: #prefix, names: #names, types: #types, zeros: #zeros, stores: #stores, optional: true })
 }
 

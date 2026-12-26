@@ -29,7 +29,7 @@
 
 #[cfg(all(feature = "_async", feature = "dbctx"))]
 mod async_connection;
-#[cfg(all(feature = "db-postgres", feature = "dbctx"))]
+#[cfg(all(any(feature = "db-postgres", feature = "db-mysql"), feature = "dbctx"))]
 mod blocking;
 #[cfg(feature = "sql")]
 mod dialect;
@@ -117,6 +117,12 @@ mod sqlite_functions;
 mod types;
 #[cfg(feature = "db-sqlite-async")]
 mod sqlx_sqlite;
+#[cfg(feature = "db-mysql")]
+mod mysql_values;
+#[cfg(feature = "db-mysql")]
+mod sqlx_mysql;
+#[cfg(feature = "sql")]
+mod stored_times;
 #[cfg(feature = "db-postgres")]
 mod postgres_values;
 #[cfg(feature = "db-postgres")]
@@ -144,7 +150,7 @@ pub use strategy::ExecutionStrategy;
 #[cfg(all(feature = "_async", feature = "dbctx"))]
 #[doc(hidden)]
 pub use async_connection::{AsyncDriver, DriverCell};
-#[cfg(all(feature = "db-postgres", feature = "dbctx"))]
+#[cfg(all(any(feature = "db-postgres", feature = "db-mysql"), feature = "dbctx"))]
 pub use blocking::{BlockingConnection, BlockingTransaction};
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};

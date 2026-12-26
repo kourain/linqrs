@@ -852,3 +852,185 @@ async fn a_value_may_be_anywhere() {
     let value: Vec<Vec<Value>> = linqrs::query::AsyncExecutor::fetch(db.source(), sql!("SELECT {one} + 1").to_sql(DIALECT)).await.unwrap();
     assert_eq!(value, [[Value::Int(2)]]);
 }
+
+/// Durations in columns, in parameters and calculated ones, together.
+#[tokio::test]
+async fn durations_are_the_same_wherever_they_come_from() {
+    let db = open!("durations");
+    for number in 0..8 {
+        db.every.add(&every(number));
+    }
+    db.save_changes_async().await.unwrap();
+    let rows = query!(db.every.order_by(|e| e.id)).to_list_async().await.unwrap();
+    let (at, hour, long) = (datetime!(2024-03-01 0:00), Duration::HOUR, Duration::days(500) + Duration::microseconds(3));
+    macro_rules! same {
+        ($(|$e:ident| $sql:expr => $rust:expr;)+) => { $({
+            let read = query!(db.every.order_by(|e| e.id).select(|$e| $sql)).to_list_async().await.unwrap();
+            assert_eq!(read, rows.iter().map(|$e| $rust).collect::<Vec<_>>(), "{}", stringify!($sql));
+        })+ };
+    }
+    same! {
+        |e| e.span < hour => e.span < hour;
+        |e| e.span + hour < hour => e.span + hour < hour;
+        |e| e.at - at < e.span => e.at - at < e.span;
+        |e| e.at - at > -hour => e.at - at > -hour;
+        |e| e.at + long => e.at + long;
+        |e| e.span + long => e.span + long;
+        |e| if e.id > 3 { e.span } else { hour } => if e.id > 3 { e.span } else { hour };
+        |e| if e.id > 3 { e.at - at } else { e.span } => if e.id > 3 { e.at - at } else { e.span };
+        |e| (if e.id > 3 { e.at - at } else { hour }) < e.span => (if e.id > 3 { e.at - at } else { hour }) < e.span;
+        |e| Duration::hours(e.small) + e.span => Duration::hours(i64::from(e.small)) + e.span;
+        |e| (e.span + long).whole_days() => (e.span + long).whole_days();
+        |e| e.none_at.unwrap_or(at) - at => e.none_at.unwrap_or(at) - at;
+        |e| if e.flag { e.day } else { at.date() } => if e.flag { e.day } else { at.date() };
+        |e| if e.flag { e.clock } else { at.time() } => if e.flag { e.clock } else { at.time() };
+        |e| e.none_price.unwrap_or(Decimal::ONE) + e.price => e.none_price.unwrap_or(Decimal::ONE) + e.price;
+    }
+    assert_eq!(query!(db.every.sum(|e| e.span)).execute_async().await.unwrap(), rows.iter().map(|e| e.span).sum::<Duration>());
+    assert_eq!(query!(db.every.max(|e| e.at - at)).execute_async().await.unwrap(), rows.iter().map(|e| e.at - at).max());
+    let groups = query!(db.every.group_by(|e| (e.at - at > hour, e.span + hour)).order_by(|g| g.key().1).select(|g| (g.key().1, g.count()))).to_list_async().await.unwrap();
+    assert_eq!(groups, rows.iter().map(|e| (e.span + hour, 1)).collect::<Vec<_>>());
+    let spans = [rows[0].span, rows[3].span];
+    assert_eq!(query!(db.every.where_(|e| spans.contains(&e.span)).count()).execute_async().await.unwrap(), 2);
+    assert_eq!(query!(db.every.where_(|e| spans.contains(&(e.span + Duration::ZERO))).count()).execute_async().await.unwrap(), 2);
+    let sorted = query!(db.every.order_by_descending(|e| e.span - hour).select(|e| e.span)).to_list_async().await.unwrap();
+    assert!(sorted.is_sorted_by(|one, next| one >= next));
+    query!(db.every.where_(|e| e.flag).execute_update_async(|e| (e.span.set(e.span + hour), e.at.set(e.at + hour), e.clock.set(e.clock - hour)))).await.unwrap();
+    query!(db.every.where_(|e| !e.flag).execute_update_async(|e| (e.span.set(-hour), e.price.set(e.price * Decimal::TWO)))).await.unwrap();
+    for (now, row) in query!(db.every.as_no_tracking().order_by(|e| e.id)).to_list_async().await.unwrap().iter().zip(&rows) {
+        let expected = if row.flag { (row.span + hour, row.at + hour, row.clock - hour, row.price) } else { (-hour, row.at, row.clock, row.price * Decimal::TWO) };
+        assert_eq!((now.span, now.at, now.clock, now.price), expected);
+    }
+}
+
+/// Decimals are exact, where a floating-point number would not be.
+#[tokio::test]
+async fn decimals_are_exact() {
+    let db = open!("decimals");
+    let prices: Vec<Decimal> = ["0.1", "0.2", "0.3", "1234567890123456.789", "1234567890123456.788", "-0.0000001"].map(|text| text.parse().unwrap()).into();
+    for price in &prices {
+        db.every.add(&Every { price: *price, ..every(1) });
+    }
+    db.save_changes_async().await.unwrap();
+    for price in &prices {
+        let price = *price;
+        assert_eq!(query!(db.every.where_(|e| e.price == price).count()).execute_async().await.unwrap(), 1, "{price}");
+        assert_eq!(query!(db.every.where_(|e| e.price < price).count()).execute_async().await.unwrap(), prices.iter().filter(|other| **other < price).count(), "{price}");
+        assert_eq!(query!(db.every.where_(|e| e.price - price == Decimal::ZERO).count()).execute_async().await.unwrap(), 1, "{price}");
+    }
+    assert_eq!(query!(db.every.sum(|e| e.price)).execute_async().await.unwrap(), prices.iter().sum());
+    let (some, other) = (Decimal::new(1, 1), Decimal::new(5, 0));
+    assert_eq!(query!(db.every.where_(|e| (if e.price == some { other } else { e.price }) == other).count()).execute_async().await.unwrap(), 1);
+    assert_eq!(query!(db.every.group_by(|e| e.price > some).order_by(|g| g.key()).select(|g| (g.key(), g.count()))).to_list_async().await.unwrap(), [(false, 2), (true, 4)]);
+}
+
+/// Statements that read the table which they change.
+#[tokio::test]
+async fn a_change_reads_its_own_table() {
+    let db = open!("own_table");
+    seed(&db).await;
+    let likes = async || query!(db.post.order_by(|p| p.id).select(|p| (p.title, p.likes))).to_list_async().await.unwrap();
+    let sum = 17;
+    assert_eq!(query!(db.post.where_(|p| Some(p.likes) < db.post.max(|o| o.likes)).execute_update_async(|p| p.likes.set(db.post.sum(|o| o.likes)))).await.unwrap(), 3);
+    assert_eq!(likes().await, [("a".into(), sum), ("b".into(), sum), ("c".into(), 9), ("d".into(), sum)]);
+    // Each value is one from before the update.
+    query!(db.post.execute_update_async(|p| (p.likes.set(p.likes + 1), p.title.set(if p.likes == 17 { "x" } else { "y" }), p.author_id.set(None)))).await.unwrap();
+    assert_eq!(likes().await, [("x".into(), 18), ("x".into(), 18), ("y".into(), 10), ("x".into(), 18)]);
+    assert_eq!(query!(db.post.order_by(|p| p.id).skip(1).take(1).execute_update_async(|p| p.likes.set(0))).await.unwrap(), 1);
+    let first_two = query!(db.post.order_by(|p| p.id).take(2).select(|p| p.id));
+    assert_eq!(query!(db.post.where_(|p| first_two.contains(&p.id)).count()).execute_async().await.unwrap(), 2);
+    assert_eq!(query!(db.post.where_(|p| first_two.contains(&p.id)).execute_delete_async()).await.unwrap(), 2);
+    assert_eq!(query!(db.post.where_(|p| db.post.where_(|o| o.id < p.id).any()).execute_delete_async()).await.unwrap(), 1);
+    assert_eq!(likes().await, [("y".into(), 10)]);
+    assert_eq!(query!(db.post.where_(|p| db.blog.where_(|b| b.id == p.blog_id && b.owner.name == "Ann").any()).execute_delete_async()).await.unwrap(), 1);
+}
+
+/// Texts and several columns as keys, and values that the database makes.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "rates")]
+struct Rate {
+    #[entity(key)]
+    code: String,
+    #[entity(key)]
+    year: i32,
+    #[entity(default = "none")]
+    note: String,
+    #[entity(default = true)]
+    is_open: bool,
+    #[entity(default = 2.5)]
+    factor: f64,
+    #[entity(computed = "year + 1")]
+    next: i64,
+    #[entity(concurrency_token)]
+    stamp: Uuid,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "defaults")]
+struct Defaults {
+    id: i64,
+    #[entity(default = "it's \\ \"so\"")]
+    text: String,
+    #[entity(default = -7)]
+    number: i32,
+}
+
+#[derive(DbContext)]
+struct Keys<S: DataSource> {
+    rate: Table<Rate, S>,
+    defaults: Table<Defaults, S>,
+}
+
+#[tokio::test]
+async fn keys_of_texts_and_made_values() {
+    let Some(conn) = connect("keys").await else {
+        return;
+    };
+    let db = Keys::new(conn);
+    db.ensure_deleted_async().await.unwrap();
+    db.ensure_created_async().await.unwrap();
+    let rate = |code: &str, year| Rate { code: code.into(), year, note: String::new(), is_open: false, factor: 0.0, next: 0, stamp: Uuid::from_u128(1) };
+    let (mut one, mut two) = (rate("EUR", 2024), Rate { factor: 1.25, note: "own".into(), is_open: true, ..rate("USD", 2024) });
+    let added = (db.rate.add(&one), db.rate.add(&two), db.rate.add(&rate("EUR", 2025)));
+    assert_eq!(db.save_changes_async().await.unwrap(), 3);
+    added.0.assign_key(&mut one);
+    added.1.assign_key(&mut two);
+    assert_eq!((one.note.as_str(), one.is_open, one.factor, one.next), ("none", false, 2.5, 2025));
+    assert_eq!((two.note.as_str(), two.is_open, two.factor, two.next), ("own", true, 1.25, 2025));
+    assert_eq!(db.rate.find_async(("EUR".to_owned(), 2024)).await.unwrap(), Some(one.clone()));
+    one.stamp = Uuid::from_u128(2);
+    db.rate.update(&one);
+    db.save_changes_async().await.unwrap();
+    // One who has read the row before.
+    let old = Rate { stamp: Uuid::from_u128(1), ..one.clone() };
+    db.source().queue(linqrs::query::Change::delete(&old));
+    assert!(matches!(db.save_changes_async().await, Err(QueryError::RowNotFound { .. })));
+    db.source().discard_changes();
+    let page = query!(db.rate.where_(|r| r.year == 2024).order_by(|r| r.code).skip(1)).execute_delete_async().await.unwrap();
+    assert_eq!((page, db.rate.count_async().await.unwrap()), (1, 2));
+    // A row that is all defaults.
+    let mut made = Defaults { id: 0, text: String::new(), number: 0 };
+    let added = db.defaults.add(&made);
+    db.save_changes_async().await.unwrap();
+    added.assign_key(&mut made);
+    assert_eq!(made, Defaults { id: 1, text: "it's \\ \"so\"".into(), number: -7 });
+}
+
+/// Operators whose SQL a server takes less freely than SQLite.
+#[tokio::test]
+async fn queries_that_repeat_an_expression() {
+    let db = open!("repeated");
+    seed(&db).await;
+    let (two, text, half, wanted) = (2, "it's \\ 'so'".to_owned(), 0.5, ["b".to_owned(), "a".to_owned()]);
+    assert_eq!(query!(db.post.select(|p| p.likes % two).distinct().order_by_descending(|p| p.likes % two)).to_list_async().await.unwrap(), [1, 0]);
+    let groups = query!(db.post.group_by(|p| (p.title + &text, p.likes / two, p.likes as f64 * half > 1.0)).order_by(|g| g.key().0).select(|g| (g.key().0, g.key().1, g.key().2, g.max(|p| p.likes)))).to_list_async().await.unwrap();
+    assert_eq!(groups.iter().map(|(title, half, is_more, likes)| (title.as_str(), *half, *is_more, *likes)).collect::<Vec<_>>(), [("ait's \\ 'so'", 2, true, 5), ("bit's \\ 'so'", 0, false, 1), ("cit's \\ 'so'", 4, true, 9), ("dit's \\ 'so'", 1, false, 2)]);
+    let kinds = query!(db.post.group_by(|p| (p.title.contains("a"), p.title.starts_with("b"), wanted.contains(&p.title))).order_by_descending(|g| g.count()).select(|g| (g.key().0, g.key().1, g.key().2, g.count()))).to_list_async().await.unwrap();
+    assert_eq!(kinds.iter().map(|kind| kind.3).collect::<Vec<_>>(), [2, 1, 1]);
+    let tags = query!(db.post.where_(|p| p.likes > 1).select(|p| p.id)).intersect(query!(db.post.where_(|p| p.likes < 9).select(|p| p.id))).except(query!(db.post.where_(|p| p.title == "d").select(|p| p.id)));
+    assert_eq!(tags.count_async().await.unwrap(), 1);
+    let best = query!(db.blog.order_by(|b| b.id).select(|b| b.posts.order_by_descending(|p| p.likes).take(2).sum(|p| p.likes))).to_list_async().await.unwrap();
+    assert_eq!(best, [14, 2]);
+    let last = query!(db.blog.order_by(|b| b.id).select(|b| b.posts.order_by_descending(|p| p.likes).select(|p| p.title).first_or_default())).to_list_async().await.unwrap();
+    assert_eq!(last, [Some("c".into()), Some("d".into())]);
+}

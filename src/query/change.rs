@@ -15,7 +15,7 @@ use super::order::Ties;
 use super::snapshot::{Generated, KeySlot, Snapshot, Unset};
 use super::temporary::{self, Reference};
 use super::tracker::{KnownRow, RowId};
-use super::{Dialect, EntityValues, QueryError, SqlQuery, SqlValue, Value};
+use super::{Dialect, EntityValues, QueryError, SqlQuery, SqlValue, StoreType, Value, row::ColumnStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -40,6 +40,8 @@ pub enum EntityState {
 pub struct Change {
     kind: Kind,
     table: &'static str,
+    /// The columns of the table and what they hold.
+    stores: (&'static [&'static str], &'static [ColumnStore]),
     /// The columns written: all but the generated ones for an insert, the changed ones for an
     /// update, none for a delete.
     columns: Vec<(&'static str, Value)>,
@@ -190,6 +192,7 @@ impl Change {
         Change {
             kind: Kind::Insert,
             table: E::TABLE,
+            stores: (E::COLUMNS, E::COLUMN_STORES),
             columns,
             increment: None,
             conditions: Vec::new(),
@@ -291,6 +294,7 @@ impl Change {
         Change {
             kind: Kind::Update,
             table: E::TABLE,
+            stores: (E::COLUMNS, E::COLUMN_STORES),
             columns,
             increment: row_version,
             conditions: conditions::<E>(&known.values),
@@ -349,6 +353,7 @@ impl Change {
         Change {
             kind: Kind::Delete,
             table: E::TABLE,
+            stores: (E::COLUMNS, E::COLUMN_STORES),
             columns: Vec::new(),
             increment: None,
             conditions: conditions::<E>(original),
@@ -694,19 +699,19 @@ impl Change {
     pub fn to_sql<D: Dialect + ?Sized>(&self, dialect: &D) -> SqlQuery {
         let table = dialect.quote_identifier(self.table);
         let mut params = Vec::new();
-        let mut bind = |value: &Value| {
-            params.push(value.clone());
+        let mut bind = |name: &str, value: &Value| {
+            params.push(dialect.parameter(value.clone(), self.store_of(name)));
             dialect.placeholder(params.len())
         };
         let mut sql = match self.kind {
-            Kind::Insert if self.columns.is_empty() => format!("INSERT INTO {table} DEFAULT VALUES"),
+            Kind::Insert if self.columns.is_empty() => format!("INSERT INTO {table} {}", dialect.default_values()),
             Kind::Insert => {
                 let names: Vec<String> = self.columns.iter().map(|(name, _)| dialect.quote_identifier(name)).collect();
-                let values: Vec<String> = self.columns.iter().map(|(_, value)| bind(value)).collect();
+                let values: Vec<String> = self.columns.iter().map(|(name, value)| bind(name, value)).collect();
                 format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), values.join(", "))
             }
             Kind::Update => {
-                let mut set: Vec<String> = self.columns.iter().map(|(name, value)| format!("{} = {}", dialect.quote_identifier(name), bind(value))).collect();
+                let mut set: Vec<String> = self.columns.iter().map(|(name, value)| format!("{} = {}", dialect.quote_identifier(name), bind(name, value))).collect();
                 if let Some(column) = self.increment {
                     let column = dialect.quote_identifier(column);
                     set.push(format!("{column} = {column} + 1"));
@@ -730,13 +735,53 @@ impl Change {
     }
 
     /// `"column" = ?` for each condition, or `"column" IS NULL` for a `NULL` token.
-    fn render_conditions<D: Dialect + ?Sized>(&self, dialect: &D, bind: &mut impl FnMut(&Value) -> String) -> String {
+    /// What the column `name` holds.
+    fn store_of(&self, name: &str) -> StoreType {
+        let (names, stores) = self.stores;
+        names.iter().position(|other| *other == name).and_then(|position| stores.get(position)).map_or(StoreType::Unknown, |(store, _)| *store)
+    }
+
+    /// The row that `INSERT ... RETURNING` would give but for what the database has calculated, where `key` is the last
+    /// one that it has generated.
+    #[cfg(feature = "_async")]
+    pub(crate) fn known_number(&self, key: i64) -> Option<Value> {
+        let number = self.returning.as_ref()?.number?;
+        Some(match self.kind {
+            // The update has increased the version that the change begins with.
+            Kind::Update => self.after.as_ref().zip(self.row.as_ref()).and_then(|(after, row)| Some(after.values[row.position(number)?].clone())).unwrap_or(Value::Null),
+            _ => self.value(number).cloned().unwrap_or(Value::Int(key)),
+        })
+    }
+
+    /// The query for what the database has calculated for the row of the change, where `key` is the last one that it has
+    /// generated, or `None` without such columns.
+    #[cfg(feature = "_async")]
+    pub(crate) fn select_made<D: Dialect + ?Sized>(&self, dialect: &D, key: i64) -> Option<SqlQuery> {
+        let made = &self.returning.as_ref().filter(|returning| !returning.made.is_empty())?.made;
+        let (row, after) = (self.row.as_ref()?, self.after.as_ref()?);
+        let mut params = Vec::new();
+        let conditions: Vec<String> = (0..after.values.len())
+            .filter(|&position| row.is_key(position))
+            .map(|position| {
+                let name = row.column(position);
+                let is_generated = self.is_insert() && self.generated.is_some_and(|generated| generated.position == position);
+                let value = if is_generated { Value::Int(key) } else { after.values[position].clone() };
+                params.push(dialect.parameter(value, self.store_of(name)));
+                format!("{} = {}", dialect.quote_identifier(name), dialect.placeholder(params.len()))
+            })
+            .collect();
+        let columns: Vec<String> = made.iter().map(|(_, column)| dialect.quote_identifier(column)).collect();
+        let sql = format!("SELECT {} FROM {} WHERE {}", columns.join(", "), dialect.quote_identifier(self.table), conditions.join(" AND "));
+        Some(SqlQuery { sql, params })
+    }
+
+    fn render_conditions<D: Dialect + ?Sized>(&self, dialect: &D, bind: &mut impl FnMut(&str, &Value) -> String) -> String {
         let conditions: Vec<String> = self
             .conditions
             .iter()
             .map(|(name, value)| match value {
                 Value::Null => format!("{} IS NULL", dialect.quote_identifier(name)),
-                value => format!("{} = {}", dialect.quote_identifier(name), bind(value)),
+                value => format!("{} = {}", dialect.quote_identifier(name), bind(name, value)),
             })
             .collect();
         conditions.join(" AND ")
