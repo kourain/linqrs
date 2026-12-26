@@ -96,7 +96,7 @@ impl<'i> Loader<'i> {
                 let count = (KEYS_PER_QUERY / link.related.len()).max(1);
                 let keys: Vec<Vec<Value>> = self.pending.by_ref().take(count).collect();
                 if !keys.is_empty() {
-                    return Some(sql::rows_of_keys(dialect, model, step.columns, link.related, &keys));
+                    return Some(sql::rows_of_keys(dialect, model, step.columns, link, &keys));
                 }
             }
             // The step is complete, and so are the rows that the next one relates to.
@@ -115,7 +115,12 @@ impl<'i> Loader<'i> {
         for row in rows {
             let loaded = &mut self.loaded.steps[self.step];
             if let Some(link) = link {
-                let group = loaded.groups.entry(key_of(&row, 0, link.related)).or_default();
+                // A table between has the key of the other entity, which comes after the columns of the row.
+                let key = match link.between {
+                    Some(_) => key_of(&row, row.len().saturating_sub(1), &[0]),
+                    None => key_of(&row, 0, link.related),
+                };
+                let group = loaded.groups.entry(key).or_default();
                 if link.single && !group.is_empty() {
                     continue;
                 }

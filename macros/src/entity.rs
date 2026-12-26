@@ -57,7 +57,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         .partition(|(_, _, shape)| shape.is_some());
     let navigations = navigations
         .into_iter()
-        .map(|(field, attributes, shape)| Navigation::new(field, &attributes.navigation, shape.expect("a navigation has a shape"), attributes.of_column))
+        .map(|(field, attributes, shape)| Navigation::new(ident, field, &attributes.navigation, shape.expect("a navigation has a shape"), attributes.of_column))
         .collect::<syn::Result<Vec<_>>>()?;
     for (position, (field, attributes, _)) in fields.into_iter().enumerate() {
         let name = field.ident.as_ref().expect("named field");
@@ -209,7 +209,9 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let has_names = field_names.iter().zip(&column_names).any(|(name, column)| name.unraw() != column.as_str());
     let field_texts = field_names.iter().map(|name| name.unraw().to_string());
     let fields_constant = has_names.then(|| quote!(const FIELDS: &'static [&'static str] = &[#(#field_texts),*];));
-    let navigations = navigation::expand(ident, &navigations);
+    let single_key = if let [key] = keys.as_slice() { Some(field_names[*key]) } else { None };
+    let navigations = navigation::expand(ident, single_key, &navigations)?;
+    let tables_between = navigations.tables_between;
     let (navigation_items, navigation_fields, navigation_values) = (navigations.items, navigations.handle_fields, navigations.handle_values);
     let (entity_navigations, required_widths, read_navigations) = (navigations.entity_items, navigations.widths, navigations.reads);
     let (is_missing, required) = (navigations.is_missing, navigations.required);
@@ -285,6 +287,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = &[#(#column_zeros),*];
             #constraint_constants
             #checks
+            #tables_between
             #fields_constant
 
             fn values(&self) -> ::std::vec::Vec<::linqrs::query::Value> {
@@ -589,7 +592,7 @@ fn is_integer(ty: &Type) -> bool {
     }
 }
 
-fn snake_case(name: &str) -> String {
+pub fn snake_case(name: &str) -> String {
     let mut snake = String::with_capacity(name.len() + 4);
     for (index, ch) in name.chars().enumerate() {
         if ch.is_uppercase() {

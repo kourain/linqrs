@@ -10,7 +10,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::tracker::{Tracker, TransactionEnd};
+use super::many_to_many::Between;
+use super::tracker::{RowId, Tracker, TransactionEnd};
 use super::{Added, Change, DataSource, EntityValues, Lookup, QueryError, Queryable, RawSql, Scalar, Snapshot, SqlRow, SqlRows, Unordered, Updated, Value};
 
 mod sealed {
@@ -296,6 +297,12 @@ impl<C: SharedDriver> DataSource for SharedConnection<C> {
     fn leaving<T: EntityValues>(&self, rows: &[Vec<Value>], columns: &[usize]) -> Vec<bool> {
         let tracker = self.tracker();
         rows.iter().map(|values| tracker.is_leaving::<T>(values, columns)).collect()
+    }
+
+    fn leaving_between(&self, between: &Between, rows: &[Vec<Value>]) -> Vec<bool> {
+        let tracker = self.tracker();
+        let row = |values: &[Value]| RowId::new(between.table, between.columns, &[0, 1], values);
+        rows.iter().map(|values| tracker.is_row_leaving(row(values), values, between.own_position())).collect()
     }
 
     fn track_loaded<E: EntityValues>(&self, entity: &E, lookup: Lookup) {

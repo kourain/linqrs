@@ -509,6 +509,54 @@ for blog in &blogs {
 - The closures of the other operators use these fields too, as in `where_(|p| p.blog.name == "Rust")`: see [navigations in closures](#navigations-in-closures). They need no `include`.
 - Rows that no declared foreign key relates come with a `join` or `left_join`.
 
+### Many-to-many relations
+
+Two entities can relate over a table that has no entity, like `HasMany(p => p.Tags).WithMany(t => t.Posts)`. Mark the list on one side or on both:
+
+```rust
+#[derive(Entity)]
+#[entity(table = "posts")]
+struct Post {
+    id: i64,
+    title: String,
+    #[entity(many_to_many)]
+    tags: Vec<Tag>,
+}
+
+#[derive(Entity)]
+#[entity(table = "tags")]
+struct Tag {
+    id: i64,
+    name: String,
+    #[entity(many_to_many)]
+    posts: Vec<Post>,
+}
+
+let mut post = query!(db.post.include(|p| p.tags).where_(|p| p.id == 1)).first_async().await?;
+post.tags.retain(|tag| tag.name != "old");                            // DELETE FROM "post_tag" ...
+post.tags.push(rust);                                                 // INSERT INTO "post_tag" ..., for a tag that a query returned
+post.tags.push(Tag { id: 0, name: "new".into(), posts: Vec::new() }); // INSERT INTO "tags" ..., and the row between
+db.post.update(&post);
+db.save_changes_async().await?;
+
+let tagged = query!(db.post.where_(|p| p.tags.where_(|t| t.name == "rust").any())).to_list_async().await?;
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `HasMany(p => p.Tags).WithMany(t => t.Posts)` | `#[entity(many_to_many)]` on `tags: Vec<Tag>`, and on `posts: Vec<Post>` if there is one |
+| The table `PostTag` with `PostsId` and `TagsId` | `post_tag` with `post_id` and `tag_id`, named after the two types |
+| `UsingEntity("PostTag", ...)` with names | `#[entity(many_to_many(table = "PostTag", key = "PostsId", related = "TagsId"))]`: `key` refers to this entity |
+| `UsingEntity<PostTag>()` with more columns | an entity `PostTag` with two foreign keys, `Vec<PostTag>` on both sides, and `then_include` |
+
+- `include`, `then_include`, `collection(...).load()`, the closures, `add` and `update` treat the list like any other. Taking a tag out deletes the row between and not the tag, and only from a list that a query has loaded or that was added with the post, as [everywhere](#saving-a-changed-graph).
+- `ensure_created` and migrations create the table, as Entity Framework does: its key is made of both columns, each is a foreign key with `Cascade`, and the second one has an index.
+- A tag that a query returned elsewhere only gives its key. One that came with the list is updated with it.
+- Load the list before you add a tag that the post may have already. Without it, the context does not know the row between and writes it once more, which the database refuses, as with Entity Framework.
+- Give both sides the same names. Two relations between the same entities need two tables, and one of an entity to itself, such as followers, needs both column names.
+- Both keys are one field. For a longer one, or for more columns between, declare the entity.
+- To delete a row between that is gone already is no conflict, since the database deletes it with either of the two.
+
 ### Loading related rows later
 
 When only some of your code needs the related rows, load them into the entity that you have, like `Entry(blog).Collection(b => b.Posts).Load()` in Entity Framework. `collection` chooses a `Vec` of the entity, and `reference` one related entity:

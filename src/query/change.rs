@@ -50,6 +50,9 @@ pub struct Change {
     /// What ties the change to others of the same save.
     ties: Option<Arc<Ties>>,
     lineage: Lineage,
+    /// Whether it deletes a row between two entities. That goes with either of them in the database, so it may
+    /// be gone by now.
+    is_between: bool,
 }
 
 /// The columns that a statement reads back, and where it puts them once `save_changes` commits.
@@ -183,6 +186,7 @@ impl Change {
             ties,
             after: Some(KnownRow { unset, ..KnownRow::new(values, E::ROW_VERSION) }),
             lineage: Lineage::default(),
+            is_between: false,
         }
     }
 
@@ -290,6 +294,7 @@ impl Change {
             references,
             ties,
             lineage: Lineage::default(),
+            is_between: false,
         }
     }
 
@@ -339,6 +344,7 @@ impl Change {
             references: Reference::among::<E>(original, is_condition::<E>),
             ties: Ties::of::<E>(Some(original), None, |_| true),
             lineage: Lineage::default(),
+            is_between: E::LINKS_TO.is_some(),
         }
     }
 
@@ -361,7 +367,7 @@ impl Change {
     /// Whether the change must find its row: an update or delete that changes no row fails,
     /// as `DbUpdateConcurrencyException` does in Entity Framework.
     pub(crate) fn needs_row(&self) -> bool {
-        self.kind != Kind::Insert
+        self.kind != Kind::Insert && !self.is_between
     }
 
     pub(crate) fn is_insert(&self) -> bool {

@@ -189,6 +189,8 @@ struct Post {
 | `Author? Author` | `author: Option<Author>` | `None` without `include`. |
 | `Navigation(b => b.Owner).AutoInclude()` | `#[entity(auto_include)] owner: Author` | A field that is no `Option` always needs a value, so every query that returns the entity joins it. Without `#[entity(auto_include)]`, the derive warns about that. |
 | `[ForeignKey("AuthorId")]`, `[InverseProperty("Author")]` | `#[entity(navigation = author_id)]` | Needed only when several foreign keys lead to the same entity. |
+| `HasMany(p => p.Tags).WithMany(t => t.Posts)` | `#[entity(many_to_many)] tags: Vec<Tag>` | The table between is `post_tag` with `post_id` and `tag_id`. `many_to_many(table = "PostTag", key = "PostsId", related = "TagsId")` has the names of Entity Framework. With more columns, declare an entity for it. |
+| `post.Tags.Add(tag)`, `post.Tags.Remove(tag)` | `post.tags.push(tag)`, `post.tags.remove(0)`, then `db.post.update(&post)` | The same rows between are written. |
 | One SQL query, or `AsSplitQuery()` | Always one query for each navigation | No row is sent twice. In a transaction, all of them see the same state of the database. |
 
 Without `include`, a `Vec` is empty, as in Entity Framework. It does not tell whether there are posts.
@@ -433,7 +435,6 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Entity Framework | Instead |
 | --- | --- |
 | Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
-| Many-to-many relations without an entity for the table between | An entity for that table, then `include` and `then_include`. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
 | Owned and complex types, table inheritance, shadow properties | Fields of the entity itself. |

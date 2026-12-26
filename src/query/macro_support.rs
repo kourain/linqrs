@@ -7,6 +7,9 @@ use super::expr::{BinaryOp, Function, LikeKind, Node};
 use super::{Column, Entity, Expr, FromRow, FromValue, IntoExpr, Number, NumberType, QueryModel, Queryable, RawSql, RowReader, Scalar, SqlValue, Value};
 
 pub use super::entity::first_temporary_key;
+pub use super::many_to_many::{ManyToMany, links, links_mut};
+#[cfg(feature = "dbctx")]
+pub use super::many_to_many::table_between;
 pub use super::navigation::{ManyRelated, Memory, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
 #[cfg(feature = "dbctx")]
 pub use super::filters::{ContextFilters, TableFilters};
@@ -57,6 +60,25 @@ pub fn set_foreign_key<T: FromRow>(field: &mut T, key: Value) {
         *field = key;
     }
 }
+
+/// The constant of an entity with tables between it and others. Only a context creates tables.
+#[cfg(feature = "dbctx")]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __tables_between {
+    ($($marker:ty),*) => {
+        const TABLES_BETWEEN: &'static [fn() -> $crate::query::TableSchema] = &[$($crate::query::macro_support::table_between::<$marker>),*];
+    };
+}
+
+#[cfg(not(feature = "dbctx"))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __tables_between {
+    ($($marker:ty),*) => {};
+}
+
+pub use crate::__tables_between as tables_between;
 
 /// The value of a field that stands for "not set", so that the database uses the default of its column, as
 /// `default(T)` does in Entity Framework.

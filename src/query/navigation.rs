@@ -10,6 +10,7 @@ use std::marker::PhantomData;
 
 use super::expr::{BinaryOp, Node};
 use super::joins::{Hop, Origin, column};
+use super::many_to_many::Between;
 use super::required;
 use super::value::{ValueKey, is_empty};
 use super::{Entity, EntityValues, Expr, FromRow, IntoExpr, Ordered, QueryError, QueryModel, QueryOperand, Queryable, RowReader, Unordered, Value};
@@ -29,6 +30,8 @@ pub struct Link {
     pub(crate) on_dependent: bool,
     /// Whether the navigation is no `Option`, so that it holds an entity in any case.
     pub(crate) required: bool,
+    /// The table that relates the two, when neither has a foreign key to the other.
+    pub(crate) between: Option<Between>,
 }
 
 const OTHER_FIELD: &str = "no foreign key that relates the two entities of this navigation has the field that `navigation = ...` names";
@@ -45,9 +48,12 @@ impl Link {
                 single: false,
                 on_dependent: false,
                 required: false,
+                between: None,
             },
             None if field.is_some() => panic!("{}", OTHER_FIELD),
-            None => panic!("no foreign key leads from the entities of this navigation to the entity that has it: declare it with `#[entity(foreign_key = ...)]`"),
+            None => panic!(
+                "no foreign key leads from the entities of this navigation to the entity that has it: declare it with `#[entity(foreign_key = ...)]`, or mark the navigation with `#[entity(many_to_many)]` for a table between them"
+            ),
         }
     }
 
@@ -61,6 +67,7 @@ impl Link {
                 single: true,
                 on_dependent: true,
                 required: false,
+                between: None,
             },
             (None, Some(columns)) => Link {
                 entity: E::KEY,
@@ -68,6 +75,7 @@ impl Link {
                 single: true,
                 on_dependent: false,
                 required: false,
+                between: None,
             },
             (None, None) if field.is_some() => panic!("{}", OTHER_FIELD),
             (None, None) => panic!("no foreign key leads from one of the two entities of this navigation to the other: declare it with `#[entity(foreign_key = ...)]`"),
@@ -95,6 +103,7 @@ impl Link {
             single: true,
             on_dependent: true,
             required: true,
+            between: None,
         }
     }
 
@@ -515,9 +524,13 @@ impl<T: Entity> RelatedKeys<T> {
     pub(crate) fn into_query(self, depth: usize) -> Queryable<T> {
         let mut query = T::query();
         let model = query.model_mut();
+        let equal = |name, key| Node::Binary(BinaryOp::Eq, Box::new(column(name, None)), Box::new(key));
         for (&position, key) in self.link.related.iter().zip(self.keys) {
             let key = (0..=depth).fold(key, |key, _| Node::Outer(Box::new(key)));
-            model.restrict(Node::Binary(BinaryOp::Eq, Box::new(column(T::COLUMNS[position], None)), Box::new(key)));
+            model.restrict(match self.link.between {
+                Some(between) => between.contains(column(T::COLUMNS[position], None), equal(between.own_column(), Node::Outer(Box::new(key)))),
+                None => equal(T::COLUMNS[position], key),
+            });
         }
         for relations in &mut model.relations {
             relations.origin = Some(Origin {

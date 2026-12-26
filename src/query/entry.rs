@@ -145,7 +145,11 @@ impl<E: EntityValues, T: Entity, S: Clone> NavigationEntry<'_, E, T, S> {
         let keys: Vec<RowKey> = self.entities.iter().map(|entity| key_of(&entity.values(), 0, link.entity)).collect();
         let columns: Vec<Node> = link.related.iter().map(|&position| Node::column(T::COLUMNS[position])).collect();
         let mut model = (**model).clone();
-        model.restrict(semantics::condition(&model.source, sql::has_key(&columns, &distinct(&keys))));
+        let condition = match link.between {
+            Some(between) => between.contains(columns[0].clone(), sql::has_key(&[Node::column(between.own_column())], &distinct(&keys))),
+            None => sql::has_key(&columns, &distinct(&keys)),
+        };
+        model.restrict(semantics::condition(&model.source, condition));
         Queryable::from_parts(model, self.source.clone())
     }
 }
@@ -160,7 +164,7 @@ impl<E: EntityValues, T, S> NavigationEntry<'_, E, T, S> {
     pub fn load_on<X: Executor + ?Sized>(self, executor: &X) -> Result<(), QueryError> {
         let lookups = self.untracked();
         let loaded = read(&self.step, &lookups, executor)?;
-        fill(self.entities, self.step.navigation, loaded, lookups, &[], |_, _| ())
+        fill(self.entities, &self.step, loaded, lookups, &[], |_, _| ())
     }
 
     /// Runs the query on `executor` asynchronously, as [`load_on`](Self::load_on) does: a pool or a
@@ -172,7 +176,7 @@ impl<E: EntityValues, T, S> NavigationEntry<'_, E, T, S> {
     pub async fn load_on_async<X: AsyncExecutor + Copy>(self, executor: X) -> Result<(), QueryError> {
         let lookups = self.untracked();
         let loaded = read_async(&self.step, &lookups, executor).await?;
-        fill(self.entities, self.step.navigation, loaded, lookups, &[], |_, _| ())
+        fill(self.entities, &self.step, loaded, lookups, &[], |_, _| ())
     }
 
     fn untracked(&self) -> Vec<Lookup> {
@@ -198,8 +202,17 @@ async fn read_async<X: AsyncExecutor + Copy>(step: &Step, lookups: &[Lookup], ex
 
 /// Puts the rows into the navigation at `position` of the `entities`, without those that are `leaving`, and calls
 /// `done` for each entity that had some to look up.
-fn fill<E: Entity>(entities: Vec<&mut E>, position: usize, mut loaded: Loaded, mut lookups: Vec<Lookup>, leaving: &[bool], done: impl Fn(&E, Lookup)) -> Result<(), QueryError> {
-    let rows = |(entity, lookup): (usize, &mut Lookup)| lookup.choose(loaded.related(1, entity), &loaded.steps[1].rows, leaving);
+/// The rows between the entities and those that were `loaded`, for a navigation with `link` over such a table.
+fn rows_between(link: &Link, loaded: &Loaded) -> Option<Vec<Vec<Value>>> {
+    let between = link.between?;
+    Some(loaded.steps[1].rows.iter().map(|row| between.row_of(row, link.related[0])).collect())
+}
+
+fn fill<E: Entity>(entities: Vec<&mut E>, step: &Step, mut loaded: Loaded, mut lookups: Vec<Lookup>, leaving: &[bool], done: impl Fn(&E, Lookup)) -> Result<(), QueryError> {
+    let position = step.navigation;
+    let between = if let Rows::Query { link, .. } = &step.rows { rows_between(link, &loaded) } else { None };
+    let values = between.as_ref().unwrap_or(&loaded.steps[1].rows);
+    let rows = |(entity, lookup): (usize, &mut Lookup)| lookup.choose(loaded.related(1, entity), values, leaving);
     let rows: Vec<Vec<usize>> = lookups.iter_mut().enumerate().map(rows).collect();
     let step = &mut loaded.steps[1];
     step.uses = vec![0; step.rows.len()];
@@ -371,9 +384,9 @@ impl<R: Reader> RelatedVisitor for Holding<'_, R> {
 
 #[cfg(feature = "dbctx")]
 mod bound {
-    use super::{Lookup, NavigationEntry, fill, read, read_async};
+    use super::{Lookup, NavigationEntry, fill, read, read_async, rows_between};
     use crate::query::include::Step;
-    use crate::query::navigation::{Loaded, Rows};
+    use crate::query::navigation::{Link, Loaded, Rows};
     use crate::query::{AsyncExecutor, DataSource, EntityValues, Executor, QueryError};
 
     /// Whether the table was `as_no_tracking`.
@@ -395,10 +408,11 @@ mod bound {
             T: EntityValues,
         {
             let leaving = match &self.step.rows {
+                Rows::Query { link: link @ Link { between: Some(between), .. }, model } if !model.no_tracking => self.source.leaving_between(between, &rows_between(link, &loaded).unwrap_or_default()),
                 Rows::Query { link, model } if !link.on_dependent && !model.no_tracking => self.source.leaving::<T>(&loaded.steps[1].rows, link.related),
                 _ => Vec::new(),
             };
-            fill(self.entities, self.step.navigation, loaded, lookups, &leaving, |entity, lookup| self.source.track_loaded(entity, lookup))
+            fill(self.entities, &self.step, loaded, lookups, &leaving, |entity, lookup| self.source.track_loaded(entity, lookup))
         }
 
         /// Whether `load` has nothing to do, like `IsLoaded`: the context knows that a query has filled the

@@ -858,7 +858,7 @@ impl Snapshot {
 
     /// Whether an entity with `values` is like the one that was queued: they are the same, apart from
     /// the keys and the row version that it gets.
-    fn is_of<E: EntityValues>(&self, values: &[Value]) -> bool {
+    pub(crate) fn is_of<E: EntityValues>(&self, values: &[Value]) -> bool {
         self.values.iter().zip(values).enumerate().all(|(position, (queued, value))| match self.key_at(position) {
             // Another key of its own makes it another entity.
             Some(Key { own, generated: Some(generated), .. }) if E::GENERATED.contains(&position) => {
@@ -885,7 +885,7 @@ impl RelatedVisitorMut for AssignRelated<'_> {
         queued.reverse();
         for entity in entities {
             let values = entity.values();
-            if let Some(found) = queued.iter().rposition(|snapshot| snapshot.is_of::<T>(&values)) {
+            if let Some(found) = queued.iter().rposition(|snapshot| snapshot.is_of::<T>(&values) && entity.is_link_of(snapshot)) {
                 let snapshot = queued.remove(found);
                 self.assigned |= snapshot.assign(entity);
                 if let Some(version) = snapshot.version.as_ref().and_then(|slot| slot.get()) {

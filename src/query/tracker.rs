@@ -682,10 +682,15 @@ impl Tracker {
     /// Whether the row of `T` with `values` leaves the one to which it refers with the foreign key in `columns`: the
     /// pending changes delete it, or give it another one, or the next save finds that it cannot be without it.
     pub(crate) fn is_leaving<T: EntityValues>(&self, values: &[Value], columns: &[usize]) -> bool {
+        self.is_row_leaving(RowId::of::<T>(values), values, columns)
+    }
+
+    /// The same for the `row` with these values.
+    pub(crate) fn is_row_leaving(&self, row: Option<RowId>, values: &[Value], columns: &[usize]) -> bool {
         if self.pending.is_empty() && self.graphs.severed.is_empty() {
             return false;
         }
-        RowId::of::<T>(values).is_some_and(|row| {
+        row.is_some_and(|row| {
             let leaves = |known: &Option<KnownRow>| known.as_ref().is_none_or(|known| !known.has_same(columns, values));
             self.severed_from(&row) == Some(columns) || self.pending.get(&row).is_some_and(leaves)
         })

@@ -72,6 +72,13 @@ pub trait DataSource: Clone {
         vec![false; rows.len()]
     }
 
+    /// The same for the rows of a table between two entities, which leave the one with the navigation.
+    #[doc(hidden)]
+    fn leaving_between(&self, between: &super::many_to_many::Between, rows: &[Vec<Value>]) -> Vec<bool> {
+        let _ = between;
+        vec![false; rows.len()]
+    }
+
     /// Records what `load` has put into the navigation of `entity` for this `lookup`.
     #[doc(hidden)]
     fn track_loaded<E: EntityValues>(&self, entity: &E, lookup: Lookup) {

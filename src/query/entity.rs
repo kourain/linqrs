@@ -247,6 +247,22 @@ pub trait EntityValues: Entity {
         let _ = (position, value);
     }
 
+    /// The tables between this entity and others that have no entity, for `#[entity(many_to_many)]`.
+    #[cfg(feature = "dbctx")]
+    #[doc(hidden)]
+    const TABLES_BETWEEN: &'static [fn() -> super::TableSchema] = &[];
+
+    /// For a row of such a table, the table of the entity to which it leads. An error is about that one.
+    #[doc(hidden)]
+    const LINKS_TO: Option<&'static str> = None;
+
+    /// Whether such a row leads to the entity that `snapshot`, one of a row between, had.
+    #[doc(hidden)]
+    fn is_link_of(&self, snapshot: &super::Snapshot) -> bool {
+        let _ = snapshot;
+        true
+    }
+
     /// The names of the fields in the order of [`COLUMNS`](Entity::COLUMNS), where a column has
     /// another name than its field.
     #[doc(hidden)]

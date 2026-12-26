@@ -2,13 +2,13 @@
 //! Framework.
 
 use proc_macro2::{Span, TokenStream};
-use quote::{quote, quote_spanned};
+use quote::{format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
 use syn::spanned::Spanned;
-use syn::{Field, GenericArgument, Ident, PathArguments, Token, Type};
+use syn::{Field, GenericArgument, Ident, LitStr, PathArguments, Token, Type, token};
 
-use crate::entity::ungrouped;
+use crate::entity::{snake_case, ungrouped};
 
 /// The options of `#[entity(...)]` on a navigation.
 #[derive(Default)]
@@ -19,6 +19,46 @@ pub struct Options {
     key: Option<Ident>,
     /// Where `auto_include` is.
     auto_include: Option<Span>,
+    /// What `many_to_many` says of the table between.
+    many_to_many: Option<ManyToMany>,
+}
+
+/// The names of the table between two entities, as far as they are given.
+struct ManyToMany {
+    span: Span,
+    table: Option<LitStr>,
+    /// The column that refers to the entity with the navigation.
+    key: Option<LitStr>,
+    /// The one that refers to the related entity.
+    related: Option<LitStr>,
+}
+
+impl ManyToMany {
+    fn parse(meta: &ParseNestedMeta<'_>) -> syn::Result<Self> {
+        let mut found = ManyToMany { span: meta.path.span(), table: None, key: None, related: None };
+        if meta.input.peek(token::Paren) {
+            meta.parse_nested_meta(|meta| {
+                let option = match meta.path.get_ident() {
+                    Some(name) if name == "table" => &mut found.table,
+                    Some(name) if name == "key" => &mut found.key,
+                    Some(name) if name == "related" => &mut found.related,
+                    _ => return Err(meta.error("expected `table = \"...\"`, `key = \"...\"` for the column that refers to this entity, or `related = \"...\"` for the other one")),
+                };
+                *option = Some(meta.value()?.parse()?);
+                Ok(())
+            })?;
+        }
+        Ok(found)
+    }
+}
+
+/// The table between two entities, for one navigation.
+struct Between {
+    table: String,
+    /// In the order of their names, so that both sides have the same.
+    columns: [String; 2],
+    /// The position of the column that refers to the related entity.
+    related: usize,
 }
 
 impl Options {
@@ -31,6 +71,8 @@ impl Options {
             }
         } else if meta.path.is_ident("auto_include") {
             self.auto_include = Some(meta.path.span());
+        } else if meta.path.is_ident("many_to_many") {
+            self.many_to_many = Some(ManyToMany::parse(meta)?);
         } else {
             return Ok(false);
         }
@@ -39,7 +81,7 @@ impl Options {
 
     /// Whether the field is said to be a navigation.
     pub fn is_given(&self) -> bool {
-        self.navigation.is_some() || self.auto_include.is_some()
+        self.navigation.is_some() || self.auto_include.is_some() || self.many_to_many.is_some()
     }
 }
 
@@ -124,27 +166,63 @@ pub struct Navigation<'a> {
     key: Option<String>,
     /// Whether the program says that every query shall load it.
     auto_include: bool,
+    /// The table between, for one with `many_to_many`.
+    between: Option<Between>,
 }
 
 impl<'a> Navigation<'a> {
     /// `of_column` is where the field has an option that is about a column.
-    pub fn new(field: &'a Field, options: &Options, shape: Shape<'a>, of_column: Option<Span>) -> syn::Result<Self> {
+    pub fn new(owner: &Ident, field: &'a Field, options: &Options, shape: Shape<'a>, of_column: Option<Span>) -> syn::Result<Self> {
         let name = field.ident.as_ref().expect("named field");
         if let Some(place) = of_column {
-            return Err(syn::Error::new(place, format!("`{name}` holds related entities and is no column: on it, `#[entity(...)]` takes `navigation` and `auto_include`")));
+            return Err(syn::Error::new(place, format!("`{name}` holds related entities and is no column: on it, `#[entity(...)]` takes `navigation`, `many_to_many` and `auto_include`")));
         }
         if let Some(place) = options.auto_include
             && shape.kind != Kind::Required
         {
             return Err(syn::Error::new(place, "`auto_include` is for a navigation that is neither an `Option` nor a `Vec`: only `include` loads this one"));
         }
+        let between = options.many_to_many.as_ref().map(|names| Self::between(owner, names, &shape, options)).transpose()?;
         Ok(Navigation {
+            between,
             field,
             name,
             shape,
             key: options.key.as_ref().map(|key| key.unraw().to_string()),
             auto_include: options.auto_include.is_some(),
         })
+    }
+
+    /// The names of the table between, as both sides find them: those of the two types, in their order.
+    fn between(owner: &Ident, names: &ManyToMany, shape: &Shape<'_>, options: &Options) -> syn::Result<Between> {
+        let error = |message: &str| Err(syn::Error::new(names.span, message));
+        let Some(entity) = name_of(shape.entity).filter(|_| shape.kind == Kind::Many) else {
+            return error("`many_to_many` is for a `Vec<T>` of entities");
+        };
+        if options.key.is_some() {
+            return error("`many_to_many` uses no foreign key of the two entities, so `navigation` names none");
+        }
+        let (own, other) = (snake_case(&owner.unraw().to_string()), snake_case(&entity.unraw().to_string()));
+        if own == other && (names.key.is_none() || names.related.is_none()) {
+            return error("both sides are the same entity, so name the two columns, as in `many_to_many(key = \"follower_id\", related = \"followed_id\")`");
+        }
+        let name = |given: &Option<LitStr>, default: String| given.as_ref().map_or(default, LitStr::value);
+        let (key, related) = (name(&names.key, format!("{own}_id")), name(&names.related, format!("{other}_id")));
+        if key.eq_ignore_ascii_case(&related) {
+            return error("`key` and `related` are two columns, so they have two names");
+        }
+        let is_first = related < key;
+        let table = if own < other { format!("{own}_{other}") } else { format!("{other}_{own}") };
+        Ok(Between {
+            table: name(&names.table, table),
+            related: usize::from(!is_first),
+            columns: if is_first { [related, key] } else { [key, related] },
+        })
+    }
+
+    /// The type that stands for the table between.
+    fn marker(&self, owner: &Ident) -> Ident {
+        format_ident!("{}{}Between", owner, self.name.unraw().to_string())
     }
 
     fn key(&self) -> TokenStream {
@@ -158,6 +236,10 @@ impl<'a> Navigation<'a> {
     /// compiled.
     fn link(&self, owner: &Ident) -> TokenStream {
         let (entity, key) = (self.shape.entity, self.key());
+        if let Some(Between { related, .. }) = &self.between {
+            let marker = self.marker(owner);
+            return quote_spanned!(self.field.ty.span()=> ::linqrs::query::Link::many_to_many::<#owner, #marker, #entity, #related>());
+        }
         let function = match self.shape.kind {
             Kind::Many => quote!(to_many),
             Kind::One => quote!(to_one),
@@ -203,9 +285,12 @@ pub struct Expansion {
     pub is_missing: TokenStream,
     /// In `impl SqlRow`.
     pub required: TokenStream,
+    /// In `impl EntityValues`.
+    pub tables_between: TokenStream,
 }
 
-pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
+/// `key` is the only field of the key of `owner`, if it has just one.
+pub fn expand(owner: &Ident, key: Option<&Ident>, navigations: &[Navigation<'_>]) -> syn::Result<Expansion> {
     let mut expansion = Expansion {
         items: TokenStream::new(),
         handle_fields: Vec::new(),
@@ -215,16 +300,42 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
         reads: Vec::new(),
         is_missing: TokenStream::new(),
         required: TokenStream::new(),
+        tables_between: TokenStream::new(),
     };
     if navigations.is_empty() {
-        return expansion;
+        return Ok(expansion);
     }
+    let mut between = Vec::new();
     let (mut required, mut defaults, mut loads, mut keeps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut visits, mut changes) = (Vec::new(), Vec::new());
     for (position, navigation) in navigations.iter().enumerate() {
         let (name, vis, entity) = (navigation.name, &navigation.field.vis, navigation.shape.entity);
         let link = navigation.link(owner);
         let span = navigation.field.ty.span();
+        if let Some(Between { table, columns: [first, second], related }) = &navigation.between {
+            // The two ends of a relation of the entity to itself have one table.
+            let is_other_end = |other: &Between| other.columns == [first.as_str(), second.as_str()] && other.related != *related;
+            if navigations[..position].iter().filter_map(|other| other.between.as_ref()).any(|other| other.table.eq_ignore_ascii_case(table) && !is_other_end(other)) {
+                return Err(syn::Error::new(span, format!("another navigation has the table `{table}` between its entities too: name another one, as in `many_to_many(table = \"...\")`")));
+            }
+            let marker = navigation.marker(owner);
+            let (one, other) = if *related == 0 { (quote!(#entity), quote!(#owner)) } else { (quote!(#owner), quote!(#entity)) };
+            expansion.items.extend(quote_spanned! {span=>
+                #[doc(hidden)]
+                #[allow(non_camel_case_types)]
+                struct #marker;
+
+                impl ::linqrs::query::macro_support::ManyToMany for #marker {
+                    type First = #one;
+                    type Second = #other;
+                    const TABLE: &'static str = #table;
+                    const COLUMNS: &'static [&'static str] = &[#first, #second];
+                }
+
+                const _: () = ::linqrs::query::macro_support::check_table_name(#table);
+            });
+            between.push(marker);
+        }
         // A constant is evaluated wherever the entity is, so that a wrong navigation does not compile.
         expansion.items.extend(quote_spanned!(span=> const _: ::linqrs::query::Link = #link;));
         expansion.items.extend(navigation.warning(owner));
@@ -248,8 +359,29 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
             Kind::One => quote!(::linqrs::query::macro_support::Memory::of_one(self.#name.is_some())),
             Kind::Required => quote!(::linqrs::query::macro_support::Memory::of_one(true)),
         };
-        visits.push(quote!(visitor.visit(#position, const { #link }, #memory, #entities);));
-        changes.push(quote!(visitor.visit(#position, #entities_mut);));
+        match &navigation.between {
+            Some(Between { related, .. }) => {
+                let marker = navigation.marker(owner);
+                let key = key.ok_or_else(|| syn::Error::new(span, "`many_to_many` needs a key of one field: declare an entity for the table between"))?;
+                let key = quote!(::linqrs::query::SqlValue::to_value(&self.#key));
+                visits.push(quote! {
+                    visitor.visit(
+                        #position,
+                        const { ::linqrs::query::Link::to_rows_between::<#owner, #related>() },
+                        #memory,
+                        ::linqrs::query::macro_support::links::<#marker, #entity, #related>(#key, &self.#name).iter(),
+                    );
+                });
+                changes.push(quote! {
+                    let key = #key;
+                    visitor.visit(#position, ::linqrs::query::macro_support::links_mut::<#marker, #entity, #related>(key, &mut self.#name).iter_mut());
+                });
+            }
+            None => {
+                visits.push(quote!(visitor.visit(#position, const { #link }, #memory, #entities);));
+                changes.push(quote!(visitor.visit(#position, #entities_mut);));
+            }
+        }
         keeps.push(quote! {
             if const { #link }.is_same(&new, &old) {
                 ::core::mem::swap(&mut self.#name, &mut other.#name);
@@ -299,6 +431,9 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
             #(#changes)*
         }
     };
+    if !between.is_empty() {
+        expansion.tables_between = quote!(::linqrs::query::macro_support::tables_between!(#(#between),*););
+    }
     if !required.is_empty() {
         expansion.entity_items.extend(quote!(const REQUIRED: &'static [::linqrs::query::Required] = &[#(#required),*];));
         expansion.required = quote!(const REQUIRED: &'static [::linqrs::query::Required] = <Self as ::linqrs::query::Entity>::REQUIRED;);
@@ -308,7 +443,44 @@ pub fn expand(owner: &Ident, navigations: &[Navigation<'_>]) -> Expansion {
             }
         };
     }
-    expansion
+    Ok(expansion)
+}
+
+#[cfg(test)]
+mod many_to_many_tests {
+    use syn::{DeriveInput, parse_quote};
+
+    fn expand(input: DeriveInput) -> Result<String, String> {
+        crate::entity::expand(&input).map(|tokens| tokens.to_string().replace(' ', "")).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn both_sides_name_one_table() {
+        let post = expand(parse_quote!(struct BlogPost { id: i64, #[entity(many_to_many)] tags: Vec<models::Tag> })).unwrap();
+        let tag = expand(parse_quote!(struct Tag { id: i64, #[entity(many_to_many)] posts: Vec<BlogPost> })).unwrap();
+        let names = "constTABLE:&'staticstr=\"blog_post_tag\";constCOLUMNS:&'static[&'staticstr]=&[\"blog_post_id\",\"tag_id\"];";
+        assert!(post.contains(names) && tag.contains(names), "{post}");
+        assert!(post.contains("typeFirst=BlogPost;typeSecond=models::Tag;") && tag.contains("typeFirst=BlogPost;typeSecond=Tag;"), "{tag}");
+        // Names of their own, as those of Entity Framework.
+        let post = expand(parse_quote!(struct Post { id: i64, #[entity(many_to_many(table = "PostTag", key = "PostsId", related = "TagsId"))] tags: Vec<Tag> })).unwrap();
+        assert!(post.contains("\"PostTag\";constCOLUMNS:&'static[&'staticstr]=&[\"PostsId\",\"TagsId\"];"), "{post}");
+    }
+
+    #[test]
+    fn what_it_cannot_relate_is_an_error() {
+        for (input, message) in [
+            (parse_quote!(struct Post { id: i64, #[entity(many_to_many)] tag: Option<Tag> }), "`many_to_many` is for a `Vec<T>` of entities"),
+            (parse_quote!(struct Post { id: i64, #[entity(many_to_many, navigation = id)] tags: Vec<Tag> }), "uses no foreign key"),
+            (parse_quote!(struct Person { id: i64, #[entity(many_to_many)] friends: Vec<Person> }), "both sides are the same entity"),
+            (parse_quote!(struct Post { id: i64, #[entity(many_to_many(key = "a", related = "A"))] tags: Vec<Tag> }), "two names"),
+            (parse_quote!(struct Post { id: i64, #[entity(many_to_many(column = "a"))] tags: Vec<Tag> }), "expected `table = \"...\"`"),
+            (parse_quote!(struct Post { id: i64, #[entity(many_to_many)] tags: Vec<Tag>, #[entity(many_to_many)] hidden: Vec<Tag> }), "another navigation has the table `post_tag`"),
+            (parse_quote!(struct Post { #[entity(key)] a: i64, #[entity(key)] b: i64, #[entity(many_to_many)] tags: Vec<Tag> }), "needs a key of one field"),
+        ] {
+            let error = expand(input).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -375,7 +547,7 @@ mod tests {
         let auto = "`auto_include` is for a navigation that is neither an `Option` nor a `Vec`: only `include` loads this one";
         assert_eq!(error(parse_quote!(struct Blog { id: i64, #[entity(auto_include)] posts: Vec<Post> })), auto);
         assert_eq!(error(parse_quote!(struct Blog { id: i64, #[entity(auto_include)] header: Option<Header> })), auto);
-        let column = "`posts` holds related entities and is no column: on it, `#[entity(...)]` takes `navigation` and `auto_include`";
+        let column = "`posts` holds related entities and is no column: on it, `#[entity(...)]` takes `navigation`, `many_to_many` and `auto_include`";
         for option in ["column = \"p\"", "key", "index", "foreign_key = Post"] {
             let option: proc_macro2::TokenStream = option.parse().unwrap();
             assert_eq!(error(parse_quote!(struct Blog { id: i64, #[entity(#option)] posts: Vec<Post> })), column);

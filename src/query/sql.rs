@@ -1,7 +1,8 @@
 use super::expr::{AggregateFunction, Assignment, BinaryOp, DateMath, Function, LikeKind, NO_DATE_MATH, Node};
 use super::filters::ContextFilters;
-use super::joins::UNJOINED;
-use super::queryable::and;
+use super::joins::{UNJOINED, column};
+use super::navigation::Link;
+use super::queryable::{and, join_operand};
 use super::required::columns_of;
 use super::scope::Scopes;
 use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, ValueKind, semantics};
@@ -73,16 +74,32 @@ pub(crate) fn context_of(model: &QueryModel) -> ContextFilters {
     model.relations.first().map(|relations| relations.filters.clone()).unwrap_or_default()
 }
 
-/// The rows of `model`, a query of the table with `columns`, whose values at the positions `key` are
-/// one of `keys`, for an include. The paging of `model` counts the rows of each key on their own, as
+/// The rows of `model`, a query of the table with `columns`, whose values in the columns of `link` are
+/// one of `keys`, for an include. Over a table between, each row has the key of the other entity after its
+/// columns. The paging of `model` counts the rows of each key on their own, as
 /// `Skip` and `Take` in a filtered include do: the rows are numbered by key, as Entity Framework
 /// numbers them.
-pub(crate) fn rows_of_keys<D: Dialect + ?Sized>(dialect: &D, model: &QueryModel, columns: &'static [&'static str], key: &[usize], keys: &[Vec<Value>]) -> SqlQuery {
-    let projection = columns_of(columns, model.relations.first().map_or(&[], |relations| relations.required));
+pub(crate) fn rows_of_keys<D: Dialect + ?Sized>(dialect: &D, model: &QueryModel, columns: &'static [&'static str], link: &Link, keys: &[Vec<Value>]) -> SqlQuery {
+    let mut projection = columns_of(columns, model.relations.first().map_or(&[], |relations| relations.required));
     let mut model = model.with_required().into_owned();
     let is_paged = model.is_paged();
     let (skip, take) = (model.skip.take(), model.take.take());
-    let key: Vec<Node> = key.iter().map(|&position| projection[position].clone()).collect();
+    let mut key: Vec<Node> = link.related.iter().map(|&position| projection[position].clone()).collect();
+    if let Some(between) = link.between {
+        let position = model.source.tables() as u8;
+        let source = std::mem::replace(&mut model.source, between.source(None));
+        let left = if matches!(source, Source::Join { .. }) { source } else { join_operand(QueryModel::new(source), 0) };
+        let own = column(between.own_column(), Some(position));
+        model.source = Source::Join {
+            kind: JoinKind::Inner,
+            left: Box::new(left),
+            right: Box::new(between.source(Some(position))),
+            on: Some(Node::Binary(BinaryOp::Eq, Box::new(column(columns[link.related[0]], Some(0))), Box::new(column(between.related_column(), Some(position))))),
+        };
+        projection.push(own.clone());
+        model.projection = Some(projection.clone());
+        key = vec![own];
+    }
     model.filter = and(model.filter.take(), Some(has_key(&key, keys)));
     let mut writer = Writer::new(dialect);
     if is_paged {

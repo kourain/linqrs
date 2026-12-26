@@ -205,7 +205,8 @@ impl RelatedVisitor for Filled<'_> {
                 None => Snapshot::of_related(entity),
                 // The program has put it there, and there is a row that says so. What it was before, its row tells.
                 Some(key) if found.contains(key) && !self.had.contains(key) => Snapshot {
-                    is_partial: !T::KEY.is_empty(),
+                    // Of a row between two entities, its key is everything, and only now the context learns of it.
+                    is_partial: !T::KEY.is_empty() && T::LINKS_TO.is_none(),
                     ..Snapshot::queued::<T>(entity.values().into(), Vec::new())
                 },
                 Some(_) => continue,

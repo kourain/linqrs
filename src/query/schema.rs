@@ -23,6 +23,8 @@ pub struct TableSchema {
     defaults: Vec<Option<String>>,
     indexes: Vec<String>,
     foreign_keys: &'static [ForeignKey],
+    /// The tables between this one and others.
+    between: &'static [fn() -> TableSchema],
 }
 
 /// Two tables are equal when the statements that create them are.
@@ -97,6 +99,7 @@ impl TableSchema {
             defaults: (0..E::COLUMNS.len()).map(E::default_sql).collect(),
             indexes: indexes::<E>().iter().map(create_index::<E>).collect(),
             foreign_keys: E::FOREIGN_KEYS,
+            between: E::TABLES_BETWEEN,
         }
     }
 
@@ -267,7 +270,7 @@ fn create_index<E: EntityValues>(index: &Index) -> String {
 
 /// The tables of a context whose `Table` fields have the tables `own`: these, and those that their
 /// foreign keys reach, as Entity Framework adds an entity type that a relationship reaches to the
-/// model. Each comes after the ones it refers to, unless they refer to each other.
+/// model, with the tables between two of them. Each comes after the ones it refers to, unless they refer to each other.
 pub fn context_tables(own: Vec<TableSchema>) -> Vec<TableSchema> {
     let find = |tables: &[TableSchema], name: &str| tables.iter().position(|table| table.name.eq_ignore_ascii_case(name));
     let mut tables: Vec<TableSchema> = Vec::new();
@@ -279,7 +282,13 @@ pub fn context_tables(own: Vec<TableSchema>) -> Vec<TableSchema> {
     }
     let mut next = 0;
     while let Some(table) = tables.get(next) {
-        for key in table.foreign_keys {
+        for between in table.between {
+            let between = between();
+            if find(&tables, between.name).is_none() {
+                tables.push(between);
+            }
+        }
+        for key in tables[next].foreign_keys {
             if find(&tables, key.principal.table).is_none() {
                 tables.push((key.principal.schema)());
             }

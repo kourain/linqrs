@@ -733,7 +733,7 @@ impl<'t> Pass<'t> {
                 return self.insert(entity, given, Some(again), true, Some(step)).snapshot;
             }
             Found::Saved(saved) => {
-                self.tracker.graphs.miss_key(self.row.clone(), T::TABLE);
+                self.tracker.graphs.miss_key(self.row.clone(), T::LINKS_TO.unwrap_or(T::TABLE));
                 return saved;
             }
             Found::Known(known) => return known,
@@ -952,10 +952,11 @@ impl<'t> Pass<'t> {
     }
 
     /// Where `entity` is in memory. `0` when it is a part of the one that the call was given, as the one in an
-    /// `Option` is: then another graph in the same variable has another one there.
-    fn address<T>(&self, entity: &T, is_root: bool) -> usize {
+    /// `Option` is: then another graph in the same variable has another one there. A row between two entities
+    /// is nowhere in the program.
+    fn address<T: EntityValues>(&self, entity: &T, is_root: bool) -> usize {
         let address = address_of(entity);
-        if is_root || !self.root.contains(&address) { address } else { 0 }
+        if is_root || !(self.root.contains(&address) || T::LINKS_TO.is_some()) { address } else { 0 }
     }
 
     /// The entities among `related` that the navigations of the same one had `before`, each with whether the
