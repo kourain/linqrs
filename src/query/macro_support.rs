@@ -58,6 +58,45 @@ pub fn set_foreign_key<T: FromRow>(field: &mut T, key: Value) {
     }
 }
 
+/// The value of a field that stands for "not set", so that the database uses the default of its column, as
+/// `default(T)` does in Entity Framework.
+#[diagnostic::on_unimplemented(
+    message = "no value of `{Self}` stands for \"not set\", which a column with a default needs",
+    note = "say which one does with `sentinel = ...`, or make the field an `Option`"
+)]
+pub trait Unset: Sized {
+    fn unset() -> Self;
+}
+
+#[diagnostic::do_not_recommend]
+impl<T: Default> Unset for T {
+    fn unset() -> Self {
+        T::default()
+    }
+}
+
+/// The value of a column of type `T` that `#[entity(default = ...)]` or `sentinel = ...` gives.
+pub fn given_value<T, V: SqlValue<T> + ?Sized>(value: &V) -> Value {
+    value.to_value()
+}
+
+/// The `value` that the database made, as a field of type `T` has it: a flag instead of a number.
+pub fn read_made<T: FromRow + SqlValue<T>>(value: Value) -> Result<Value, super::QueryError> {
+    T::from_row(&mut RowReader::new(vec![value])).map(|value| value.to_value())
+}
+
+/// The SQL of `value` as a default.
+pub fn default_literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Bool(flag) => i32::from(*flag).to_string(),
+        Value::Int(number) => number.to_string(),
+        Value::Float(number) => format!("{number:?}"),
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Blob(bytes) => format!("X'{}'", bytes.iter().map(|byte| format!("{byte:02X}")).collect::<String>()),
+    }
+}
+
 /// Panics for the number of an enum's variant that an integer column cannot hold. In a constant,
 /// as `#[derive(DbEnum)]` calls it, that is a compile error.
 pub const fn check_variant_number(number: i128) {

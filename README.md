@@ -809,8 +809,9 @@ What the entities do not tell, `migrations add` asks for, and writes nothing unt
 
 - There is no snapshot of the model. The migrations run in a new database in memory, whose tables are compared with those of the entities. So SQL written by hand counts, and two branches that each add a migration have no conflict in a file: `has_pending_model_changes` in a test tells whether both together still make the model.
 - Entity Framework takes a column that is gone and a new one of the same type for a rename, and may be wrong. Here you say so.
-- A change that `ALTER TABLE` cannot make on SQLite, such as another type, `NOT NULL` or a foreign key, creates the table anew and copies its rows, as in Entity Framework. The indexes, triggers and views on it and the defaults of its columns stay, and so does the sequence of the key, so that the key of a deleted row is not given again. A table with a `CHECK`, a `COLLATE`, a generated column or another part that would be lost is not rebuilt: write that migration by hand.
-- What an entity cannot say, such as a trigger, a view, a default or an index on an expression, is no change of the model. Types are compared as SQLite uses them, so `VARCHAR(50)` is `TEXT`, and a field that changes from a date to a GUID, which are both `TEXT`, is not seen.
+- A change that `ALTER TABLE` cannot make on SQLite, such as another type, `NOT NULL` or a foreign key, creates the table anew and copies its rows, as in Entity Framework. The indexes, triggers and views on it and the defaults of its columns stay, and so does the sequence of the key, so that the key of a deleted row is not given again. A table with a `CHECK` without a name, a `COLLATE`, an `ON UPDATE` or another part that would be lost is not rebuilt: write that migration by hand.
+- [Defaults, computed columns and checks](#defaults-computed-columns-and-checks) are compared too. The rows that exist get the default of a new column. A default that only the database has stays, also when the entity has lost it, since `add` writes the column then.
+- What an entity cannot say, such as a trigger, a view, a `CHECK` without a name or an index on an expression, is no change of the model. Types are compared as SQLite uses them, so `VARCHAR(50)` is `TEXT`, and a field that changes from a date to a GUID, which are both `TEXT`, is not seen.
 - A table that only your own SQL knows would be dropped as one that has lost its entity. Name it on the context: `#[db_context(exclude_from_migrations("audit"))]`.
 - The file has run on empty tables when it is written, but not on your rows: two rows with one value fail a new unique index when the database is updated, and the migration is rolled back.
 - There is no `Down`. To take a migration back that was applied, change the entities back and add another one.
@@ -862,6 +863,43 @@ struct Post {
 - `save_changes` knows them, as in Entity Framework, so the order of the calls does not matter: it writes a row after the rows it refers to, deletes it before them, and lets it take a unique value after another row gave it up. An order that the database accepts stays as it is. Two rows that swap unique values need a third value in between, as in Entity Framework.
 - The context knows only what its changes say, and leaves the rest to the order of the calls: which rows a `Cascade` takes along, which ones a filter leaves out of an index, and where a row was before that it did not load. With `SetNull`, a row can be written before or after the delete of the one it refers to, so nothing moves.
 - A delete does not change the entities that the context tracks, so there is no `ClientSetNull` or `ClientCascade`: load the rows that `SetNull` changed again before you update them. What becomes of an entity that you take out of a list is [another matter](#saving-a-changed-graph).
+
+### Defaults, computed columns and checks
+
+The database makes the value of a column with a default when it is not set, and that of a computed column always:
+
+```rust
+#[derive(Entity, Default)]
+#[entity(table = "products", check("CK_sale", "sale_price <= price"))]    // HasCheckConstraint("CK_sale", "...")
+struct Product {
+    id: i64,
+    name: String,
+    #[entity(check = "price >= 0")]                         // CK_products_price
+    price: f64,
+    sale_price: f64,
+    #[entity(default = 3)]                                  // HasDefaultValue(3)
+    stars: i32,
+    #[entity(default = true)]
+    active: bool,
+    #[entity(default_sql = "datetime('now')")]              // HasDefaultValueSql("datetime('now')")
+    created_at: String,
+    #[entity(computed = "price - sale_price", stored)]      // HasComputedColumnSql("price - sale_price", stored: true)
+    discount: f64,
+}
+
+let mut product = Product { name: "Lamp".into(), price: 20.0, sale_price: 15.0, active: true, ..Product::default() };
+let added = db.product.add(&product);       // INSERT INTO "products" ("name", "price", "sale_price") ... RETURNING "id", "stars", ...
+db.save_changes_async().await?;
+added.assign_key(&mut product);             // the id, stars: 3, created_at and discount: 5.0
+```
+
+- As in Entity Framework, `add` leaves a column with a default to the database while its field has the value that stands for "not set": `Default::default()`, which is `0`, `false`, an empty text or `None`, and for a `bool` whose default is `true`, `true`. So `stars: 0` becomes 3. When 0 is a value of its own, name another one: `#[entity(default = 3, sentinel = -1)]`. A type without `Default`, such as a date, needs a `sentinel` or an `Option`.
+- `update` writes a column with a default like any other, also with `0`. No change writes a computed column, whatever the field has.
+- `assign_key` writes the values into the entity, and after an `update` those of the computed columns, as `add` and `update` only borrow it. An entity without them is still understood: what stands for "not set" is no change. When the program sets its key and a query has returned the row too, the context cannot tell the two copies apart, and `save_changes` returns `QueryError::DefaultsNotAssigned`.
+- The SQL names columns, not fields. `computed`, `default_sql` and `check` are for SQLite, and it checks them when the table is created.
+- A computed column has the type of its field in the database, so that a `Decimal` compares as a number. Entity Framework gives it none.
+- A key, a foreign key, a row version and a concurrency token cannot have a default or be computed, since the context has to know them. Entity Framework allows it for a key.
+- A row that a check refuses fails the save with the error of the database, which names the check. Correct the entity and save again.
 
 ### New rows that refer to each other
 

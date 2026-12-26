@@ -204,6 +204,49 @@ pub trait EntityValues: Entity {
     /// `#[entity(foreign_key = ...)]`. `save_changes` writes a row after the one it refers to.
     const FOREIGN_KEYS: &'static [ForeignKey] = &[];
 
+    /// The positions of the columns with a default: those of `#[entity(default = ...)]` and
+    /// `#[entity(default_sql = "...")]`. `add` leaves such a column to the database when the field has the
+    /// value that stands for "not set".
+    #[doc(hidden)]
+    const DEFAULTS: &'static [usize] = &[];
+
+    /// The columns that the database calculates, with their SQL and whether it is stored, for
+    /// `#[entity(computed = "...")]`. No change writes them.
+    #[doc(hidden)]
+    const COMPUTED: &'static [(usize, &'static str, bool)] = &[];
+
+    /// The names and conditions of the `CHECK` constraints of the table.
+    #[doc(hidden)]
+    const CHECKS: &'static [(&'static str, &'static str)] = &[];
+
+    /// The SQL of the default of the column at `position`, as it stands after `DEFAULT`.
+    #[doc(hidden)]
+    fn default_sql(position: usize) -> Option<String> {
+        let _ = position;
+        None
+    }
+
+    /// Whether `value` stands for "not set" in the column at `position`, one with a default.
+    #[doc(hidden)]
+    fn is_unset(position: usize, value: &super::Value) -> bool {
+        let _ = (position, value);
+        false
+    }
+
+    /// The `value` that the database made, as [`values`](Self::values) has it once it is in the field at
+    /// `position`. Fails when that cannot hold it.
+    #[doc(hidden)]
+    fn read_made(position: usize, value: super::Value) -> Result<super::Value, super::QueryError> {
+        let _ = position;
+        Ok(value)
+    }
+
+    /// Writes `value`, which the database made, into the field at `position`.
+    #[doc(hidden)]
+    fn set_made(&mut self, position: usize, value: super::Value) {
+        let _ = (position, value);
+    }
+
     /// The names of the fields in the order of [`COLUMNS`](Entity::COLUMNS), where a column has
     /// another name than its field.
     #[doc(hidden)]

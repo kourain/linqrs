@@ -69,6 +69,7 @@ impl Tracker {
                 ..Lineage::default()
             };
             let change = self.with_keys(Change::insert_values::<E>(values)).of(lineage);
+
             let (key, queued) = (change.returning_slot().cloned(), change.queued_row().and_then(RowId::number));
             let values = change.values().filter(|_| !keys.is_empty()).cloned();
             self.queue_with_keys(change);
@@ -527,6 +528,7 @@ impl<'t> Pass<'t> {
         let lineage = self.lineage(number, step);
         let change = self.tracker.with_keys(Change::insert_values::<E>(values)).of(lineage);
         let (key, queued) = (change.returning_slot().cloned(), change.queued_row().and_then(RowId::number));
+        let (unset, made) = (change.unset().cloned(), change.made_slot().cloned());
         if let Some((generated, &position)) = change.generated().zip(E::GENERATED.first())
             && !keys.iter().any(|key| key.position == position)
         {
@@ -576,6 +578,8 @@ impl<'t> Pass<'t> {
             copy,
             origin: before.as_ref().map_or(copy, Before::origin),
             number,
+            unset,
+            made,
             address: self.address(entity, step.is_none()),
             is_alone: step.is_none(),
             related,
@@ -641,6 +645,7 @@ impl<'t> Pass<'t> {
             }
         };
 
+        let unset = before.as_ref().filter(|before| before.reset.is_none()).and_then(|before| before.snapshot.still_unset(&given));
         let (values, keys, holder_key): (Arc<[Value]>, _, _) = (given.values.into(), given.keys, given.holder_key);
         let mut whole = self.tracker.whole_lists(row, before.as_ref().map(|before| &*before.snapshot));
         let mut others = before.as_ref().filter(|_| whole != Lists::default()).and_then(|before| self.tracker.others(row, entity, before));
@@ -668,11 +673,13 @@ impl<'t> Pass<'t> {
         }
         self.taken.extend(taken);
         self.leave(&stop, before.as_ref());
+
         let earlier = before.as_ref().filter(|before| before.reset.is_none()).and_then(|before| before.snapshot.version.clone());
         let copy = before.as_ref().map_or_else(next_copy, Before::copy);
         let snapshot = Snapshot {
             holder_key,
             version: version.clone().or(earlier),
+            unset,
             copy,
             origin: before.as_ref().map_or(copy, Before::origin),
             address: self.address(entity, step.is_none()),

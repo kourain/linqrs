@@ -10,12 +10,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Weak};
 
-use super::change::{Lineage, next_number};
+use super::change::{Lineage, Returned, next_number};
 use super::copies::{Before, Graphs, Others, Outcome, Severed};
 use super::graph::Taken;
 use super::navigation::is_unnumbered;
 use super::order::{Ties, in_write_order};
-use super::snapshot::{Generated, Given, KeySlot, Lists, Snapshot, address_of, next_time};
+use super::snapshot::{Generated, Given, KeySlot, Lists, Snapshot, Unset, address_of, next_time};
 use super::temporary::Reference;
 use super::value::{ValueKey, is_same};
 use super::{Change, DeleteBehavior, EntityValues, QueryError, Sqlite, Value};
@@ -114,6 +114,9 @@ pub(crate) struct KnownRow {
     /// The first and last row version that a copy of the row may have. A save of the context
     /// increases the version of the row, but not the one in the copy the caller keeps.
     pub(crate) versions: Option<(i64, i64)>,
+    /// The columns that its insert has left to their defaults, in which the entity that was added may still have
+    /// what stands for "not set".
+    pub(crate) unset: Option<Unset>,
     /// Whether the context has added its entity, so that there can only be in the lists of that what the program
     /// has put into them.
     pub(crate) is_added: bool,
@@ -144,6 +147,7 @@ impl KnownRow {
             values,
             uncertain: Vec::new(),
             versions,
+            unset: None,
             is_added: false,
             is_alone: false,
         }
@@ -215,9 +219,9 @@ pub(crate) enum TransactionEnd {
 pub(crate) struct Save {
     /// The changes in the order in which they are written.
     changes: Vec<Change>,
-    /// The keys and row versions the database returned for them. They reach the `Added` and
+    /// The keys, row versions and other values the database returned for them. They reach the `Added` and
     /// `Updated` of the changes only once the save commits.
-    returned: Vec<(KeySlot, i64)>,
+    returned: Vec<(KeySlot, Returned)>,
     /// The tables and the real keys of the rows it has added, by their temporary keys.
     keys: HashMap<i64, (&'static str, i64)>,
     /// Whether it writes in a transaction from `begin_transaction`.
@@ -247,14 +251,17 @@ impl Save {
         }
     }
 
-    /// Records the `value` that the database returned for the change at `position`: the key of the
-    /// row that it added, or its new row version.
-    pub(crate) fn record(&mut self, position: usize, value: i64) {
+    /// Records the `row` that the database returned for the change at `position`: the key of the
+    /// row that it added, or its new row version, and what it made for other columns. Fails when the entity
+    /// cannot hold that.
+    pub(crate) fn record(&mut self, position: usize, row: Vec<Value>) -> Result<(), QueryError> {
         let change = &self.changes[position];
-        if let Some((temporary, _)) = change.temporary_key().filter(|(_, key)| key.is_shared()) {
-            self.keys.insert(temporary, (change.table(), value));
+        let returned = change.read_returned(row)?;
+        if let (Some((temporary, _)), Some(key)) = (change.temporary_key().filter(|(_, key)| key.is_shared()), returned.0) {
+            self.keys.insert(temporary, (change.table(), key));
         }
-        self.returned.extend(change.returning_slot().map(|slot| (Arc::clone(slot), value)));
+        self.returned.extend(change.returning_slot().map(|slot| (Arc::clone(slot), returned)));
+        Ok(())
     }
 
     /// The error of the change at `position`, which found no row.
@@ -432,6 +439,9 @@ impl Tracker {
             Some(known) => {
                 self.graphs.repeat(&row);
                 known.is_alone |= is_alone;
+                if let Some(unset) = &known.unset {
+                    unset.slot.load();
+                }
                 known.reloaded(&values, row_version)
             }
             None => Some(KnownRow {
@@ -835,6 +845,37 @@ impl Tracker {
             }
             left_out.extend(known.uncertain.iter().filter(|position| !changed.contains(position)));
         }
+        if let Some(row) = &row {
+            // Once the program has set a column, it is one like any other, also when it was set to the default.
+            for known in self.pending.get_mut(row).and_then(Option::as_mut).into_iter().chain(self.rows.get_mut(row)) {
+                known.unset = known.unset.take().and_then(|unset| unset.without(|position| !unset.is_left(position, &values[position])));
+            }
+        }
+        // The entity that was added still says "not set" where the row has a default by now.
+        let mut unclear = None;
+        if changed.is_none()
+            && let Some(known) = self.original::<E>(row.as_ref(), &values)
+            && let Some(unset) = &known.unset
+        {
+            for &(position, _) in &unset.columns {
+                if unset.made(position).is_some() && unset.is_left(position, &values[position]) {
+                    // It may also be one that a query has returned, and that the program has set to this. That is
+                    // so when the database has generated the key, which `assign_key` writes with the defaults.
+                    if unset.slot.is_loaded() && !is_same(&values[position], &known.values[position]) {
+                        if !E::GENERATED.is_empty() {
+                            continue;
+                        }
+                        unclear = Some(Arc::clone(&unset.slot));
+                    }
+                    values[position] = known.values[position].clone();
+                    left_out.push(position);
+                }
+            }
+        }
+        match unclear {
+            Some(slot) => self.graphs.miss_defaults(row.clone(), E::TABLE, slot),
+            None => self.graphs.forget_missing_defaults(&row),
+        }
         let replaced = row.as_ref().and_then(|row| {
             // An update of an entity that is to be deleted keeps it, as the last call decides
             // the state of an entity in Entity Framework.
@@ -1186,8 +1227,11 @@ impl Tracker {
     /// Records that `save` was written: its changes leave the queue, and what the database
     /// returned reaches their entities. Changes queued meanwhile stay queued.
     pub(crate) fn finish_save(&mut self, save: Save) {
-        for (slot, value) in save.returned {
-            slot.set(value);
+        for (slot, (number, made)) in save.returned {
+            slot.set_made(made);
+            if let Some(number) = number {
+                slot.set(number);
+            }
         }
         // Who asks for a temporary key from now on gets the real one.
         fence(Ordering::SeqCst);

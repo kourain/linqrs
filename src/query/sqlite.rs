@@ -282,11 +282,12 @@ mod shared {
                     let change = save.change(position)?;
                     let (query, needs_row) = (change.to_sql(&Sqlite), change.needs_row());
                     let changed = if change.returning_slot().is_some() {
-                        let rows = fetch(&connection, &query)?;
-                        if let Some(Value::Int(value)) = rows.first().and_then(|row| row.first()) {
-                            save.record(position, *value);
+                        let mut rows = fetch(&connection, &query)?;
+                        let count = rows.len();
+                        if count > 0 {
+                            save.record(position, rows.swap_remove(0))?;
                         }
-                        rows.len()
+                        count
                     } else {
                         rows(execute(&connection, &query)?)
                     };

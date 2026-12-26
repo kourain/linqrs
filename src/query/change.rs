@@ -4,6 +4,7 @@
 // Only the database drivers use the crate-private parts.
 #![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code, unused_imports))]
 
+use std::borrow::Cow;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -11,10 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::entity::assert_key;
 use super::order::Ties;
-use super::snapshot::{Generated, KeySlot, Snapshot};
+use super::snapshot::{Generated, KeySlot, Snapshot, Unset};
 use super::temporary::{self, Reference};
 use super::tracker::{KnownRow, RowId};
-use super::{Dialect, EntityValues, SqlQuery, Value};
+use super::{Dialect, EntityValues, QueryError, SqlQuery, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -36,10 +37,8 @@ pub struct Change {
     /// The columns that find the row of an update or delete, with the values they must have:
     /// the key, then the concurrency tokens.
     conditions: Vec<(&'static str, Value)>,
-    /// The column the statement reads back with `RETURNING`, the generated key of an insert or
-    /// the new row version of an update, and where it puts the value once `save_changes`
-    /// commits.
-    returning: Option<(&'static str, KeySlot)>,
+    /// What the statement reads back with `RETURNING`.
+    returning: Option<Returning>,
     /// The row the change writes, for the change tracker: `None` for an entity without a key.
     row: Option<RowId>,
     /// What is known of the row once the change is written, `None` for a delete.
@@ -51,6 +50,43 @@ pub struct Change {
     /// What ties the change to others of the same save.
     ties: Option<Arc<Ties>>,
     lineage: Lineage,
+}
+
+/// The columns that a statement reads back, and where it puts them once `save_changes` commits.
+#[derive(Debug, Clone)]
+struct Returning {
+    /// The generated key of an insert or the new row version of an update.
+    number: Option<&'static str>,
+    /// The columns that the database makes: defaults of an insert and computed ones, with their positions.
+    made: Vec<(usize, &'static str)>,
+    /// Reads such a value as the entity has it.
+    read: fn(usize, Value) -> Result<Value, QueryError>,
+    slot: KeySlot,
+}
+
+impl Returning {
+    /// `None` when there is nothing to read.
+    fn new<E: EntityValues>(number: Option<&'static str>, made: impl IntoIterator<Item = usize>) -> Option<Self> {
+        let made: Vec<(usize, &'static str)> = made.into_iter().map(|position| (position, E::COLUMNS[position])).collect();
+        (number.is_some() || !made.is_empty()).then(|| Returning {
+            number,
+            made,
+            read: E::read_made,
+            slot: KeySlot::default(),
+        })
+    }
+
+    fn columns(&self) -> impl Iterator<Item = &'static str> {
+        self.number.into_iter().chain(self.made.iter().map(|(_, column)| *column))
+    }
+}
+
+/// What a statement has read back: a key or row version, and the values that the database made.
+pub(crate) type Returned = (Option<i64>, Vec<(usize, Value)>);
+
+/// The positions of the columns of `E` that the database calculates.
+fn computed<E: EntityValues>() -> impl Iterator<Item = usize> {
+    E::COMPUTED.iter().map(|(position, ..)| *position)
 }
 
 /// The place of a change among those of one `add` or `update`, which queues an entity with those that
@@ -80,7 +116,7 @@ impl PartialEq for Change {
             && self.columns == other.columns
             && self.increment == other.increment
             && self.conditions == other.conditions
-            && self.returning.as_ref().map(|(column, _)| column) == other.returning.as_ref().map(|(column, _)| column)
+            && self.returning.iter().flat_map(Returning::columns).eq(other.returning.iter().flat_map(Returning::columns))
     }
 }
 
@@ -115,8 +151,9 @@ impl Change {
     /// Inserts an entity with `values`.
     pub(crate) fn insert_values<E: EntityValues>(mut values: Vec<Value>) -> Self {
         let is_left_out = |position: usize| E::GENERATED.contains(&position) && values[position] == Value::Int(0);
+        let unset: Vec<usize> = E::DEFAULTS.iter().copied().filter(|&position| E::is_unset(position, &values[position])).collect();
         let columns = (0..E::COLUMNS.len())
-            .filter(|&position| !is_left_out(position))
+            .filter(|&position| !is_left_out(position) && !unset.contains(&position) && computed::<E>().all(|computed| computed != position))
             .map(|position| (E::COLUMNS[position], values[position].clone()))
             .collect();
         let key = E::GENERATED.first().copied().filter(|&position| is_left_out(position));
@@ -129,18 +166,22 @@ impl Change {
         }
         let mut references = Reference::among::<E>(&values, |_| true);
         references.retain(|reference| generated.is_none_or(|key| key.position != reference.position));
+        let returning = Returning::new::<E>(E::GENERATED.first().map(|&position| E::COLUMNS[position]), unset.iter().copied().chain(computed::<E>()));
+        let ties = Ties::of::<E>(None, Some(&without_made::<E>(&values, &unset)), |_| true);
+        let left = unset.iter().map(|&position| (position, values[position].clone())).collect();
+        let unset = returning.as_ref().filter(|_| !unset.is_empty()).map(|returning| Unset { slot: Arc::clone(&returning.slot), columns: left });
         Change {
             kind: Kind::Insert,
             table: E::TABLE,
             columns,
             increment: None,
             conditions: Vec::new(),
-            returning: E::GENERATED.first().map(|&position| (E::COLUMNS[position], KeySlot::default())),
+            returning,
             row: RowId::of::<E>(&values),
             generated,
             references,
-            ties: Ties::of::<E>(None, Some(&values), |_| true),
-            after: Some(KnownRow::new(values, E::ROW_VERSION)),
+            ties,
+            after: Some(KnownRow { unset, ..KnownRow::new(values, E::ROW_VERSION) }),
             lineage: Lineage::default(),
         }
     }
@@ -209,7 +250,7 @@ impl Change {
     /// The update of the `written` columns to `values`, for the row whose key and concurrency
     /// tokens are those of `known`.
     fn update_columns<E: EntityValues>(known: &KnownRow, mut values: Vec<Value>, written: &[usize]) -> Self {
-        let ties = Ties::of::<E>(Some(&known.values), Some(&values), |position| written.contains(&position));
+        let ties = Ties::of::<E>(Some(&without_made::<E>(&known.values, &[])), Some(&without_made::<E>(&values, &[])), |position| written.contains(&position));
         let mut columns: Vec<(&'static str, Value)> = written.iter().map(|&position| (E::COLUMNS[position], values[position].clone())).collect();
         let row_version = E::ROW_VERSION.map(|position| E::COLUMNS[position]);
         // An entity made only of its key has nothing else to set: setting the key to itself
@@ -235,12 +276,13 @@ impl Change {
             columns,
             increment: row_version,
             conditions: conditions::<E>(&known.values),
-            returning: row_version.map(|column| (column, KeySlot::default())),
+            returning: Returning::new::<E>(row_version, computed::<E>()),
             row: RowId::of::<E>(&values),
             after: Some(KnownRow {
                 values: values.into(),
                 uncertain: Vec::new(),
                 versions,
+                unset: None,
                 is_added: false,
                 is_alone: false,
             }),
@@ -402,8 +444,8 @@ impl Change {
     /// The temporary key that an insert has as the key of its own row, which another insert was
     /// given before.
     pub(crate) fn own_reference(&self) -> Option<&Reference> {
-        let (column, _) = self.returning.as_ref().filter(|_| self.is_insert())?;
-        self.references.iter().find(|reference| reference.column == *column)
+        let column = self.returning.as_ref().filter(|_| self.is_insert())?.number?;
+        self.references.iter().find(|reference| reference.column == column)
     }
 
     /// Makes an insert with the temporary key `own` one that leaves the key to the database, which
@@ -411,7 +453,13 @@ impl Change {
     pub(crate) fn wait_for(&mut self, own: &Reference, slot: KeySlot) {
         self.columns.retain(|(column, _)| *column != own.column);
         self.references.retain(|reference| reference.position != own.position);
-        self.returning = Some((own.column, slot));
+        if let Some(returning) = &mut self.returning {
+            returning.number = Some(own.column);
+            returning.slot = Arc::clone(&slot);
+        }
+        if let Some(unset) = self.after.as_mut().and_then(|after| after.unset.as_mut()) {
+            unset.slot = slot;
+        }
         self.generated = Some(GeneratedKey {
             position: own.position,
             temporary: own.number,
@@ -461,9 +509,17 @@ impl Change {
         if let Some((generated, key)) = self.generated.zip(self.generated_key()) {
             Arc::make_mut(&mut after.values)[generated.position] = Value::Int(key);
         }
+        for (position, value) in self.returning_slot().map_or(&[][..], |slot| slot.made()) {
+            Arc::make_mut(&mut after.values)[*position] = value.clone();
+        }
         if let (Kind::Update, Some(row), Some(known)) = (self.kind, &self.row, known) {
             let is_written = |position: usize| self.columns.iter().any(|(name, _)| *name == row.column(position));
             after.uncertain = known.uncertain.iter().copied().filter(|&position| !is_written(position)).collect();
+            after.unset = known.unset.as_ref().and_then(|unset| unset.without(is_written));
+            // An update that was queued before the save of the insert did not know them.
+            for (position, _) in after.unset.iter().flat_map(|unset| &unset.columns) {
+                Arc::make_mut(&mut after.values)[*position] = known.values[*position].clone();
+            }
         }
         (after.is_added, after.is_alone) = if self.is_insert() {
             (true, self.lineage.holder == 0)
@@ -478,15 +534,36 @@ impl Change {
         self.returning_slot()?.get()
     }
 
-    /// The new row version, for an update of an entity with one.
+    /// The columns that an insert leaves to their defaults.
+    pub(crate) fn unset(&self) -> Option<&Unset> {
+        self.after.as_ref()?.unset.as_ref()
+    }
+
+    /// What the database makes for the change, if there is something else than a key or row version.
+    pub(crate) fn made_slot(&self) -> Option<&KeySlot> {
+        self.returning.as_ref().filter(|returning| !returning.made.is_empty()).map(|returning| &returning.slot)
+    }
+
+    /// Reads `row`, which the statement has returned. Fails for a value that the entity cannot hold.
+    pub(crate) fn read_returned(&self, row: Vec<Value>) -> Result<Returned, QueryError> {
+        let Some(returning) = &self.returning else {
+            return Ok((None, Vec::new()));
+        };
+        let mut row = row.into_iter();
+        let number = returning.number.and_then(|_| row.next()).and_then(|value| if let Value::Int(number) = value { Some(number) } else { None });
+        let made = returning.made.iter().zip(row).map(|((position, _), value)| Ok((*position, (returning.read)(*position, value)?)));
+        Ok((number, made.collect::<Result<_, QueryError>>()?))
+    }
+
+    /// The new row version, for an update of an entity with one, and what the database calculates.
     pub(crate) fn version_slot(&self) -> Option<&KeySlot> {
         self.returning_slot().filter(|_| self.kind == Kind::Update)
     }
 
-    /// Where the statement puts the value it reads back with `RETURNING`: the generated key
-    /// of an insert, or the new row version of an update.
+    /// Where the statement puts what it reads back with `RETURNING`: the generated key of an insert or the new
+    /// row version of an update, and the values that the database makes.
     pub(crate) fn returning_slot(&self) -> Option<&KeySlot> {
-        self.returning.as_ref().map(|(_, slot)| slot)
+        self.returning.as_ref().map(|returning| &returning.slot)
     }
 
     /// Renders the change as SQL for `dialect`.
@@ -531,11 +608,12 @@ impl Change {
                 format!("DELETE FROM {table} WHERE {conditions}")
             }
         };
-        if let Some((column, _)) = &self.returning
+        if let Some(returning) = &self.returning
             && dialect.supports_returning()
         {
+            let columns: Vec<String> = returning.columns().map(|column| dialect.quote_identifier(column)).collect();
             sql.push_str(" RETURNING ");
-            sql.push_str(&dialect.quote_identifier(column));
+            sql.push_str(&columns.join(", "));
         }
         SqlQuery { sql, params }
     }
@@ -555,9 +633,20 @@ impl Change {
 }
 
 /// Whether an update of an entity writes the column at `position`: any but the key, which finds
-/// the row, and the row version, which the database increases.
+/// the row, and the row version and the computed ones, which the database makes.
 pub(crate) fn is_written<E: EntityValues>(position: usize) -> bool {
-    Some(position) != E::ROW_VERSION && !E::KEY.contains(&position)
+    Some(position) != E::ROW_VERSION && !E::KEY.contains(&position) && computed::<E>().all(|computed| computed != position)
+}
+
+/// `values` with `NULL` for what the database makes, the columns `unset` and the computed ones, since nobody
+/// knows it before.
+fn without_made<'a, E: EntityValues>(values: &'a [Value], unset: &[usize]) -> Cow<'a, [Value]> {
+    if unset.is_empty() && E::COMPUTED.is_empty() {
+        return Cow::Borrowed(values);
+    }
+    let mut values = values.to_vec();
+    unset.iter().copied().chain(computed::<E>()).for_each(|position| values[position] = Value::Null);
+    Cow::Owned(values)
 }
 
 /// Whether an update or delete of an entity finds its row by the column at `position`.
@@ -682,7 +771,8 @@ impl<E: EntityValues> Added<E> {
     /// Writes the generated key into `entity`, as Entity Framework does after `SaveChanges`, and
     /// the real keys into its foreign keys that have the temporary ones of other entities. The
     /// entities in its navigations get theirs too, and so do the foreign keys between them. It
-    /// returns whether the database generated one of these keys.
+    /// returns whether the database generated one of these keys. The entities also get what the database
+    /// has made for their columns with a default and calculated for the computed ones.
     ///
     /// Call it before you change the entities or their lists. It finds the entities of a list by
     /// their values, and one that it does not find keeps the keys that it has. So does a foreign key
@@ -696,6 +786,9 @@ impl<E: EntityValues> Added<E> {
     /// ```
     pub fn assign_key(&self, entity: &mut E) -> bool {
         let assigned = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.assign(entity));
+        if let Some(slot) = &self.key {
+            slot.assign_made(entity);
+        }
         match self.key() {
             Some(key) => {
                 entity.set_generated_key(key);
@@ -755,7 +848,8 @@ impl<E: EntityValues> Updated<E> {
     /// navigations, as Entity Framework does after `SaveChanges`: those of the new ones, and the
     /// foreign keys that lead to them or that a navigation gave, also in place of a
     /// [`temporary_key`](Added::temporary_key). The entities in the navigations get their new row
-    /// versions too, and `entity` gets its own from [`assign_row_version`](Self::assign_row_version).
+    /// versions too, and `entity` gets its own from [`assign_row_version`](Self::assign_row_version). All of
+    /// them get what the database has calculated for their computed columns.
     /// It returns whether the database generated one of these keys.
     ///
     /// Call it before you change the entities or their lists: it finds those of a list by their
@@ -770,6 +864,9 @@ impl<E: EntityValues> Updated<E> {
     /// assert_eq!(blog.posts[0].blog_id, blog.id);
     /// ```
     pub fn assign_key(&self, entity: &mut E) -> bool {
+        if let Some(slot) = &self.version {
+            slot.assign_made(entity);
+        }
         self.snapshot.as_ref().is_some_and(|snapshot| snapshot.assign(entity))
     }
 

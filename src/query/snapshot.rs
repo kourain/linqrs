@@ -23,6 +23,45 @@ pub(crate) struct Slot {
     value: OnceLock<i64>,
     /// Whether the caller asked for the temporary key, so that entities may have it.
     is_shared: AtomicBool,
+    /// The values of the defaults and computed columns, with their positions.
+    made: OnceLock<Vec<(usize, Value)>>,
+    /// Whether `assign_key` has written them into the entity.
+    is_assigned: AtomicBool,
+    /// Whether a query has returned the row since, so that the program may have them from that.
+    is_loaded: AtomicBool,
+}
+
+/// The columns that an insert has left to their defaults, with what the entity had there, which stands for
+/// "not set". The entity keeps that until `assign_key`, so it is no change.
+#[derive(Debug, Clone)]
+pub(crate) struct Unset {
+    pub(crate) slot: KeySlot,
+    pub(crate) columns: Vec<(usize, Value)>,
+}
+
+impl PartialEq for Unset {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot) && self.columns == other.columns
+    }
+}
+
+impl Unset {
+    /// What the database made for the column at `position`, once a save has committed it.
+    pub(crate) fn made(&self, position: usize) -> Option<&Value> {
+        self.columns.iter().find(|(column, _)| *column == position)?;
+        self.slot.made().iter().find(|(column, _)| *column == position).map(|(_, value)| value)
+    }
+
+    /// Whether the entity still has `value` in the column at `position` since it was added.
+    pub(crate) fn is_left(&self, position: usize, value: &Value) -> bool {
+        !self.slot.is_assigned() && self.columns.iter().any(|(column, own)| *column == position && is_same(own, value))
+    }
+
+    /// This one without the columns that `is_written` accepts, `None` when there are no others.
+    pub(crate) fn without(&self, is_written: impl Fn(usize) -> bool) -> Option<Self> {
+        let columns: Vec<(usize, Value)> = self.columns.iter().filter(|(position, _)| !is_written(*position)).cloned().collect();
+        (!columns.is_empty()).then(|| Unset { slot: Arc::clone(&self.slot), columns })
+    }
 }
 
 impl Slot {
@@ -38,6 +77,43 @@ impl Slot {
 
     pub(crate) fn is_shared(&self) -> bool {
         self.is_shared.load(Ordering::Relaxed)
+    }
+
+    /// The values of the defaults and computed columns, once a save has committed them.
+    pub(crate) fn made(&self) -> &[(usize, Value)] {
+        self.made.get().map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn set_made(&self, values: Vec<(usize, Value)>) {
+        let _ = self.made.set(values);
+    }
+
+    pub(crate) fn is_assigned(&self) -> bool {
+        self.is_assigned.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.is_loaded.load(Ordering::Relaxed)
+    }
+
+    /// Records that a query has returned the row.
+    pub(crate) fn load(&self) {
+        self.is_loaded.store(true, Ordering::Relaxed);
+    }
+
+    /// Writes the values of the defaults and computed columns into `entity`. A field that the program has
+    /// set since stays.
+    pub(crate) fn assign_made<E: EntityValues>(&self, entity: &mut E) {
+        if self.made().is_empty() {
+            return;
+        }
+        let values = entity.values();
+        for (position, value) in self.made() {
+            if !E::DEFAULTS.contains(position) || E::is_unset(*position, &values[*position]) {
+                entity.set_made(*position, value.clone());
+            }
+        }
+        self.is_assigned.store(true, Ordering::Relaxed);
     }
 
     /// Records that entities may have the temporary key. Returns the real one when there is one
@@ -150,8 +226,12 @@ pub struct Snapshot {
     pub(crate) holder_key: &'static [usize],
     /// Whether `assign_key` has written the keys into the entity, for one that gets some.
     pub(crate) is_assigned: Option<Arc<AtomicBool>>,
-    /// Where its new row version will be.
+    /// Where its new row version will be, and what the database calculates for an update.
     pub(crate) version: Option<KeySlot>,
+    /// The columns that its insert has left to their defaults, as far as the program has not set them since.
+    pub(crate) unset: Option<Unset>,
+    /// What the database has made for its insert.
+    pub(crate) made: Option<KeySlot>,
     /// The number of the insert that the last call queued for the entity, by which the queue and the saves
     /// know it. `0` for one with a row.
     pub(crate) number: u64,
@@ -362,6 +442,8 @@ impl Snapshot {
             is_assigned: (!keys.is_empty()).then(Arc::default),
             keys,
             version: None,
+            unset: None,
+            made: None,
             number: 0,
             time,
             since: time,
@@ -453,8 +535,19 @@ impl Snapshot {
     pub(crate) fn is_current(&self, position: usize, value: &Value) -> bool {
         match self.generated_at(position).and_then(|generated| generated.slot.get()) {
             Some(key) => *value == Value::Int(key),
-            None => is_same(&self.values[position], value),
+            None => is_same(self.made_at(position).unwrap_or(&self.values[position]), value),
         }
+    }
+
+    /// The default that the row has got in the column at `position`.
+    fn made_at(&self, position: usize) -> Option<&Value> {
+        self.unset.as_ref()?.made(position)
+    }
+
+    /// The columns that `given`, the same entity later, still has as its insert has left them.
+    pub(crate) fn still_unset(&self, given: &Given) -> Option<Unset> {
+        let unset = self.unset.as_ref()?;
+        unset.without(|position| !unset.is_left(position, given.own(position)))
     }
 
     /// The values of its row, as far as the program had them: with the real keys and the new row version.
@@ -488,7 +581,8 @@ impl Snapshot {
             let version = self.version.as_ref().filter(|_| self.entity.row_version == Some(position))?;
             Some(*value == Value::Int(version.get()?))
         };
-        self.missing_key_at(position).is_some_and(|key| is_same(&key.own, value)) || self.is_current(position, value) || is_new_version() == Some(true)
+        let is_left = || self.unset.as_ref().is_some_and(|unset| unset.is_left(position, value));
+        self.missing_key_at(position).is_some_and(|key| is_same(&key.own, value)) || self.is_current(position, value) || is_new_version() == Some(true) || is_left()
     }
 
     /// Whether an entity with `values` has the same key.
@@ -515,7 +609,7 @@ impl Snapshot {
     fn current(&self, position: usize) -> Value {
         match self.generated_at(position).and_then(|generated| generated.slot.get()) {
             Some(key) => Value::Int(key),
-            None => self.values[position].clone(),
+            None => self.made_at(position).unwrap_or(&self.values[position]).clone(),
         }
     }
 
@@ -721,6 +815,9 @@ impl Snapshot {
     /// generated one of the keys.
     pub(crate) fn assign<E: EntityValues>(&self, entity: &mut E) -> bool {
         let mut assigned = !self.keys.is_empty() && self.assign_keys(entity);
+        for slot in self.unset.iter().map(|unset| &unset.slot).chain(&self.made).chain(&self.version) {
+            slot.assign_made(entity);
+        }
         if !self.related.is_empty() {
             let mut related = AssignRelated {
                 related: &self.related,
@@ -753,6 +850,12 @@ impl Snapshot {
         assigned
     }
 
+    /// Whether the database has made `value` for the column at `position`.
+    fn has_made(&self, position: usize, value: &Value) -> bool {
+        let slots = self.unset.iter().map(|unset| &unset.slot).chain(&self.made).chain(&self.version);
+        slots.flat_map(|slot| slot.made()).any(|(column, made)| *column == position && is_same(made, value))
+    }
+
     /// Whether an entity with `values` is like the one that was queued: they are the same, apart from
     /// the keys and the row version that it gets.
     fn is_of<E: EntityValues>(&self, values: &[Value]) -> bool {
@@ -762,7 +865,7 @@ impl Snapshot {
                 is_same(own, value) || [Some(0), Some(generated.temporary), generated.slot.get()].into_iter().flatten().any(|key| *value == Value::Int(key))
             }
             Some(_) => true,
-            None => is_same(queued, value) || (self.version.is_some() && E::ROW_VERSION == Some(position)),
+            None => is_same(queued, value) || (self.version.is_some() && E::ROW_VERSION == Some(position)) || self.has_made(position, value),
         })
     }
 }

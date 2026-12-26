@@ -371,6 +371,10 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. |
 | `[Index(nameof(Name))]`, `HasIndex(...).IsUnique()` | `#[entity(index)]`, `#[entity(unique)]` | On a field, or on the struct for several fields: `#[entity(index(blog_id, descending(stars)))]`. |
 | `HasOne<Blog>().WithMany().HasForeignKey(p => p.BlogId)` | `#[entity(foreign_key = Blog)]` | On the field. The type is checked when the program is compiled. |
+| `HasDefaultValue(3)`, `HasDefaultValueSql("...")`, `HasSentinel(-1)` | `#[entity(default = 3)]`, `default_sql = "..."`, `sentinel = -1` | `add` leaves the column out while the field has its `Default`, as Entity Framework does for `default(T)`. An empty text is "not set" too, where Entity Framework takes `null`. A key cannot have one. |
+| `HasComputedColumnSql("price * 2", stored: true)` | `#[entity(computed = "price * 2", stored)]` | The column has the type of the field, so that decimals compare. |
+| `HasCheckConstraint("CK_price", "price >= 0")` | `#[entity(check("CK_price", "price >= 0"))]`, or `check = "price >= 0"` on the field | The one of a field is named after the table and the column. |
+| `product.Stars` after `SaveChanges` | `added.assign_key(&mut product)`, `updated.assign_key(&mut product)` | They write what the database has made into the entity, too. |
 | `OnDelete(DeleteBehavior.SetNull)` | `on_delete = SetNull` beside `foreign_key` | Also `Cascade`, `Restrict` and `NoAction`, with the defaults of Entity Framework. There is no `ClientSetNull`, since a delete does not change the entities that you hold. |
 
 ```rust
@@ -432,6 +436,5 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
 | Owned and complex types, table inheritance, shadow properties | Fields of the entity itself. |
-| `HasDefaultValue`, `HasComputedColumnSql` | Set the value in Rust before `add`. |
 | `CreateSavepoint()` in a transaction | `save_changes` has a savepoint of its own. For others, use `execute_sql`. |
 | Compiled queries, interceptors, retries on failure | Nothing yet. |

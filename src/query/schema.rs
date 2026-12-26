@@ -19,6 +19,8 @@ pub struct TableSchema {
     /// What rows that exist get in each column, for a type that has such a value.
     zeros: &'static [Option<&'static str>],
     column_count: usize,
+    /// The SQL of the default of each column that has one.
+    defaults: Vec<Option<String>>,
     indexes: Vec<String>,
     foreign_keys: &'static [ForeignKey],
 }
@@ -65,6 +67,14 @@ impl TableSchema {
             if !nullable {
                 column.push_str(" NOT NULL");
             }
+            if let Some(sql) = E::default_sql(position) {
+                column.push_str(" DEFAULT ");
+                column.push_str(&sql);
+            }
+            // Entity Framework gives it no type, but then a decimal, which is text, would not compare.
+            if let Some((_, sql, is_stored)) = E::COMPUTED.iter().find(|(computed, ..)| *computed == position) {
+                column.push_str(&format!(" AS ({sql}){}", if *is_stored { " STORED" } else { "" }));
+            }
             if E::KEY == [position] {
                 column.push(' ');
                 column.push_str(&primary_key);
@@ -76,13 +86,15 @@ impl TableSchema {
         });
         let key = (E::KEY.len() > 1).then(|| format!("{primary_key} ({})", quoted(E::COLUMNS, E::KEY)));
         let foreign_keys = E::FOREIGN_KEYS.iter().map(foreign_key::<E>);
-        let parts: Vec<String> = columns.chain(key).chain(foreign_keys).collect();
+        let checks = E::CHECKS.iter().map(|(name, condition)| format!("CONSTRAINT {} CHECK ({condition})", quote(name)));
+        let parts: Vec<String> = columns.chain(key).chain(checks).chain(foreign_keys).collect();
         TableSchema {
             name: E::TABLE,
             create: format!("CREATE TABLE IF NOT EXISTS {} ({})", quote(E::TABLE), parts.join(", ")),
             parts,
             zeros: E::COLUMN_ZEROS,
             column_count: E::COLUMNS.len(),
+            defaults: (0..E::COLUMNS.len()).map(E::default_sql).collect(),
             indexes: indexes::<E>().iter().map(create_index::<E>).collect(),
             foreign_keys: E::FOREIGN_KEYS,
         }
@@ -132,6 +144,11 @@ impl TableSchema {
     /// What the statement says of the column at `position`.
     pub(crate) fn column_sql(&self, position: usize) -> &str {
         &self.parts[position]
+    }
+
+    /// The default of the column at `position`.
+    pub(crate) fn default(&self, position: usize) -> Option<&str> {
+        self.defaults[position].as_deref()
     }
 
     /// The value for rows that exist in a new column at `position`, if its type has one.
@@ -390,6 +407,7 @@ pub(crate) enum Token {
 pub(crate) struct Piece {
     pub(crate) token: Token,
     pub(crate) start: usize,
+    pub(crate) end: usize,
     /// Whether it is a name or a string in quotes, and so no keyword.
     pub(crate) is_quoted: bool,
 }
@@ -413,23 +431,23 @@ pub(crate) fn pieces(sql: &str) -> Vec<Piece> {
     let mut rest = sql.trim_start_matches('\u{feff}');
     while let Some(first) = rest.chars().next() {
         let start = sql.len() - rest.len();
-        let mut push = |token, is_quoted| pieces.push(Piece { token, start, is_quoted });
+        let mut push = |token, is_quoted, rest: &str| pieces.push(Piece { token, start, end: sql.len() - rest.len(), is_quoted });
         if let Some(comment) = rest.strip_prefix("--") {
             rest = comment.split_once('\n').map_or("", |(_, rest)| rest);
         } else if let Some(comment) = rest.strip_prefix("/*") {
             rest = comment.split_once("*/").map_or("", |(_, rest)| rest);
         } else if is_word(first) {
             let end = rest.find(|ch| !is_word(ch)).unwrap_or(rest.len());
-            push(Token::Word(rest[..end].to_lowercase()), false);
+            push(Token::Word(rest[..end].to_lowercase()), false, &rest[end..]);
             rest = &rest[end..];
         } else if let '\'' | '"' | '`' | '[' = first {
             let close = if first == '[' { ']' } else { first };
             let (text, after) = rest[1..].split_once(close).unwrap_or((&rest[1..], ""));
-            push(Token::Word(text.to_lowercase()), true);
+            push(Token::Word(text.to_lowercase()), true, after);
             rest = after;
         } else {
             if !first.is_whitespace() {
-                push(Token::Symbol(first), false);
+                push(Token::Symbol(first), false, &rest[first.len_utf8()..]);
             }
             rest = &rest[first.len_utf8()..];
         }

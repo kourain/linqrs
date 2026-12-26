@@ -52,6 +52,13 @@ pub enum QueryError {
         /// The table of the entity without its key.
         table: &'static str,
     },
+    /// `update` was given an entity that `add` had left to the defaults of the database, and a query has returned
+    /// its row since. It has the value for "not set" in such a column, and the context cannot tell whether that is
+    /// from before or was set now. No change was written.
+    DefaultsNotAssigned {
+        /// The table of the entity.
+        table: &'static str,
+    },
     /// `update` was given an entity without one that its navigation held, whose foreign key can neither be
     /// `NULL` nor delete its row, as `on_delete` says. Entity Framework throws then, too. No change was
     /// written.
@@ -117,6 +124,12 @@ impl fmt::Display for QueryError {
                 write!(
                     f,
                     "an entity of `{table}` was saved, but it has not got its key, so it would be added once more: after `save_changes`, call `assign_key` on what `add` or `update` returned"
+                )
+            }
+            QueryError::DefaultsNotAssigned { table } => {
+                write!(
+                    f,
+                    "an entity of `{table}` was saved, but it has not got the defaults of the database: after `save_changes`, call `assign_key` on what `add` returned, or `detach` it before a query returns another copy"
                 )
             }
             QueryError::Severed { table, principal } => {

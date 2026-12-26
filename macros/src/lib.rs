@@ -22,6 +22,11 @@ use syn::{DeriveInput, ExprClosure, parse_macro_input};
 /// `__linqrs_migrations` holds the history of `migrate`, so an entity that takes its name does
 /// not compile.
 ///
+/// `#[entity(default = 3)]` and `#[entity(default_sql = "...")]` on a field leave its column to the
+/// database when `add` is given the field's `Default`, or the value of `sentinel = ...`,
+/// `#[entity(computed = "price * 2")]` calculates it, also with `stored`, and `#[entity(check = "...")]`
+/// refuses rows, as `check("name", "...")` does on the struct.
+///
 /// A struct for the rows of SQL written by hand, which no table has, derives it too: `sql_query`
 /// reads them by the names of the columns.
 ///

@@ -416,11 +416,12 @@ mod shared {
                 };
                 let (query, needs_row) = (change.to_sql(&Sqlite), change.needs_row());
                 let result = if change.returning_slot().is_some() {
-                    fetch_on(&mut connection, query).await.map(|rows| {
-                        if let Some(Value::Int(value)) = rows.first().and_then(|row| row.first()) {
-                            save.record(position, *value);
+                    fetch_on(&mut connection, query).await.and_then(|mut rows| {
+                        let count = rows.len();
+                        if count > 0 {
+                            save.record(position, rows.swap_remove(0))?;
                         }
-                        rows.len()
+                        Ok(count)
                     })
                 } else {
                     execute_on(&mut connection, query).await.map(rows)

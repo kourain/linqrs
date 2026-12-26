@@ -3,12 +3,13 @@
 //!
 //! Both are read from a database in memory, so SQL that was written by hand counts like SQL that was
 //! generated, and no snapshot of the model is kept. What the model cannot express, such as a trigger,
-//! a view, a `CHECK` or an index on an expression, is no difference, and no migration loses it.
+//! a view, a `CHECK` without a name or an index on an expression, is no difference, and no migration
+//! loses it.
 
 use rusqlite::Connection;
 
 use super::entity::HISTORY_TABLE;
-use super::schema::{Token, names, pieces, quote};
+use super::schema::{Piece, Token, names, pieces, quote};
 use super::{TableSchema, Value};
 
 /// The tables, views and triggers of a database.
@@ -40,6 +41,15 @@ struct Table {
     columns: Vec<Column>,
     foreign_keys: Vec<Reference>,
     indexes: Vec<Index>,
+    checks: Vec<Check>,
+}
+
+/// A `CHECK` constraint.
+#[derive(Debug)]
+struct Check {
+    name: Option<String>,
+    /// The condition as [`plain`] writes it.
+    condition: String,
 }
 
 #[derive(Debug)]
@@ -50,7 +60,8 @@ struct Column {
     /// The place in the primary key, counted from 1, or 0.
     key: i64,
     default: Option<String>,
-    is_generated: bool,
+    /// What the database calculates for the column, as [`plain`] writes it, and whether it is stored.
+    computed: Option<(String, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,8 +105,10 @@ impl Schema {
             if same(&name, HISTORY_TABLE) {
                 continue;
             }
+            let parts = Parts::of(&text(&row[1]));
             tables.push(Table {
-                columns: columns(connection, &name)?,
+                columns: columns(connection, &name, &parts)?,
+                checks: parts.checks,
                 foreign_keys: foreign_keys(connection, &name)?,
                 indexes: indexes(connection, &name)?,
                 sql: text(&row[1]),
@@ -162,14 +175,20 @@ impl Table {
         pieces(&self.sql).iter().any(|piece| !piece.is_quoted && piece.token == Token::Word(word.to_owned()))
     }
 
-    /// What a rebuild would lose, since the model does not know it.
-    fn unknown_parts(&self) -> Vec<&'static str> {
+    /// Whether it has a check that does the same as `check`, under the same name or without one.
+    fn has_check(&self, check: &Check) -> bool {
+        self.checks.iter().any(|other| other.condition == check.condition && other.name.as_ref().is_none_or(|name| check.name.as_ref().is_some_and(|check| same(name, check))))
+    }
+
+    /// What a rebuild to `model` would lose, since the model does not know it.
+    fn unknown_parts(&self, model: &Table) -> Vec<&'static str> {
         let mut parts = Vec::new();
-        parts.extend(self.has_word("check").then_some("a `CHECK` constraint"));
+        let is_unknown = |check: &Check| check.name.is_none() && !model.checks.iter().any(|other| other.condition == check.condition);
+        parts.extend(self.checks.iter().any(is_unknown).then_some("a `CHECK` constraint without a name"));
         parts.extend(self.has_word("collate").then_some("a `COLLATE`"));
         parts.extend(self.has_word("conflict").then_some("an `ON CONFLICT`"));
         parts.extend(self.has_word("deferrable").then_some("a `DEFERRABLE` foreign key"));
-        parts.extend(self.columns.iter().any(|column| column.is_generated).then_some("a generated column"));
+
         parts.extend(self.foreign_keys.iter().any(|reference| !same(&reference.on_update, "NO ACTION")).then_some("an `ON UPDATE`"));
         parts.extend(self.has_options.then_some("`STRICT` or `WITHOUT ROWID`"));
         parts
@@ -205,7 +224,70 @@ fn is_set(value: &Value) -> bool {
     number(value) != 0
 }
 
-fn columns(connection: &Connection, table: &str) -> rusqlite::Result<Vec<Column>> {
+/// `sql` with its names in lowercase and without quotes, and one space between any two parts, so that
+/// two that mean the same are equal.
+fn plain(sql: &str) -> String {
+    let part = |piece: &Piece| match &piece.token {
+        _ if sql[piece.start..].starts_with('\'') => sql[piece.start..piece.end].to_owned(),
+        Token::Word(name) => name.clone(),
+        Token::Symbol(symbol) => symbol.to_string(),
+    };
+    pieces(sql).iter().map(part).collect::<Vec<_>>().join(" ")
+}
+
+/// What `CREATE TABLE` says that no pragma tells.
+#[derive(Default)]
+struct Parts {
+    checks: Vec<Check>,
+    /// The computed columns with what is calculated.
+    computed: Vec<(String, String)>,
+}
+
+impl Parts {
+    fn of(sql: &str) -> Self {
+        let pieces = pieces(sql);
+        let is_word = |position: usize, word: &str| pieces.get(position).is_some_and(|piece: &Piece| !piece.is_quoted && piece.token == Token::Word(word.to_owned()));
+        let is_symbol = |position: usize, symbol: char| pieces.get(position).is_some_and(|piece| piece.token == Token::Symbol(symbol));
+        let name = |position: usize| pieces.get(position).and_then(|piece| if let Token::Word(name) = &piece.token { Some(name.clone()) } else { None });
+        // The position of the parenthesis that closes the one at `open`.
+        let close = |open: usize| {
+            let mut depth = 0;
+            (open..pieces.len()).find(|&position| {
+                depth += i32::from(is_symbol(position, '(')) - i32::from(is_symbol(position, ')'));
+                depth == 0
+            })
+        };
+        let mut found = Parts::default();
+        let Some(open) = (0..pieces.len()).find(|&position| is_symbol(position, '(')) else {
+            return found;
+        };
+        let mut column = name(open + 1);
+        let mut position = open + 1;
+        while position < pieces.len() {
+            if !is_symbol(position, '(') {
+                if is_symbol(position, ',') {
+                    column = name(position + 1);
+                }
+                position += 1;
+                continue;
+            }
+            let Some(end) = close(position) else {
+                break;
+            };
+            let inside = plain(&sql[pieces[position].end..pieces[end].start]);
+            if is_word(position - 1, "check") {
+                let is_named = position > 2 && is_word(position - 3, "constraint");
+                found.checks.push(Check { name: is_named.then(|| name(position - 2)).flatten(), condition: inside });
+            } else if is_word(position - 1, "as") {
+                found.computed.extend(column.clone().map(|column| (column, inside)));
+            }
+            position = end + 1;
+        }
+        found
+    }
+}
+
+fn columns(connection: &Connection, table: &str, parts: &Parts) -> rusqlite::Result<Vec<Column>> {
     let rows = rows(connection, "SELECT name, type, \"notnull\", pk, dflt_value, hidden FROM pragma_table_xinfo(?) ORDER BY cid", &[table])?;
     let column = |row: &Vec<Value>| Column {
         name: text(&row[0]),
@@ -213,7 +295,11 @@ fn columns(connection: &Connection, table: &str) -> rusqlite::Result<Vec<Column>
         not_null: is_set(&row[2]),
         key: number(&row[3]),
         default: (row[4] != Value::Null).then(|| text(&row[4])),
-        is_generated: is_set(&row[5]),
+        // It is 2 for a virtual column and 3 for a stored one.
+        computed: (number(&row[5]) > 1).then(|| {
+            let sql = parts.computed.iter().find(|(column, _)| *column == text(&row[0]).to_lowercase());
+            (sql.map_or_else(String::new, |(_, sql)| sql.clone()), number(&row[5]) == 3)
+        }),
     };
     Ok(rows.iter().map(column).collect())
 }
@@ -325,6 +411,7 @@ pub(super) enum Problem {
     DropColumn { table: String, column: String, added: Vec<String> },
     Conversion { table: String, column: String, from: String, to: String },
     Value { table: String, column: String, reason: &'static str },
+    Calculated { table: String, column: String },
     Rebuild { table: String, parts: Vec<&'static str>, reasons: Vec<String> },
     Wish(String),
 }
@@ -352,6 +439,9 @@ impl Problem {
             Problem::Value { table, column, reason } => {
                 let option = if for_command { format!("`--default {table}.{column}=<sql>`") } else { format!("`.default_value(\"{table}.{column}\", \"<sql>\")`") };
                 format!("{reason}: give the rows of `{table}` a value for `{column}` with {option}.")
+            }
+            Problem::Calculated { table, column } => {
+                format!("`{table}.{column}` becomes a computed column, which replaces its values. To delete them, use {allow}.")
             }
             Problem::Rebuild { table, parts, reasons } => {
                 format!("to {}, SQLite needs `{table}` rebuilt, which would lose {}. Write this migration by hand, as a file in the same folder.", reasons.join(" and "), parts.join(" and "))
@@ -498,12 +588,16 @@ impl<'a> Comparison<'a> {
         // What `ALTER TABLE` cannot do on SQLite.
         let mut reasons: Vec<String> = Vec::new();
         let mut alters = Vec::new();
+        let mut computed_adds = Vec::new();
         // The columns that a rebuild copies, and the SQL of their values.
         let mut copied: Vec<(String, String)> = Vec::new();
         let added: Vec<String> = model.columns.iter().filter(|column| old.column(&column.name).is_none()).map(|column| column.name.clone()).collect();
 
-        for (position, column) in model.columns.iter().enumerate() {
+        // A computed column may read any other one, so it is added last.
+        let (stored, computed): (Vec<_>, Vec<_>) = model.columns.iter().enumerate().partition(|(_, column)| column.computed.is_none());
+        for (position, column) in stored.into_iter().chain(computed) {
             let full_name = format!("{name}.{}", column.name);
+            let default = definition.default(position);
             let is_foreign = model.foreign_keys.iter().any(|key| contains(&key.columns, &column.name));
             if let Some(before) = old.column(&column.name) {
                 let is_retyped = !column.sql_type.is_empty() && (Affinity::of(&before.sql_type) != Affinity::of(&column.sql_type) || column.key > 0 && before.key > 0 && old.is_rowid(before) != model.is_rowid(column));
@@ -518,12 +612,31 @@ impl<'a> Comparison<'a> {
                     }
                 }
                 let quoted = quote(&column.name);
+                if before.computed != column.computed {
+                    let (change, reason) = match (&before.computed, &column.computed) {
+                        (None, _) => ("make", "a computed column"),
+                        (_, None) => ("make", "a column that is not computed"),
+                        _ => ("change what is computed for", ""),
+                    };
+                    self.plan.changes.push(format!("{change} `{full_name}` {reason}").trim_end().to_owned());
+                    reasons.push(format!("{change} `{}` {reason}", column.name).trim_end().to_owned());
+                    if before.computed.is_none() && !self.wishes.allow_data_loss {
+                        self.plan.problems.push(Problem::Calculated { table: name.clone(), column: column.name.clone() });
+                    }
+                }
+                if column.default.is_some() && before.default.as_deref().map(plain) != column.default.as_deref().map(plain) {
+                    self.plan.changes.push(format!("change the default of `{full_name}`"));
+                    reasons.push(format!("change the default of `{}`", column.name));
+                }
+                if column.computed.is_some() {
+                    continue;
+                }
                 // A key is never `NULL`.
                 if before.not_null != column.not_null && before.key == 0 && column.key == 0 {
                     self.plan.changes.push(format!("make `{full_name}` {}", if column.not_null { "required" } else { "optional" }));
                     reasons.push(format!("make `{}` {}", column.name, if column.not_null { "required" } else { "optional" }));
                     if column.not_null {
-                        match self.given(name, &column.name) {
+                        match self.given(name, &column.name).or(default) {
                             Some(value) => {
                                 copied.push((quoted.clone(), format!("IFNULL({quoted}, {value})")));
                                 continue;
@@ -537,9 +650,16 @@ impl<'a> Comparison<'a> {
             }
 
             self.plan.changes.push(format!("add column `{full_name}`"));
+            if let Some((_, is_stored)) = column.computed {
+                if is_stored {
+                    reasons.push(format!("add `{}`, which is computed and stored", column.name));
+                }
+                computed_adds.push(format!("ALTER TABLE {} ADD {};", quote(name), definition.column_sql(position)));
+                continue;
+            }
             let given = self.given(name, &column.name);
-            let natural = definition.zero(position).filter(|_| !is_foreign);
-            let value = given.or(natural.filter(|_| column.not_null));
+            let natural = definition.zero(position).filter(|_| !is_foreign && default.is_none());
+            let value = given.or(default).or(natural.filter(|_| column.not_null));
             if column.not_null && value.is_none() {
                 let reason = if is_foreign { "a new required foreign key needs a row to refer to" } else { "a new required column has no value that fits every row" };
                 self.plan.problems.push(Problem::Value { table: name.clone(), column: column.name.clone(), reason });
@@ -553,7 +673,9 @@ impl<'a> Comparison<'a> {
             match value {
                 Some(_) if is_foreign => reasons.push(format!("add the foreign key `{}` with a value", column.name)),
                 Some(value) if !is_constant(value) => reasons.push(format!("add `{}` with a calculated value", column.name)),
+                Some(value) if default.is_some_and(|default| default != value) => reasons.push(format!("add `{}` with another value than its default", column.name)),
                 value => {
+                    let value = value.filter(|_| default.is_none());
                     let comment = if given.is_none() && value.is_some() { format!("-- The rows that exist get {} in {}.\n", value.unwrap_or_default(), quote(&column.name)) } else { String::new() };
                     let default = value.map_or_else(String::new, |value| format!(" DEFAULT {}", value.trim()));
                     alters.push(format!("{comment}ALTER TABLE {} ADD {}{default}{};", quote(name), definition.column_sql(position), definition.inline_references(position)));
@@ -561,7 +683,11 @@ impl<'a> Comparison<'a> {
             }
         }
 
-        let gone: Vec<&Column> = old.columns.iter().filter(|column| !column.is_generated && model.column(&column.name).is_none()).collect();
+        alters.extend(computed_adds);
+
+        // A computed column goes before those that it reads.
+        let mut gone: Vec<&Column> = old.columns.iter().filter(|column| model.column(&column.name).is_none()).collect();
+        gone.sort_by_key(|column| column.computed.is_none());
         let constraints: Vec<&Index> = old.indexes.iter().filter(|index| index.name.is_none()).collect();
         for column in &gone {
             self.plan.changes.push(format!("drop column `{name}.{}`", column.name));
@@ -594,6 +720,19 @@ impl<'a> Comparison<'a> {
                 if !is_with_column {
                     reasons.push(format!("{verb} a foreign key"));
                 }
+            }
+        }
+
+        for check in model.checks.iter().filter(|check| !old.has_check(check)) {
+            let check_name = check.name.as_deref().unwrap_or_default();
+            let verb = if old.checks.iter().any(|other| other.name.as_deref().is_some_and(|other| same(other, check_name))) { "change" } else { "add" };
+            self.plan.changes.push(format!("{verb} check `{check_name}` of `{name}`"));
+            reasons.push(format!("{verb} a check"));
+        }
+        for check_name in old.checks.iter().filter_map(|check| check.name.as_deref()) {
+            if !model.checks.iter().any(|other| other.name.as_deref().is_some_and(|other| same(other, check_name))) {
+                self.plan.changes.push(format!("drop check `{check_name}` of `{name}`"));
+                reasons.push("drop a check".to_owned());
             }
         }
 
@@ -631,7 +770,7 @@ impl<'a> Comparison<'a> {
             return;
         }
         reasons.dedup();
-        let parts = old.unknown_parts();
+        let parts = old.unknown_parts(model);
         if !parts.is_empty() {
             self.plan.problems.push(Problem::Rebuild { table: name.clone(), parts, reasons: reasons.clone() });
         }
@@ -652,7 +791,7 @@ fn rebuild(old: &Table, model: &Table, definition: &TableSchema, copied: &[(Stri
     let temporary = format!("linqrs_new_{}", old.name);
     let (quoted, new) = (quote(&old.name), quote(&temporary));
     // Defaults are for rows that others insert, since `add` writes every column.
-    let default = |position: usize| old.column(&model.columns[position].name).and_then(|column| column.default.clone());
+    let default = |position: usize| old.column(&model.columns[position].name).filter(|_| model.columns[position].default.is_none() && model.columns[position].computed.is_none()).and_then(|column| column.default.clone());
     let create = definition.script(&temporary, default);
     let (columns, values): (Vec<&str>, Vec<&str>) = copied.iter().map(|(column, value)| (column.as_str(), value.as_str())).unzip();
     let copy = format!("INSERT INTO {new} ({}) SELECT {} FROM {quoted};", columns.join(", "), values.join(", "));

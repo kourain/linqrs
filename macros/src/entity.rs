@@ -2,7 +2,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
-use syn::{Attribute, Data, DeriveInput, Field, Fields, Ident, LitStr, Type};
+use syn::{Attribute, Data, DeriveInput, Expr, Field, Fields, GenericArgument, Ident, LitStr, PathArguments, Token, Type, parenthesized};
 
 use crate::constraint::{self, ForeignKey, Index};
 use crate::navigation::{self, Navigation};
@@ -24,6 +24,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         table,
         indexes: struct_indexes,
         foreign_keys: struct_foreign_keys,
+        checks: mut table_checks,
     } = struct_attributes(&input.attrs)?;
     let table = table.unwrap_or_else(|| LitStr::new(&snake_case(&ident.unraw().to_string()), ident.span()));
     // `linqrs` defines the name it refuses, and a constant is evaluated wherever the entity is.
@@ -41,6 +42,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let mut row_version = None;
     let mut column_types = Vec::new();
     let mut column_zeros = Vec::new();
+    let mut made = Made::default();
     let mut indexes = Vec::new();
     let mut foreign_keys = Vec::new();
     let mut id_field = None;
@@ -94,6 +96,11 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         };
         column_types.push(quote!((#sql_type, <#ty as ::linqrs::query::FromRow>::NULLABLE)));
         column_zeros.push(quote!(<#ty as ::linqrs::query::FromRow>::SQL_ZERO));
+        made.add(position, field, attributes)?;
+        if let Some(condition) = &attributes.check {
+            let name = format!("CK_{}_{column}", table.value());
+            table_checks.push((LitStr::new(&name, condition.span()), condition.clone()));
+        }
         handle_fields.push(quote!(#field_vis #name: ::linqrs::query::Column<#ty>));
         handle_values.push(quote!(#name: ::linqrs::query::Column::new(#column).in_table(table)));
         column_names.push(column);
@@ -128,6 +135,15 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         let ty = field_types[*key];
         quote!(const TEMPORARY_KEY: i64 = ::linqrs::query::macro_support::first_temporary_key(<#ty>::BITS, <#ty>::MIN != 0);)
     });
+
+    let made_items = made.expand(&field_names, &field_types);
+    for (position, (name, _)) in table_checks.iter().enumerate() {
+        if table_checks[..position].iter().any(|(other, _)| other.value().eq_ignore_ascii_case(&name.value())) {
+            return Err(syn::Error::new(name.span(), format!("two checks are named `{}`", name.value())));
+        }
+    }
+    let checks = table_checks.iter().map(|(name, condition)| quote!((#name, #condition)));
+    let checks = (!table_checks.is_empty()).then(|| quote!(const CHECKS: &'static [(&'static str, &'static str)] = &[#(#checks),*];));
 
     let mut referring = constraints.referring;
     referring.sort_unstable();
@@ -268,11 +284,14 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             const COLUMN_TYPES: &'static [(&'static str, bool)] = &[#(#column_types),*];
             const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = &[#(#column_zeros),*];
             #constraint_constants
+            #checks
             #fields_constant
 
             fn values(&self) -> ::std::vec::Vec<::linqrs::query::Value> {
                 ::std::vec![#(<#field_types as ::linqrs::query::SqlValue<#field_types>>::to_value(&self.#field_names)),*]
             }
+
+            #made_items
 
             #set_generated_key
 
@@ -283,9 +302,151 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     })
 }
 
+/// The columns that the database makes: those with a default, and the computed ones.
+#[derive(Default)]
+struct Made {
+    defaults: Vec<(usize, TokenStream)>,
+    /// What tells whether a value of the column stands for "not set".
+    unset: Vec<TokenStream>,
+    computed: Vec<(usize, TokenStream)>,
+}
+
+impl Made {
+    fn add(&mut self, position: usize, field: &Field, attributes: &FieldAttributes) -> syn::Result<()> {
+        let ty = &field.ty;
+        let (value, sql) = (&attributes.default, &attributes.default_sql);
+        let first = [value.as_ref().map(Spanned::span), sql.as_ref().map(Spanned::span), attributes.computed.as_ref().map(Spanned::span)];
+        if first.iter().flatten().count() > 1 {
+            return Err(syn::Error::new(first.into_iter().flatten().last().expect("there are two"), "a column has one of `default`, `default_sql` and `computed`"));
+        }
+        let Some(place) = first.into_iter().flatten().next() else {
+            return match (&attributes.sentinel, attributes.stored) {
+                (Some(sentinel), _) => Err(syn::Error::new(sentinel.span(), "`sentinel` needs a `default` or `default_sql` on the same field")),
+                (_, Some(stored)) => Err(syn::Error::new(stored, "`stored` needs a `computed = \"...\"` on the same field")),
+                _ => Ok(()),
+            };
+        };
+        for (is_there, option) in [
+            (attributes.key, "key"),
+            (attributes.row_version, "row_version"),
+            (attributes.concurrency_token, "concurrency_token"),
+            (attributes.foreign_key.is_some(), "foreign_key"),
+        ] {
+            if is_there {
+                return Err(syn::Error::new(place, format!("the context has to know the value of a `{option}`, so the database cannot make it")));
+            }
+        }
+        if let Some(sql) = &attributes.computed {
+            if let Some(sentinel) = &attributes.sentinel {
+                return Err(syn::Error::new(sentinel.span(), "a computed column is never set, so it needs no `sentinel`"));
+            }
+            let stored = attributes.stored.is_some();
+            self.computed.push((position, quote!((#position, #sql, #stored))));
+            return Ok(());
+        }
+        if let Some(stored) = attributes.stored {
+            return Err(syn::Error::new(stored, "`stored` needs a `computed = \"...\"` on the same field"));
+        }
+        let inner = option_type(ty).unwrap_or(ty);
+        let given = |expr: &Expr| quote_spanned!(expr.span()=> ::linqrs::query::macro_support::given_value::<#inner, _>(&#expr));
+        self.defaults.push((
+            position,
+            match (value, sql) {
+                (Some(value), _) => {
+                    let value = given(value);
+                    quote!(::linqrs::query::macro_support::default_literal(&#value))
+                }
+                (_, sql) => quote!(::std::format!("({})", #sql)),
+            },
+        ));
+        // `false` is a value of its own when the default is `true`, as in Entity Framework.
+        let sentinel = attributes.sentinel.as_ref().or(value.as_ref().filter(|_| is_bool(ty)));
+        let unset = match sentinel {
+            Some(sentinel) => given(sentinel),
+            None => quote_spanned!(ty.span()=> <#ty as ::linqrs::query::SqlValue<#ty>>::to_value(&<#ty as ::linqrs::query::macro_support::Unset>::unset())),
+        };
+        self.unset.push(quote!(#position => *value == #unset));
+        Ok(())
+    }
+
+    fn expand(&self, names: &[&Ident], types: &[&Type]) -> TokenStream {
+        let (default_positions, defaults): (Vec<usize>, Vec<&TokenStream>) = self.defaults.iter().map(|(position, sql)| (*position, sql)).unzip();
+        let (computed_positions, computed): (Vec<usize>, Vec<&TokenStream>) = self.computed.iter().map(|(position, column)| (*position, column)).unzip();
+        let unset = &self.unset;
+        let with_defaults = (!defaults.is_empty()).then(|| {
+            quote! {
+                const DEFAULTS: &'static [usize] = &[#(#default_positions),*];
+
+                fn default_sql(position: usize) -> ::core::option::Option<::std::string::String> {
+                    match position {
+                        #(#default_positions => ::core::option::Option::Some(#defaults),)*
+                        _ => ::core::option::Option::None,
+                    }
+                }
+
+                fn is_unset(position: usize, value: &::linqrs::query::Value) -> bool {
+                    match position {
+                        #(#unset,)*
+                        _ => false,
+                    }
+                }
+            }
+        });
+        let with_computed = (!computed.is_empty()).then(|| quote!(const COMPUTED: &'static [(usize, &'static str, bool)] = &[#(#computed),*];));
+        let mut positions = [default_positions, computed_positions].concat();
+        positions.sort_unstable();
+        let made_names = positions.iter().map(|position| names[*position]);
+        let made_types = positions.iter().map(|position| types[*position]);
+        let with_values = (!positions.is_empty()).then(|| {
+            quote! {
+                fn read_made(position: usize, value: ::linqrs::query::Value) -> ::core::result::Result<::linqrs::query::Value, ::linqrs::query::QueryError> {
+                    match position {
+                        #(#positions => ::linqrs::query::macro_support::read_made::<#made_types>(value),)*
+                        _ => ::core::result::Result::Ok(value),
+                    }
+                }
+
+                fn set_made(&mut self, position: usize, value: ::linqrs::query::Value) {
+                    match position {
+                        #(#positions => ::linqrs::query::macro_support::set_foreign_key(&mut self.#made_names, value),)*
+                        _ => {}
+                    }
+                }
+            }
+        });
+        quote!(#with_defaults #with_computed #with_values)
+    }
+}
+
+/// The `T` of an `Option<T>`.
+fn option_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ungrouped(ty) else {
+        return None;
+    };
+    let segment = path.path.segments.last().filter(|segment| segment.ident == "Option")?;
+    match &segment.arguments {
+        PathArguments::AngleBracketed(arguments) => match arguments.args.first()? {
+            GenericArgument::Type(ty) => Some(ty),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_bool(ty: &Type) -> bool {
+    matches!(ungrouped(ty), Type::Path(path) if path.path.is_ident("bool"))
+}
+
 /// The options of `#[entity(...)]` on a field.
 #[derive(Default)]
 struct FieldAttributes {
+    default: Option<Expr>,
+    default_sql: Option<LitStr>,
+    /// The value that stands for "not set".
+    sentinel: Option<Expr>,
+    computed: Option<LitStr>,
+    stored: Option<Span>,
+    check: Option<LitStr>,
     column: Option<String>,
     key: bool,
     concurrency_token: bool,
@@ -324,6 +485,27 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
             } else if meta.path.is_ident("sql_type") {
                 found.sql_type = Some(meta.value()?.parse::<LitStr>()?.value());
                 Ok(())
+            } else if meta.path.is_ident("default") {
+                found.default = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("default_sql") {
+                found.default_sql = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("sentinel") {
+                found.sentinel = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("computed") {
+                found.computed = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("stored") {
+                found.stored = Some(meta.path.span());
+                Ok(())
+            } else if meta.path.is_ident("check") {
+                if !meta.input.peek(Token![=]) {
+                    return Err(meta.error("a check of a field is `check = \"stars >= 0\"`; `check(\"name\", \"condition\")` is one of the struct"));
+                }
+                found.check = Some(meta.value()?.parse()?);
+                Ok(())
             } else if meta.path.is_ident("index") {
                 found.index = true;
                 Ok(())
@@ -341,7 +523,7 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
                 Ok(())
             } else {
                 Err(meta.error(
-                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `navigation` or `auto_include`",
+                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `default = ...`, `default_sql = \"...\"`, `sentinel = ...`, `computed = \"...\"`, `stored`, `check = \"...\"`, `navigation` or `auto_include`",
                 ))
             }
         })?;
@@ -358,6 +540,8 @@ struct StructAttributes {
     table: Option<LitStr>,
     indexes: Vec<Index>,
     foreign_keys: Vec<ForeignKey>,
+    /// The names and conditions of the checks.
+    checks: Vec<(LitStr, LitStr)>,
 }
 
 fn struct_attributes(attrs: &[Attribute]) -> syn::Result<StructAttributes> {
@@ -373,8 +557,15 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<StructAttributes> {
             } else if meta.path.is_ident("foreign_key") {
                 found.foreign_keys.push(ForeignKey::parse(&meta)?);
                 Ok(())
+            } else if meta.path.is_ident("check") {
+                let content;
+                parenthesized!(content in meta.input);
+                let name = content.parse()?;
+                content.parse::<Token![,]>()?;
+                found.checks.push((name, content.parse()?));
+                Ok(())
             } else {
-                Err(meta.error("expected `table = \"...\"`, `index(...)`, `unique(...)` or `foreign_key(...)`"))
+                Err(meta.error("expected `table = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`"))
             }
         })?;
     }
@@ -411,4 +602,34 @@ fn snake_case(name: &str) -> String {
         }
     }
     snake
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::parse_quote;
+
+    use super::*;
+
+    fn error(input: DeriveInput) -> String {
+        expand(&input).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_column_is_made_in_one_way() {
+        for (input, message) in [
+            (parse_quote!(struct Item { id: i64, #[entity(default = 3, default_sql = "3")] stars: i32 }), "a column has one of `default`, `default_sql` and `computed`"),
+            (parse_quote!(struct Item { id: i64, #[entity(default = 3, computed = "id")] stars: i32 }), "a column has one of `default`, `default_sql` and `computed`"),
+            (parse_quote!(struct Item { id: i64, #[entity(sentinel = 3)] stars: i32 }), "`sentinel` needs a `default` or `default_sql` on the same field"),
+            (parse_quote!(struct Item { id: i64, #[entity(stored)] stars: i32 }), "`stored` needs a `computed = \"...\"` on the same field"),
+            (parse_quote!(struct Item { id: i64, #[entity(default = 1, stored)] stars: i32 }), "`stored` needs a `computed = \"...\"` on the same field"),
+            (parse_quote!(struct Item { id: i64, #[entity(computed = "id", sentinel = 3)] stars: i32 }), "a computed column is never set, so it needs no `sentinel`"),
+            (parse_quote!(struct Item { #[entity(key, default = 3)] number: i64 }), "the context has to know the value of a `key`, so the database cannot make it"),
+            (parse_quote!(struct Item { id: i64, #[entity(row_version, default = 3)] version: i64 }), "the context has to know the value of a `row_version`, so the database cannot make it"),
+            (parse_quote!(struct Item { id: i64, #[entity(foreign_key = Blog, default = 3)] blog_id: i64 }), "the context has to know the value of a `foreign_key`, so the database cannot make it"),
+            (parse_quote!(struct Item { id: i64, #[entity(check("a", "id > 0"))] stars: i32 }), "a check of a field is `check = \"stars >= 0\"`; `check(\"name\", \"condition\")` is one of the struct"),
+            (parse_quote!(#[entity(check("CK_a", "id > 0"), check("ck_A", "id > 1"))] struct Item { id: i64 }), "two checks are named `ck_A`"),
+        ] {
+            assert_eq!(error(input), message);
+        }
+    }
 }

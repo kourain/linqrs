@@ -117,6 +117,28 @@ model! {
     pub struct Blog { #[entity(key)] title: String, id: String, url: Option<String>, #[entity(foreign_key = Author, on_delete = Restrict)] owner_id: Option<i64> }
 }
 
+// Defaults, computed columns and checks.
+model! {
+    fifth { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors", check("CK_name", "length(name) > 1"))]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs")]
+    pub struct Blog { id: i64, title: String, #[entity(default = "none")] url: String, #[entity(default = 5)] stars: i32, #[entity(default_sql = "abs(-2)")] rating: f64, #[entity(computed = "title || '!'")] loud: String }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, #[entity(default = "empty")] body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, #[entity(computed = "length(body)", stored)] size: Option<i64> }
+}
+
+// The same with other ones.
+model! {
+    sixth { author: Author, blog: Blog, post: Post, }
+    #[entity(table = "authors", check("CK_name", "length(name) > 0"))]
+    pub struct Author { id: i64, name: String }
+    #[entity(table = "blogs", check("CK_stars", "stars < 100"))]
+    pub struct Blog { id: i64, title: String, url: Option<String>, #[entity(default = 6)] stars: i32, rating: f64, #[entity(computed = "title || '?'")] loud: String }
+    #[entity(table = "posts")]
+    pub struct Post { id: i64, body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, size: Option<i64>, #[entity(computed = "id + blog_id")] sum: i64 }
+}
+
 const TABLES: [&str; 4] = ["authors", "blogs", "posts", "tags"];
 
 fn rows(connection: &rusqlite::Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
@@ -163,6 +185,7 @@ fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(create: 
     {
         let connection = source.lock();
         for table in TABLES {
+            // Without the computed ones.
             let columns = names(&connection, &format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"));
             for row in 1..=3 {
                 let value = |column: &String| match column.as_str() {
@@ -214,10 +237,12 @@ fn every_model_becomes_every_other_one_with_its_rows() {
         ($($from:ident => $($to:ident)+;)+) => { $($(change::<$from::Db, $to::Db>($from::Db::new, concat!(stringify!($from), " to ", stringify!($to)));)+)+ };
     }
     pairs! {
-        first => first second third fourth;
-        second => first second third fourth;
-        third => first second third fourth;
-        fourth => first second third fourth;
+        first => first second third fourth fifth sixth;
+        second => first second third fourth fifth sixth;
+        third => first second third fourth fifth sixth;
+        fourth => first second third fourth fifth sixth;
+        fifth => first second third fourth fifth sixth;
+        sixth => first second third fourth fifth sixth;
     }
 }
 
@@ -426,9 +451,9 @@ fn migrations_by_hand_are_understood() {
 #[test]
 fn a_rebuild_that_loses_a_constraint_is_refused() {
     for (column, part) in [
-        ("url INTEGER CHECK (url <> 3)", "a `CHECK` constraint"),
+        ("url INTEGER CHECK (url <> 3)", "a `CHECK` constraint without a name"),
         ("url INTEGER COLLATE NOCASE", "a `COLLATE`"),
-        ("url INTEGER, twice AS (id * 2)", "a generated column"),
+
         ("url INTEGER REFERENCES blogs (id) ON UPDATE CASCADE", "an `ON UPDATE`"),
     ] {
         let folder = Folder::new();
@@ -436,10 +461,67 @@ fn a_rebuild_that_loses_a_constraint_is_refused() {
         let reason = refusal(titled::Db::add_migration(&folder.0, NewMigration::new("change").allow_data_loss()));
         assert!(reason.contains("SQLite needs `blogs` rebuilt") && reason.contains(part) && reason.contains("by hand"), "{reason}");
     }
+    // An unnamed check that the model has too is no change, whatever quotes it has.
+    let folder = Folder::new();
+    folder.write("1_create", "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (LENGTH(\"name\")  > 1)); CREATE TABLE log (id INTEGER PRIMARY KEY CHECK (id > 0))");
+    #[derive(Entity)]
+    #[entity(table = "authors", check("CK_name", "length(name) > 1"))]
+    #[allow(dead_code)]
+    struct Author {
+        id: i64,
+        name: String,
+    }
+    #[derive(DbContext)]
+    #[db_context(exclude_from_migrations("log"))]
+    #[allow(dead_code)]
+    struct Authors {
+        author: Table<Author, Shared>,
+    }
+    assert!(!Authors::has_pending_model_changes(&folder.migrations()).unwrap());
     // A column with such a name is none.
     let folder = Folder::new();
     folder.write("1_create", "CREATE TABLE blogs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, url INTEGER, \"check\" TEXT);");
     titled::Db::add_migration(&folder.0, NewMigration::new("change").allow_data_loss()).unwrap();
+}
+
+#[test]
+fn defaults_checks_and_computed_columns_are_migrated() {
+    let folder = Folder::new();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    let source = empty();
+    source.migrate(&folder.migrations()).unwrap();
+    source.lock().execute_batch("INSERT INTO authors (name) VALUES ('Ann'); INSERT INTO blogs (title) VALUES ('One'); INSERT INTO posts (body, blog_id) VALUES ('text', 1)").unwrap();
+    // The defaults are the values of the rows that exist, so none has to be given.
+    fifth::Db::add_migration(&folder.0, "made").unwrap();
+    source.migrate(&folder.migrations()).unwrap();
+    assert_eq!(names(&source.lock(), "SELECT url || stars || rating || loud || (SELECT body || size FROM posts) FROM blogs"), ["none52.0One!text4"]);
+
+    #[derive(Entity)]
+    #[entity(table = "blogs")]
+    #[allow(dead_code)]
+    struct Blog {
+        id: i64,
+        title: String,
+        #[entity(default = 5)]
+        stars: i32,
+        #[entity(computed = "title || stars")]
+        label: String,
+    }
+    #[derive(DbContext)]
+    #[allow(dead_code)]
+    struct Db {
+        blog: Table<Blog, Shared>,
+    }
+    let folder = Folder::new();
+    folder.write("1_create", "CREATE TABLE blogs (id INTEGER PRIMARY KEY, title TEXT NOT NULL)");
+    Db::add_migration(&folder.0, "simple").unwrap();
+    assert_eq!(folder.last(), "ALTER TABLE \"blogs\" ADD \"stars\" INTEGER NOT NULL DEFAULT 5;\nALTER TABLE \"blogs\" ADD \"label\" TEXT NOT NULL AS (title || stars);\n");
+
+    // Values that a calculation replaces are lost.
+    let folder = Folder::new();
+    folder.write("1_create", "CREATE TABLE blogs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, stars INTEGER NOT NULL DEFAULT (5), label TEXT NOT NULL)");
+    let reason = refusal(Db::add_migration(&folder.0, "computed"));
+    assert_eq!(reason, "`blogs.label` becomes a computed column, which replaces its values. To delete them, use `.allow_data_loss()`.");
 }
 
 /// A key that a deleted row has had is not given again after a rebuild.

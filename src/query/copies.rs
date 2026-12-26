@@ -13,10 +13,17 @@ use super::change::next_number;
 use super::distance::Distance;
 use super::graph::Principal;
 use super::navigation::{Link, Memory, RelatedVisitor, RowKey};
-use super::snapshot::{Given, Lists, Related, Snapshot, Spot, next_copy, next_time};
+use super::snapshot::{Given, KeySlot, Lists, Related, Snapshot, Spot, next_copy, next_time};
 use super::tracker::{KnownRow, RowId};
 use super::value::{is_empty, is_same};
 use super::{Change, EntityValues, QueryError, Value};
+
+/// An entity that a call was given without what a save has made for it.
+struct Missing {
+    table: &'static str,
+    /// Where the defaults are that it lacks. `None` when it lacks its key.
+    defaults: Option<KeySlot>,
+}
 
 /// What a context knows of the entities that hold others in their navigations.
 #[derive(Default)]
@@ -40,7 +47,7 @@ pub(crate) struct Graphs {
     written: HashMap<u64, bool>,
     /// The tables of entities without the key that a save generated for them, by the row of the entity
     /// that `add` or `update` was given.
-    unassigned: HashMap<Option<RowId>, &'static str>,
+    unassigned: HashMap<Option<RowId>, Missing>,
     /// The keys of the entities that `load` has put into others without a row since the last save, by the navigation
     /// and by where the other one was in memory. Nothing else tells that the program has not put them there.
     pub(crate) loaded_into_new: HashMap<(usize, usize), RowKey>,
@@ -449,7 +456,19 @@ impl Graphs {
     /// Records that the graph of the entity of `row` has an entity of `table` without the key that a save
     /// generated for it, until `forget_missing_key`.
     pub(crate) fn miss_key(&mut self, row: Option<RowId>, table: &'static str) {
-        self.unassigned.insert(row, table);
+        self.unassigned.insert(row, Missing { table, defaults: None });
+    }
+
+    /// Records the same of an entity of `table` that may be without the defaults that its row has got.
+    pub(crate) fn miss_defaults(&mut self, row: Option<RowId>, table: &'static str, defaults: KeySlot) {
+        self.unassigned.insert(row, Missing { table, defaults: Some(defaults) });
+    }
+
+    /// Records that the last call was given the entity of `row` with its defaults.
+    pub(crate) fn forget_missing_defaults(&mut self, row: &Option<RowId>) {
+        if self.unassigned.get(row).is_some_and(|missing| missing.defaults.is_some()) {
+            self.unassigned.remove(row);
+        }
     }
 
     pub(crate) fn forget_missing_key(&mut self, row: &Option<RowId>) {
@@ -461,8 +480,10 @@ impl Graphs {
     /// Fails when `add` or `update` was given an entity without the key that a save generated for it, or
     /// `update` one without another that cannot be without it.
     pub(crate) fn check(&self) -> Result<(), QueryError> {
-        if let Some(table) = self.unassigned.values().next() {
-            return Err(QueryError::KeyNotAssigned { table });
+        // `assign_key` tells that the entity was the one that was added, so it had not changed there.
+        let is_missing = |missing: &&Missing| missing.defaults.as_ref().is_none_or(|slot| !slot.is_assigned());
+        if let Some(Missing { table, defaults }) = self.unassigned.values().find(is_missing) {
+            return Err(if defaults.is_none() { QueryError::KeyNotAssigned { table } } else { QueryError::DefaultsNotAssigned { table } });
         }
         let refused = self.severed.values().find_map(|severed| match severed.outcome {
             Outcome::Refused { table, principal } => Some(QueryError::Severed { table, principal }),
