@@ -375,6 +375,8 @@ pub enum Function {
     Power,
     /// A part of a date or time, from `year()`, `date()` and so on.
     DatePart(DatePart),
+    /// A calculation with dates, times and durations, from `+`, `-` and so on.
+    DateMath(DateMath),
     /// A random number without arguments, from `shuffle`: `RANDOM()` on PostgreSQL and
     /// SQLite, `RAND()` on MySQL.
     Random,
@@ -411,6 +413,69 @@ pub enum DatePart {
     Date,
     /// The time without the date, from `time()`.
     Time,
+}
+
+/// A calculation with dates, times and the durations between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DateMath {
+    /// A duration after a date or time, from `p.at + duration`.
+    After,
+    /// A duration before a date or time, from `p.at - duration`.
+    Before,
+    /// The duration from the second date or time to the first, from `p.ended - p.at`.
+    Between,
+    /// A number of months after a date, from [`functions::add_months`](super::functions::add_months).
+    AddMonths,
+    /// The sum of two durations.
+    AddDurations,
+    /// The difference of two durations.
+    SubtractDurations,
+    /// The duration of a number of units, from `Duration::days(p.days)` and so on.
+    Of(DurationUnit),
+    /// How many whole units a duration has, from `whole_days()` and so on. A fraction is cut off.
+    Whole(DurationUnit),
+    /// The seconds of a duration with their fraction, from `as_seconds_f64()`.
+    Seconds,
+}
+
+/// Why a query with a [`DateMath`] is no SQL for a database.
+#[cfg_attr(not(any(feature = "sql", feature = "sea-query")), allow(dead_code))]
+pub(crate) const NO_DATE_MATH: &str = "calculating with a date or time column is only translated to SQL for SQLite: calculate with the value it is compared with";
+
+/// A unit of a duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationUnit {
+    /// Seven days.
+    Week,
+    /// 24 hours.
+    Day,
+    /// 60 minutes.
+    Hour,
+    /// 60 seconds.
+    Minute,
+    /// A second.
+    Second,
+    /// A thousandth of a second.
+    Millisecond,
+    /// A millionth of a second.
+    Microsecond,
+}
+
+impl DurationUnit {
+    /// The unit in ticks of 100 nanoseconds, as .NET counts.
+    #[cfg_attr(not(feature = "sql"), allow(dead_code))]
+    pub(crate) fn ticks(self) -> i64 {
+        match self {
+            DurationUnit::Week => 7 * DurationUnit::Day.ticks(),
+            DurationUnit::Day => 24 * DurationUnit::Hour.ticks(),
+            DurationUnit::Hour => 60 * DurationUnit::Minute.ticks(),
+            DurationUnit::Minute => 60 * DurationUnit::Second.ticks(),
+            DurationUnit::Second => 10_000_000,
+            DurationUnit::Millisecond => 10_000,
+            DurationUnit::Microsecond => 10,
+        }
+    }
 }
 
 /// The aggregate function of a [`Node::Aggregate`].

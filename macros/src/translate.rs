@@ -613,6 +613,7 @@ fn arguments(method: &str) -> Option<usize> {
         "to_lowercase" | "to_uppercase" | "len" | "is_empty" | "is_none" | "is_some" | "trim" | "trim_start" | "trim_end" | "abs" | "round" | "floor" | "ceil" | "sqrt" | "unwrap" => Some(0),
         // Those of the crate `time`.
         "year" | "month" | "day" | "ordinal" | "weekday" | "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond" | "date" | "time" => Some(0),
+        "whole_weeks" | "whole_days" | "whole_hours" | "whole_minutes" | "whole_seconds" | "as_seconds_f64" => Some(0),
         "contains" | "intersects" | "starts_with" | "ends_with" | "unwrap_or" | "powi" | "powf" => Some(1),
         "replace" => Some(2),
         _ => None,
@@ -646,6 +647,17 @@ fn is_some(function: &Expr) -> bool {
     };
     let mut names = path.path.segments.iter().rev().map(|segment| segment.ident.to_string());
     path.qself.is_none() && names.next().as_deref() == Some("Some") && names.next().is_none_or(|parent| parent == "Option")
+}
+
+/// The unit when `function` makes a duration of the crate `time` of a number, such as `Duration::days`.
+fn duration_of(function: &Expr) -> Option<&'static str> {
+    const UNITS: &[&str] = &["weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds"];
+    let Expr::Path(path) = function else {
+        return None;
+    };
+    let mut names = path.path.segments.iter().rev().map(|segment| &segment.ident);
+    let unit = names.next().and_then(|name| UNITS.iter().find(|unit| name == **unit))?;
+    names.next().filter(|parent| *parent == "Duration" || *parent == "SignedDuration").map(|_| *unit)
 }
 
 /// The type `T` when `function` is `T::from` for a type of numbers, such as `f64::from` or
@@ -832,6 +844,26 @@ impl Translator {
         self.expr(&expr)
     }
 
+    /// Whether a column in `expr` tells its type. Rust finds that of a value by what is beside it.
+    fn is_typed(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(paren) => self.is_typed(&paren.expr),
+            Expr::Group(group) => self.is_typed(&group.expr),
+            Expr::Reference(reference) => self.is_typed(&reference.expr),
+            Expr::If(branch) => {
+                let is_typed = |block: &syn::Block| matches!(block.stmts.as_slice(), [Stmt::Expr(inner, None)] if self.is_typed(inner));
+                is_typed(&branch.then_branch) || branch.else_branch.as_ref().is_some_and(|(_, otherwise)| self.is_typed(otherwise))
+            }
+            Expr::Block(block) => matches!(block.block.stmts.as_slice(), [Stmt::Expr(inner, None)] if self.is_typed(inner)),
+            Expr::Unary(unary) => self.is_typed(&unary.expr),
+            Expr::Binary(binary) if matches!(binary.op, BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_) | BinOp::Rem(_) | BinOp::BitAnd(_) | BinOp::BitOr(_)) => {
+                self.is_typed(&binary.left) || self.is_typed(&binary.right)
+            }
+            Expr::Call(call) if is_some(&call.func) => call.args.iter().all(|arg| self.is_typed(arg)),
+            _ => self.mentions(expr) || has_query(expr) || combines_query(expr),
+        }
+    }
+
     fn branch(&self, block: &syn::Block) -> syn::Result<TokenStream> {
         match block.stmts.as_slice() {
             [Stmt::Expr(inner, None)] => self.expr(inner),
@@ -893,6 +925,10 @@ impl Translator {
                 let (ty, operand) = (converts_to(&call.func), self.expr(&call.args[0])?);
                 Ok(quote_spanned!(span=> ::linqrs::query::macro_support::from::<_, #ty>(#operand)))
             }
+            Expr::Call(call) if call.args.len() == 1 && duration_of(&call.func).is_some() => {
+                let unit = duration_of(&call.func).unwrap_or_default();
+                Ok(support(&format!("duration_{unit}"), span, &[self.expr(&call.args[0])?]))
+            }
             Expr::Cast(cast) => {
                 let (ty, operand) = (&cast.ty, self.expr(&cast.expr)?);
                 Ok(quote_spanned!(span=> ::linqrs::query::macro_support::cast::<_, #ty>(#operand)))
@@ -918,8 +954,10 @@ impl Translator {
                     BinOp::Ge(_) => "ge",
                     BinOp::And(_) => "and",
                     BinOp::Or(_) => "or",
-                    BinOp::Add(_) => "add",
-                    BinOp::Sub(_) => "sub",
+                    BinOp::Add(_) if self.is_typed(&binary.left) => "add",
+                    BinOp::Add(_) => "add_to",
+                    BinOp::Sub(_) if self.is_typed(&binary.left) => "sub",
+                    BinOp::Sub(_) => "sub_from",
                     BinOp::Mul(_) => "mul",
                     BinOp::Div(_) => "div",
                     BinOp::Rem(_) => "rem",

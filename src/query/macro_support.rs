@@ -318,8 +318,34 @@ impl<T: Plus> Plus for Option<T> {
     }
 }
 
-pub fn add<T: Plus>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
-    Expr::new(T::plus(left.into_node(), right.into_node()))
+/// What `+` takes on its right after a `Self`: the same type, or a duration after a date.
+#[diagnostic::on_unimplemented(
+    message = "a query cannot add `{R}` to `{Self}`",
+    note = "`+` adds numbers, joins texts, and adds a `time::Duration` to a date or time of the crate `time`",
+    note = "a type of your own that wraps a number implements `linqrs::query::Number`",
+    note = "calculate with an `Option` of a date after `unwrap`, as in `p.sent_at.unwrap() + Duration::days(7)`, which is `NULL` without a value"
+)]
+pub trait PlusWith<R> {
+    type Output;
+
+    fn plus(left: Node, right: Node) -> Node;
+}
+
+impl<T: Plus> PlusWith<T> for T {
+    type Output = T;
+
+    fn plus(left: Node, right: Node) -> Node {
+        <T as Plus>::plus(left, right)
+    }
+}
+
+pub fn add<L: PlusWith<R>, R>(left: Expr<L>, right: Expr<R>) -> Expr<L::Output> {
+    Expr::new(L::plus(left.into_node(), right.into_node()))
+}
+
+/// The same when only the right side tells the type, as in `"Dr. " + u.name`.
+pub fn add_to<T: Plus>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
+    Expr::new(<T as Plus>::plus(left.into_node(), right.into_node()))
 }
 
 /// What the other operators of numbers and their functions take. SQL would take a text for a number
@@ -334,8 +360,34 @@ impl<T: Number> Arithmetic for T {}
 
 impl<T: Number> Arithmetic for Option<T> {}
 
-pub fn sub<T: Arithmetic>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
-    binary(BinaryOp::Sub, left, right)
+/// What `-` takes on its right after a `Self`: the same type, or a duration after a date.
+#[diagnostic::on_unimplemented(
+    message = "a query cannot subtract `{R}` from `{Self}`",
+    note = "`-` subtracts numbers, and a `time::Duration` or another date or time from one of the crate `time`",
+    note = "a type of your own that wraps a number implements `linqrs::query::Number`",
+    note = "calculate with an `Option` of a date after `unwrap`, as in `p.ended.unwrap() - p.started`, which is `NULL` without a value"
+)]
+pub trait MinusWith<R> {
+    type Output;
+
+    fn minus(left: Node, right: Node) -> Node;
+}
+
+impl<T: Arithmetic> MinusWith<T> for T {
+    type Output = T;
+
+    fn minus(left: Node, right: Node) -> Node {
+        Node::Binary(BinaryOp::Sub, Box::new(left), Box::new(right))
+    }
+}
+
+pub fn sub<L: MinusWith<R>, R>(left: Expr<L>, right: Expr<R>) -> Expr<L::Output> {
+    Expr::new(L::minus(left.into_node(), right.into_node()))
+}
+
+/// The same when only the right side tells the type, as in `now - p.created_at`.
+pub fn sub_from<T: MinusWith<T>>(left: Expr<T>, right: Expr<T>) -> Expr<T::Output> {
+    sub(left, right)
 }
 
 pub fn mul<T: Arithmetic>(left: Expr<T>, right: Expr<T>) -> Expr<T> {
@@ -521,10 +573,10 @@ pub use dates::*;
 /// The methods of the types of the crate `time`.
 #[cfg(feature = "time")]
 mod dates {
-    use time::{Date, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, Weekday};
+    use time::{Date, Duration, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, Weekday};
 
-    use super::{AsNumber, call};
-    use crate::query::expr::{DatePart, Function};
+    use super::{AsNumber, MinusWith, Plus, PlusWith, call};
+    use crate::query::expr::{DateMath, DatePart, DurationUnit, Function, Node};
     use crate::query::{Expr, NumberType};
 
     /// Types with a date, whose year, month and days a query can take.
@@ -583,6 +635,101 @@ mod dates {
         nanosecond(HasTime) -> u32 = Nanosecond;
         date(HasBoth) -> Date = Date;
         time(HasBoth) -> Time = Time;
+    }
+
+    fn math(math: DateMath, left: Node, right: Node) -> Node {
+        Node::Function(Function::DateMath(math), vec![left, right])
+    }
+
+    macro_rules! impl_math {
+        ($($ty:ty),+) => {
+            $(
+                impl PlusWith<Duration> for $ty {
+                    type Output = $ty;
+
+                    fn plus(left: Node, right: Node) -> Node {
+                        math(DateMath::After, left, right)
+                    }
+                }
+
+                impl MinusWith<Duration> for $ty {
+                    type Output = $ty;
+
+                    fn minus(left: Node, right: Node) -> Node {
+                        math(DateMath::Before, left, right)
+                    }
+                }
+
+                impl MinusWith<$ty> for $ty {
+                    type Output = Duration;
+
+                    fn minus(left: Node, right: Node) -> Node {
+                        math(DateMath::Between, left, right)
+                    }
+                }
+            )+
+        };
+    }
+
+    impl_math!(Date, Time, PlainDateTime, UtcDateTime, OffsetDateTime);
+
+    impl Plus for Duration {
+        fn plus(left: Node, right: Node) -> Node {
+            math(DateMath::AddDurations, left, right)
+        }
+    }
+
+    impl MinusWith<Duration> for Duration {
+        type Output = Duration;
+
+        fn minus(left: Node, right: Node) -> Node {
+            math(DateMath::SubtractDurations, left, right)
+        }
+    }
+
+    /// What `Duration::days` and its like take: an integer column of any size.
+    #[diagnostic::on_unimplemented(message = "a query makes a `Duration` of an integer, and `{Self}` is none")]
+    pub trait Integer {}
+
+    macro_rules! impl_integer {
+        ($($ty:ty),+) => { $(impl Integer for $ty {})+ };
+    }
+
+    impl_integer!(i8, i16, i32, i64, u8, u16, u32);
+
+    macro_rules! units {
+        ($($of:ident $whole:ident $unit:ident;)+) => {
+            $(
+                /// `Duration` of a number of units that a column has.
+                pub fn $of<T: Integer>(number: Expr<T>) -> Expr<Duration> {
+                    call(Function::DateMath(DateMath::Of(DurationUnit::$unit)), vec![number.into_node()])
+                }
+
+                pub fn $whole(operand: Expr<Duration>) -> Expr<i64> {
+                    call(Function::DateMath(DateMath::Whole(DurationUnit::$unit)), vec![operand.into_node()])
+                }
+            )+
+        };
+    }
+
+    units! {
+        duration_weeks whole_weeks Week;
+        duration_days whole_days Day;
+        duration_hours whole_hours Hour;
+        duration_minutes whole_minutes Minute;
+        duration_seconds whole_seconds Second;
+    }
+
+    pub fn duration_milliseconds<T: Integer>(number: Expr<T>) -> Expr<Duration> {
+        call(Function::DateMath(DateMath::Of(DurationUnit::Millisecond)), vec![number.into_node()])
+    }
+
+    pub fn duration_microseconds<T: Integer>(number: Expr<T>) -> Expr<Duration> {
+        call(Function::DateMath(DateMath::Of(DurationUnit::Microsecond)), vec![number.into_node()])
+    }
+
+    pub fn as_seconds_f64(operand: Expr<Duration>) -> Expr<f64> {
+        call(Function::DateMath(DateMath::Seconds), vec![operand.into_node()])
     }
 
     /// `p.created_at.month() as i32`.

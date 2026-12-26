@@ -39,6 +39,12 @@ const GROUPS: &[Group] = &[
         probe: "SELECT linqrs_local(''), linqrs_time(''), linqrs_nanosecond(''), '' = '' COLLATE linqrs_instant",
         define: define_times,
     },
+    #[cfg(feature = "time")]
+    Group {
+        marks: &["linqrs_date_", "linqrs_add_months", "linqrs_duration", "linqrs_ticks"],
+        probe: "SELECT linqrs_date_add('', ''), linqrs_date_sub('', ''), linqrs_date_diff('', ''), linqrs_add_months('', 1), linqrs_duration(1), linqrs_ticks(''), '' = '' COLLATE linqrs_duration",
+        define: define_date_math,
+    },
 ];
 
 /// The groups that `sql` needs. SQL written by hand has the names in any letter case.
@@ -88,6 +94,35 @@ fn define_times(connection: &Connection) -> rusqlite::Result<()> {
     connection.create_scalar_function("linqrs_local", 1, PURE, move |context| Ok(local(context).and_then(|time| text(time.to_value()))))?;
     connection.create_scalar_function("linqrs_time", 1, PURE, move |context| Ok(local(context).and_then(|time| text(time.time().to_value()))))?;
     connection.create_scalar_function("linqrs_nanosecond", 1, PURE, move |context| Ok(local(context).map(|time| time.nanosecond())))
+}
+
+/// Defines the calculations with dates, times and durations. Like SQLite's own functions, they return `NULL` for `NULL`,
+/// for text that is none of these, and for a result out of range.
+#[cfg(feature = "time")]
+fn define_date_math(connection: &Connection) -> rusqlite::Result<()> {
+    use super::types::{duration_text, math, parse_duration};
+
+    fn text<'a>(context: &'a Context<'_>, index: usize) -> Option<&'a str> {
+        context.get_raw(index).as_str().ok()
+    }
+
+    fn duration(context: &Context<'_>, index: usize) -> Option<time::Duration> {
+        text(context, index).and_then(parse_duration)
+    }
+
+    let after = |context: &Context<'_>, duration: time::Duration| text(context, 0).and_then(|time| math::after(time, duration));
+    connection.create_collation("linqrs_duration", |left, right| compare(left, right, parse_duration))?;
+    connection.create_scalar_function("linqrs_date_add", 2, PURE, move |context| Ok(duration(context, 1).and_then(|duration| after(context, duration))))?;
+    connection.create_scalar_function("linqrs_date_sub", 2, PURE, move |context| Ok(duration(context, 1).and_then(|duration| after(context, -duration))))?;
+    connection.create_scalar_function("linqrs_date_diff", 2, PURE, |context| {
+        Ok(text(context, 0).zip(text(context, 1)).and_then(|(later, earlier)| math::between(later, earlier)).map(duration_text))
+    })?;
+    connection.create_scalar_function("linqrs_add_months", 2, PURE, |context| {
+        let months = context.get_raw(1).as_i64().ok();
+        Ok(text(context, 0).zip(months).and_then(|(time, months)| math::add_months(time, months)))
+    })?;
+    connection.create_scalar_function("linqrs_duration", 1, PURE, |context| Ok(context.get_raw(0).as_i64().ok().map(|ticks| duration_text(math::from_ticks(ticks)))))?;
+    connection.create_scalar_function("linqrs_ticks", 1, PURE, |context| Ok(duration(context, 0).and_then(math::ticks)))
 }
 
 /// Argument `index` as a number, or `None` for `NULL` and for text or a blob that is not a

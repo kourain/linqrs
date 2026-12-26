@@ -29,6 +29,8 @@ pub enum ValueKind {
     Decimal,
     /// As points in time, whatever their offsets: `time::OffsetDateTime`.
     Instant,
+    /// As lengths of time: `time::Duration`.
+    Duration,
 }
 
 /// Rust values that can be bound as a parameter of SQL type `T`.

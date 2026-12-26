@@ -1,4 +1,4 @@
-use super::{DatePart, NumberType, ValueKind};
+use super::{DateMath, DatePart, NumberType, ValueKind};
 
 /// SQL syntax that differs between databases.
 pub trait Dialect {
@@ -135,6 +135,21 @@ pub trait Dialect {
             DatePart::Date => format!("CAST({operand} AS DATE)"),
             DatePart::Time => format!("CAST({operand} AS TIME)"),
         }
+    }
+
+    /// The SQL expression that calculates with dates, times and durations, or `None` when this crate does not
+    /// calculate with them on the database: a query that does then panics when it becomes SQL. That is so for
+    /// PostgreSQL and MySQL. On SQLite, it is a function that this crate defines on the connection.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{DateMath, Dialect, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.date_math(DateMath::After, &["a", "b"]).unwrap(), "linqrs_date_add(a, b)");
+    /// assert_eq!(Postgres.date_math(DateMath::After, &["a", "b"]), None);
+    /// ```
+    fn date_math(&self, math: DateMath, operands: &[&str]) -> Option<String> {
+        let _ = (math, operands);
+        None
     }
 
     /// The function that counts the characters of a string.
@@ -290,6 +305,22 @@ impl Dialect for Sqlite {
             DatePart::Date => format!("date({local})"),
             DatePart::Time => format!("linqrs_time({operand})"),
         }
+    }
+
+    fn date_math(&self, math: DateMath, operands: &[&str]) -> Option<String> {
+        let call = |function: &str| format!("{function}({})", operands.join(", "));
+        Some(match (math, operands) {
+            (DateMath::After, _) => call("linqrs_date_add"),
+            (DateMath::Before, _) => call("linqrs_date_sub"),
+            (DateMath::Between, _) => call("linqrs_date_diff"),
+            (DateMath::AddMonths, _) => call("linqrs_add_months"),
+            (DateMath::AddDurations, [left, right]) => format!("linqrs_duration(linqrs_ticks({left}) + linqrs_ticks({right}))"),
+            (DateMath::SubtractDurations, [left, right]) => format!("linqrs_duration(linqrs_ticks({left}) - linqrs_ticks({right}))"),
+            (DateMath::Of(unit), [number]) => format!("linqrs_duration(({number}) * {})", unit.ticks()),
+            (DateMath::Whole(unit), _) => format!("({} / {})", call("linqrs_ticks"), unit.ticks()),
+            (DateMath::Seconds, _) => format!("({} / 10000000.0)", call("linqrs_ticks")),
+            _ => return None,
+        })
     }
 
     fn cast(&self, operand: &str, from: NumberType, to: NumberType) -> Option<String> {

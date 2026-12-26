@@ -1,4 +1,4 @@
-use super::expr::{AggregateFunction, Assignment, BinaryOp, Function, LikeKind, Node};
+use super::expr::{AggregateFunction, Assignment, BinaryOp, DateMath, Function, LikeKind, NO_DATE_MATH, Node};
 use super::filters::ContextFilters;
 use super::joins::UNJOINED;
 use super::queryable::and;
@@ -176,6 +176,11 @@ fn kind_of(node: &Node) -> ValueKind {
         Node::Subquery(query) => kind_of_rows(query),
         Node::Cast { to: NumberType::Decimal, .. } => ValueKind::Decimal,
         Node::Function(function, args) if decimal_function(*function).is_some() => first(&mut args.iter()),
+        Node::Function(Function::DateMath(math), args) => match math {
+            DateMath::After | DateMath::Before | DateMath::AddMonths => kind_of(&args[0]),
+            DateMath::Between | DateMath::AddDurations | DateMath::SubtractDurations | DateMath::Of(_) => ValueKind::Duration,
+            DateMath::Whole(_) | DateMath::Seconds => ValueKind::Plain,
+        },
         Node::Aggregate(AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max, Some(argument)) => kind_of(argument),
         Node::Coalesce(value, fallback) => first(&mut [&**value, &**fallback].into_iter()),
         Node::Case { branches, otherwise } => first(&mut branches.iter().map(|(_, value)| value).chain([&**otherwise])),
@@ -629,6 +634,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             ValueKind::Plain => "",
             ValueKind::Decimal => " COLLATE linqrs_decimal",
             ValueKind::Instant => " COLLATE linqrs_instant",
+            ValueKind::Duration => " COLLATE linqrs_duration",
         });
     }
 
@@ -683,7 +689,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Function::Ceiling => "CEILING",
             Function::Sqrt => "SQRT",
             Function::Power => "POWER",
-            Function::DatePart(_) => unreachable!("the dialect writes a part of a date"),
+            Function::DatePart(_) | Function::DateMath(_) => unreachable!("the dialect writes these"),
             Function::Random => self.dialect.random_function(),
         }
     }
@@ -827,6 +833,11 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 let kind = self.kind(&args[0]);
                 let operand = self.text(&args[0]);
                 self.sql.push_str(&self.dialect.date_part(*part, &operand, kind));
+            }
+            Node::Function(Function::DateMath(math), args) => {
+                let operands: Vec<String> = args.iter().map(|arg| self.text(arg)).collect();
+                let operands: Vec<&str> = operands.iter().map(String::as_str).collect();
+                self.sql.push_str(&self.dialect.date_math(*math, &operands).expect(NO_DATE_MATH));
             }
             Node::Function(function, args) => {
                 let decimal = if self.kind(node) == ValueKind::Decimal { decimal_function(*function) } else { None };

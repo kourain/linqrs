@@ -129,6 +129,7 @@ let sql = users.to_sql(&Postgres);
 | `functions::like(u.name, "A_%")` | `LIKE` with the pattern as written, like `EF.Functions.Like` |
 | `functions::substring(u.name, start, length)` | `SUBSTR`, with `start` counted from 0 as in .NET |
 | `contains(x)`, `intersects(x)`, `is_empty()` on a set of [flags](#flags) | `("flags" & x) = x`, `("flags" & x) > 0`, `"flags" = 0` |
+| `e.at + Duration::days(7)`, `e.ended.unwrap() - e.at` | a function on SQLite, see [calculating with dates and times](#calculating-with-dates-and-times) |
 | any other function call with a column argument | the function called with the arguments as expressions |
 
 Anything else that uses `u`, such as an unknown method, is a compile error that points at the expression. What a closure cannot express, write as [SQL by hand](#sql-by-hand).
@@ -188,7 +189,7 @@ Current limits:
 - A joined query cannot be wrapped in a subquery, because the subquery would hide its table aliases: `where_`, `order_by`, `distinct`, `select` and `group_by` after `skip` or `take` panic on a join, and so does joining a join again after `select`, `distinct`, `skip`, `take` or `group_by`.
 - `right_join` needs SQLite 3.39 or later. `floor`, `ceil`, `sqrt`, `powi` and `powf` call SQLite's math functions, which the SQLite bundled with `rusqlite` and `sqlx` lacks: the executors of this crate define them on a connection before a statement that calls them. SQL from `to_sql` that runs elsewhere needs SQLite built with its math functions.
 - Dates and times need the `time` feature, GUIDs the `uuid` feature and decimals the `rust_decimal` feature.
-- SQL for SQLite compares, sorts and calculates decimals and times with an offset with functions named `linqrs_...`, which the executors of this crate define on a connection. To run SQL from `to_sql` elsewhere, implement `Dialect` with `has_decimals` true, which compares them as the text they are. SQL from `SeaQuery` always does. An index on such a column is not used to compare or sort it. The time, the parts of a second and the parts of a time with an offset are read with such functions too.
+- SQL for SQLite compares, sorts and calculates decimals and times with an offset with functions named `linqrs_...`, which the executors of this crate define on a connection. To run SQL from `to_sql` elsewhere, implement `Dialect` with `has_decimals` true, which compares them as the text they are. SQL from `SeaQuery` always does. An index on such a column is not used to compare or sort it. The time, the parts of a second and the parts of a time with an offset are read with such functions too, and so are calculations with dates and times.
 - `SeaQuery` writes number conversions with the type names of the SQL standard, which MySQL does not accept in a `CAST`. MySQL has `INTERSECT` and `EXCEPT` from version 8.0.31, and `contains` on a query uses `INTERSECT` to find a missing value.
 
 The same query through sea-query:
@@ -920,6 +921,7 @@ With the `time`, `uuid` and `rust_decimal` features, entities can have date, tim
 | `DateTimeOffset` | `time::OffsetDateTime` | `2024-03-01 12:34:56.5+02:00` |
 | `DateOnly` | `time::Date` | `2024-03-01` |
 | `TimeOnly` | `time::Time` | `08:30:00`, or `08:30:00.2500000` with a fraction |
+| `TimeSpan` | `time::Duration` | `01:30:00`, or `-1.02:03:04.5000000` with days and a fraction |
 | `Guid` | `uuid::Uuid` | `7E3A0F44-1B2C-4D5E-8F60-718293A4B5C6` |
 | `decimal` | `rust_decimal::Decimal`, with the `rust_decimal` feature | `12.5`, `1.0`: at least one decimal and no trailing zeros |
 
@@ -959,6 +961,37 @@ let months = query!(db.event.group_by(|e| (e.at.year(), e.at.month())).select(|g
 - An `Option` needs `unwrap()`, like `.Value`. Without a value, the part is `NULL`: no year is equal to it, and `!=` is true. To read it with `select`, write `Some(e.ended.unwrap().year())`, which is an `Option`.
 - A part of a column uses no index. For many rows, compare the column with the two ends: `e.at >= start && e.at < end`.
 - A `Month` and a `Weekday` can be columns as well. They are stored as numbers, a weekday from 0 for Sunday as in .NET.
+
+#### Calculating with dates and times
+
+`+` and `-` do in a query what they do with the values of the crate `time`, on SQLite:
+
+```rust
+use linqrs::query::functions;
+use time::Duration;
+
+let recent = query!(db.event.where_(|e| e.at + Duration::days(7) > now)).to_list_async().await?;
+let expired = query!(db.event.where_(|e| e.at + Duration::days(e.trial_days) <= now)).to_list_async().await?;        // trial_days: i32
+let long = query!(db.event.where_(|e| e.ended.unwrap() - e.at > Duration::hours(2))).to_list_async().await?;
+let seconds = query!(db.event.average(|e| (e.ended.unwrap() - e.at).as_seconds_f64())).execute_async().await?;
+let due = query!(db.event.where_(|e| functions::add_months(e.at, 1) < now)).to_list_async().await?;
+```
+
+| Entity Framework | linqrs |
+| --- | --- |
+| `e.At.AddDays(7)`, `AddHours`, `AddMinutes`, `AddSeconds` | `e.at + Duration::days(7)`, or `- Duration::days(7)` |
+| `e.At.AddDays(e.TrialDays)` | `e.at + Duration::days(e.trial_days)`, with an integer column. Also `weeks`, `hours`, `minutes`, `seconds`, `milliseconds` and `microseconds` |
+| `e.At.AddMonths(1)`, `AddYears(1)` | `functions::add_months(e.at, 1)`, `functions::add_years(e.at, 1)` |
+| `e.Ended - e.At` | `e.ended.unwrap() - e.at`, a `Duration` |
+| `(e.Ended - e.At).TotalSeconds` | `as_seconds_f64()`, and `whole_weeks()`, `whole_days()`, `whole_hours()`, `whole_minutes()`, `whole_seconds()` without the fraction |
+| `TimeSpan` as a property | `time::Duration`, stored in the same text, such as `1.02:03:04.5000000` |
+
+- Results are exact to 100 nanoseconds. On SQLite, Entity Framework rounds them to milliseconds, and January 31 plus one month is March 2 there. Here it is February 29, as `AddMonths` returns in .NET.
+- Entity Framework cannot add a `TimeSpan` to a column on SQLite, nor compare the difference of two columns or a `TimeSpan` other than with `==`. Here durations compare, sort and group by their length.
+- As in Rust, a `Date` moves by the whole days of a duration, a `Time` goes on after midnight, and the difference of two `Time` is negative when the first one is earlier.
+- A result before the year 1 or after 9999 is `NULL`, so a row whose time stands for "never", such as `9999-12-31`, does not fail the query, but is not found either.
+- No index is used for a calculated column. Calculate with the value where you can: `e.at > now - Duration::days(7)`.
+- `to_sql(&Postgres)`, `to_sql(&MySql)` and `SeaQuery` panic for these calculations, which they do not translate yet. `Dialect::date_math` adds them to a dialect of your own.
 
 A type of your own that wraps one of them, such as `struct Price(Decimal)`, sets `const KIND: ValueKind = ValueKind::Decimal` in its `FromValue`, and `const SQL_TYPE: &'static str = Decimal::SQL_TYPE` for the tables that `ensure_created` creates. To calculate with it in a query, implement `Number` for it, with `const TYPE: NumberType = NumberType::Decimal`.
 

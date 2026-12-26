@@ -9,7 +9,7 @@ use super::{FromValue, SqlValue, Value, ValueKind};
 mod time_types {
     use time::format_description::FormatDescriptionV3;
     use time::macros::format_description;
-    use time::{Date, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, UtcOffset, Weekday};
+    use time::{Date, Duration, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, UtcOffset, Weekday};
 
     use super::{FromValue, SqlValue, Value, ValueKind};
 
@@ -158,6 +158,139 @@ mod time_types {
         }
     }
 
+    /// The 100 nanoseconds in `duration`, the ticks of a .NET `TimeSpan`.
+    fn ticks_of(duration: Duration) -> i128 {
+        duration.whole_nanoseconds() / 100
+    }
+
+    /// `[-][d.]hh:mm:ss[.fffffff]`, the format of a .NET `TimeSpan`.
+    pub(crate) fn duration_text(duration: Duration) -> String {
+        let ticks = ticks_of(duration);
+        let (seconds, fraction) = (ticks.unsigned_abs() / 10_000_000, ticks.unsigned_abs() % 10_000_000);
+        let (days, hours, minutes) = (seconds / 86_400, seconds / 3600 % 24, seconds / 60 % 60);
+        let sign = if ticks < 0 { "-" } else { "" };
+        let days = if days > 0 { format!("{days}.") } else { String::new() };
+        let fraction = if fraction > 0 { format!(".{fraction:07}") } else { String::new() };
+        format!("{sign}{days}{hours:02}:{minutes:02}:{:02}{fraction}", seconds % 60)
+    }
+
+    /// Reads the same, also without the seconds.
+    pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
+        let text = text.trim();
+        let (is_negative, text) = text.strip_prefix('-').map_or((false, text), |text| (true, text));
+        let (hours, rest) = text.split_once(':')?;
+        let (days, hours) = hours.split_once('.').unwrap_or(("0", hours));
+        // A sign, which `parse` takes, is none of a part.
+        let time = parse_time(&format!("{hours}:{rest}"))?;
+        let days = days.bytes().all(|byte| byte.is_ascii_digit()).then(|| days.parse::<i64>().ok()).flatten()?;
+        let duration = Duration::seconds(days.checked_mul(86_400)?).checked_add(time - Time::MIDNIGHT)?;
+        Some(if is_negative { -duration } else { duration })
+    }
+
+    /// Stored as `[-][d.]hh:mm:ss[.fffffff]`, like a `TimeSpan`.
+    impl SqlValue<Duration> for Duration {
+        fn to_value(&self) -> Value {
+            Value::Text(duration_text(*self))
+        }
+    }
+
+    impl FromValue for Duration {
+        const KIND: ValueKind = ValueKind::Duration;
+
+        const SQL_TYPE: &'static str = "TEXT";
+
+        fn from_value(value: Value) -> Result<Self, Value> {
+            parsed(value, parse_duration)
+        }
+    }
+
+    /// Calculations with the texts of the types here. Each keeps the type of its date or time, and has no result where
+    /// Rust panics, or outside of the years of a .NET `DateTime`.
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+    pub(crate) mod math {
+        use time::util::days_in_month;
+        use time::{Date, Duration, Month, OffsetDateTime, PlainDateTime, Time};
+
+        use super::{SqlValue, Value, parse_date, parse_date_time, parse_time, parse_with_offset, ticks_of};
+
+        #[derive(Clone, Copy)]
+        enum Stored {
+            Date(Date),
+            Time(Time),
+            Plain(PlainDateTime),
+            Offset(OffsetDateTime),
+        }
+
+        impl Stored {
+            fn parse(text: &str) -> Option<Self> {
+                let plain = || parse_date_time(text).map(Stored::Plain);
+                let offset = || parse_with_offset(text).map(Stored::Offset);
+                plain().or_else(offset).or_else(|| parse_date(text).map(Stored::Date)).or_else(|| parse_time(text).map(Stored::Time))
+            }
+
+            fn text(self) -> Option<String> {
+                let (date, value) = match self {
+                    Stored::Date(date) => (Some(date), date.to_value()),
+                    Stored::Time(time) => (None, time.to_value()),
+                    Stored::Plain(time) => (Some(time.date()), time.to_value()),
+                    Stored::Offset(time) => (Some(time.date()), time.to_value()),
+                };
+                match value {
+                    Value::Text(text) if date.is_none_or(|date| (1..=9999).contains(&date.year())) => Some(text),
+                    _ => None,
+                }
+            }
+        }
+
+        pub(crate) fn after(time: &str, duration: Duration) -> Option<String> {
+            let time = match Stored::parse(time)? {
+                Stored::Date(date) => Stored::Date(date.checked_add(duration)?),
+                Stored::Time(time) => Stored::Time(time + duration),
+                Stored::Plain(time) => Stored::Plain(time.checked_add(duration)?),
+                Stored::Offset(time) => Stored::Offset(time.checked_add(duration)?),
+            };
+            time.text()
+        }
+
+        /// The duration from `earlier` to `later`. One without an offset is in UTC beside one with an offset.
+        pub(crate) fn between(later: &str, earlier: &str) -> Option<Duration> {
+            let utc = PlainDateTime::assume_utc;
+            Some(match (Stored::parse(later)?, Stored::parse(earlier)?) {
+                (Stored::Date(later), Stored::Date(earlier)) => later - earlier,
+                (Stored::Time(later), Stored::Time(earlier)) => later - earlier,
+                (Stored::Plain(later), Stored::Plain(earlier)) => later - earlier,
+                (Stored::Offset(later), Stored::Offset(earlier)) => later - earlier,
+                (Stored::Plain(later), Stored::Offset(earlier)) => utc(later) - earlier,
+                (Stored::Offset(later), Stored::Plain(earlier)) => later - utc(earlier),
+                _ => return None,
+            })
+        }
+
+        pub(crate) fn add_months(time: &str, months: i64) -> Option<String> {
+            let moved = |date: Date| {
+                let month = (i64::from(date.year()) * 12 + i64::from(u8::from(date.month())) - 1).checked_add(months)?;
+                let year = i32::try_from(month.div_euclid(12)).ok().filter(|year| (1..=9999).contains(year))?;
+                let month = Month::try_from(month.rem_euclid(12) as u8 + 1).ok()?;
+                Date::from_calendar_date(year, month, date.day().min(days_in_month(month, year))).ok()
+            };
+            let time = match Stored::parse(time)? {
+                Stored::Date(date) => Stored::Date(moved(date)?),
+                Stored::Plain(time) => Stored::Plain(time.replace_date(moved(time.date())?)),
+                Stored::Offset(time) => Stored::Offset(time.replace_date(moved(time.date())?)),
+                Stored::Time(_) => return None,
+            };
+            time.text()
+        }
+
+        pub(crate) fn ticks(duration: Duration) -> Option<i64> {
+            i64::try_from(ticks_of(duration)).ok()
+        }
+
+        pub(crate) fn from_ticks(ticks: i64) -> Duration {
+            Duration::seconds(ticks / 10_000_000) + Duration::nanoseconds(ticks % 10_000_000 * 100)
+        }
+    }
+
     /// Stored as its number from 1 to 12, as `month()` of a column returns it.
     impl SqlValue<Month> for Month {
         fn to_value(&self) -> Value {
@@ -208,7 +341,7 @@ mod time_types {
 }
 
 #[cfg(all(feature = "time", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
-pub(crate) use time_types::{parse_local, parse_with_offset};
+pub(crate) use time_types::{duration_text, math, parse_duration, parse_local, parse_with_offset};
 
 #[cfg(feature = "uuid")]
 mod uuid_types {

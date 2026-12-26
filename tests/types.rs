@@ -1,9 +1,9 @@
 use linqrs::query::sqlx::sqlite::SqlitePoolOptions;
 use linqrs::query::sqlx::{Executor as _, SqliteConnection, SqlitePool};
-use linqrs::query::{Entity, MySql, Postgres, SharedConnection, SqlValue, Sqlite, Table, TableSchema, Value};
+use linqrs::query::{functions, Entity, MySql, Postgres, SharedConnection, SqlValue, Sqlite, Table, TableSchema, Value};
 use linqrs::{query, sql};
 use time::macros::{date, datetime, offset, time};
-use time::{Date, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, Weekday};
+use time::{Date, Duration, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, Weekday};
 use uuid::Uuid;
 
 const SCHEMA: &str = "
@@ -739,6 +739,203 @@ fn parts_of_what_is_no_time_are_missing() {
     let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
     let parts = query!(events.select(|e| (Some(e.at.year()), Some(e.at.time()), Some(e.at.nanosecond()), Some(e.local.day()), Some(e.local.date())))).to_list().unwrap();
     assert_eq!(parts, [(None, None, None, None, None)]);
+}
+
+// Calculations with dates and times
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "tasks")]
+struct Task {
+    id: i64,
+    started: PlainDateTime,
+    ended: Option<PlainDateTime>,
+    planned: Duration,
+    days: i32,
+    due: Date,
+}
+
+/// Three tasks: one took two hours, one is not finished, and one took nine days and a bit.
+fn tasks() -> Table<Task, SharedConnection<rusqlite::Connection>> {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(TableSchema::of::<Task>().create_sql()).unwrap();
+    let tasks: Table<Task, _> = Table::from_source(SharedConnection::new(connection));
+    let task = |started: PlainDateTime, ended, planned, days| Task { id: 0, started, ended, planned, days, due: started.date() };
+    tasks.add_range(&[
+        task(datetime!(2024-01-31 8:00), Some(datetime!(2024-01-31 10:00)), Duration::hours(3), 1),
+        task(datetime!(2024-02-10 23:30), None, Duration::days(10), 5),
+        task(datetime!(2024-02-29 12:00), Some(datetime!(2024-03-09 12:00:00.000_000_1)), Duration::days(9), 9),
+    ]);
+    tasks.source().save_changes().unwrap();
+    tasks
+}
+
+/// `+` and `-` do what they do in Rust, for every type and also for what a time drops of a day, and the months are those
+/// of .NET.
+#[test]
+fn calculations_are_those_of_rust() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut below = |end: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % end
+    };
+    let mut times = vec![datetime!(0001-01-01 0:00), datetime!(9999-12-31 23:59:59.999_999_9), datetime!(2024-02-29 23:59:59.999_999_9), datetime!(2024-01-31 0:00), datetime!(1969-12-31 23:59:59.5)];
+    times.extend((0..200).map(|_| datetime!(1600-01-01 0:00) + Duration::seconds(below(25_000_000_000) as i64) + Duration::nanoseconds(below(10_000_000) as i64 * 100)));
+    let mut durations = vec![Duration::ZERO, Duration::nanoseconds(-100), Duration::nanoseconds(100), Duration::days(1), Duration::days(-1), Duration::seconds_f64(-90_061.5)];
+    durations.extend((0..12).map(|_| Duration::seconds(below(200_000_000) as i64 - 100_000_000) + Duration::nanoseconds(below(10_000_000) as i64 * 100)));
+    let connection = events_at(&times);
+    let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
+    let events = query!(events.order_by(|e| e.id));
+    let year = |date: Option<Date>| date.is_some_and(|date| (1..=9999).contains(&date.year()));
+
+    macro_rules! check {
+        ($duration:ident: $($field:ident $date:expr;)+) => {
+            $(
+                let read = query!(events.select(|e| (Some(e.$field + $duration), Some(e.$field - $duration)))).to_list().unwrap();
+                for (when, (after, before)) in times.iter().zip(read) {
+                    let value = event("", *when).$field;
+                    let expected = |sum: Option<_>| sum.filter(|sum| year($date(sum)));
+                    assert_eq!((after, before), (expected(value.checked_add($duration)), expected(value.checked_sub($duration))), "{} {when} {}", stringify!($field), $duration);
+                }
+            )+
+        };
+    }
+
+    for duration in durations {
+        check!(duration: at |sum: &PlainDateTime| Some(sum.date()); stamp |sum: &UtcDateTime| Some(sum.date()); local |sum: &OffsetDateTime| Some(sum.date()); day |sum: &Date| Some(*sum););
+        let read = query!(events.select(|e| (e.time + duration, e.time - duration))).to_list().unwrap();
+        assert!(times.iter().zip(read).all(|(when, read)| read == (when.time() + duration, when.time() - duration)));
+    }
+    let other = datetime!(2001-09-09 1:46:40.123_456_7);
+    let one = event("", other);
+    let read = query!(events.select(|e| (e.at - other, other - e.at, e.stamp - one.stamp, e.local - one.local, e.day - one.day, e.time - one.time, one.time - e.time))).to_list().unwrap();
+    for (when, read) in times.iter().zip(&read) {
+        let of = event("", *when);
+        assert_eq!(*read, (of.at - other, other - of.at, of.stamp - one.stamp, of.local - one.local, of.day - one.day, of.time - one.time, one.time - of.time), "{when}");
+    }
+    let units = query!(events.select(|e| ((e.at - other).whole_weeks(), (e.at - other).whole_days(), (e.at - other).whole_hours(), (e.at - other).whole_minutes(), (e.at - other).whole_seconds(), (e.at - other).as_seconds_f64()))).to_list().unwrap();
+    for (when, units) in times.iter().zip(units) {
+        let duration = *when - other;
+        assert_eq!((units.0, units.1, units.2, units.3, units.4), (duration.whole_weeks(), duration.whole_days(), duration.whole_hours(), duration.whole_minutes(), duration.whole_seconds()), "{when}");
+        assert!((units.5 - duration.as_seconds_f64()).abs() < 1e-4, "{when}");
+    }
+
+    // The last day of a month stays in the month, as in .NET.
+    for months in [0, 1, -1, 11, 12, -13, 48, 1200, -1200, 200_000] {
+        let read = query!(events.select(|e| (Some(functions::add_months(e.at, months)), Some(functions::add_months(e.day, months)), Some(functions::add_months(e.local, months))))).to_list().unwrap();
+        for (when, read) in times.iter().zip(read) {
+            let count = i64::from(when.year()) * 12 + i64::from(u8::from(when.month())) - 1 + i64::from(months);
+            let month = Month::try_from(count.rem_euclid(12) as u8 + 1).unwrap();
+            let date = Some(count.div_euclid(12) as i32).filter(|year| (1..=9999).contains(year)).map(|year| (1..=when.day()).rev().find_map(|day| Date::from_calendar_date(year, month, day).ok()).unwrap());
+            let expected = date.map(|date| event("", when.replace_date(date)));
+            assert_eq!(read, (expected.as_ref().map(|event| event.at), expected.as_ref().map(|event| event.day), expected.map(|event| event.local)), "{when} {months}");
+        }
+    }
+}
+
+#[test]
+fn calculations_filter_sort_and_group() {
+    let tasks = tasks();
+    let ids = |query: Table<Task, SharedConnection<rusqlite::Connection>>| query!(query.order_by(|t| t.id).select(|t| t.id)).to_list().unwrap();
+    let now = datetime!(2024-02-15 0:00);
+    assert_eq!(ids(query!(tasks.where_(|t| t.started + Duration::days(7) > now))), [2, 3]);
+    assert_eq!(ids(query!(tasks.where_(|t| now - t.started > Duration::days(7)))), [1]);
+    assert_eq!(ids(query!(tasks.where_(|t| now - Duration::days(7) > t.started))), [1], "a value is calculated in Rust");
+    // With the columns of the row.
+    assert_eq!(ids(query!(tasks.where_(|t| t.started + t.planned > now))), [2, 3]);
+    assert_eq!(ids(query!(tasks.where_(|t| t.started + Duration::days(t.days) + Duration::minutes(30) >= now + Duration::DAY))), [2, 3]);
+    assert_eq!(ids(query!(tasks.where_(|t| t.due + Duration::days(t.days * 2) == date!(2024-02-20)))), [2]);
+    assert_eq!(ids(query!(tasks.where_(|t| t.ended.unwrap() - t.started > t.planned))), [3]);
+    assert_eq!(ids(query!(tasks.where_(|t| t.ended.unwrap() - t.started != Duration::hours(2)))), [2, 3], "one without an end has no such duration");
+    assert_eq!(ids(query!(tasks.where_(|t| (t.ended.unwrap_or(now) - t.started).whole_days() == 4))), [2]);
+    assert_eq!(ids(query!(tasks.where_(|t| functions::add_months(t.started, 1) < datetime!(2024-03-01 0:00)))), [1]);
+    assert_eq!(ids(query!(tasks.where_(|t| functions::add_years(t.due, t.days) == date!(2025-01-31)))), [1]);
+    assert_eq!(query!(tasks.select(|t| functions::add_years(t.due, 1))).to_list().unwrap()[2], date!(2025-02-28));
+
+    // Durations sort by their length, and not by their text.
+    assert_eq!(query!(tasks.order_by_descending(|t| t.planned).select(|t| t.id)).to_list().unwrap(), [2, 3, 1]);
+    assert_eq!(query!(tasks.max(|t| t.planned)).execute().unwrap(), Some(Duration::days(10)));
+    assert_eq!(query!(tasks.max(|t| t.ended.unwrap_or(t.started) - t.started)).execute().unwrap(), Some(Duration::days(9) + Duration::nanoseconds(100)));
+    assert_eq!(query!(tasks.select(|t| Some(t.ended.unwrap() - t.started))).to_list().unwrap()[..2], [Some(Duration::hours(2)), None]);
+    assert_eq!(query!(tasks.sum(|t| t.planned.whole_hours())).execute().unwrap(), 3 + 240 + 216);
+    assert_eq!(query!(tasks.average(|t| (t.planned - Duration::hours(1) + Duration::hours(1)).as_seconds_f64())).execute().unwrap(), Some(153.0 * 3600.0));
+    let weeks = query!(tasks.group_by(|t| (t.started - datetime!(2024-01-29 0:00)).whole_weeks()).order_by(|g| g.key()).select(|g| (g.key(), g.count()))).to_list().unwrap();
+    assert_eq!(weeks, [(0, 1), (1, 1), (4, 1)]);
+
+    assert_eq!(query!(tasks.where_(|t| t.ended == None).execute_update(|t| (t.ended.set(Some(t.started + t.planned)), t.planned.set(t.planned + Duration::DAY)))).unwrap(), 1);
+    let second = tasks.find(2).execute().unwrap().unwrap();
+    assert_eq!((second.ended, second.planned), (Some(datetime!(2024-02-20 23:30)), Duration::days(11)));
+    let source = tasks.source().lock();
+    assert_eq!(source.query_row("SELECT group_concat(planned, ' | ') FROM (SELECT planned FROM tasks ORDER BY id)", [], |row| row.get::<_, String>(0)).unwrap(), "03:00:00 | 11.00:00:00 | 9.00:00:00");
+}
+
+/// The last time of .NET stands for "never" in many tables. A duration after it is out of range, and `NULL` as on SQLite, so
+/// that it does not fail the query.
+#[test]
+fn a_result_out_of_range_is_missing() {
+    let connection = events_at(&[datetime!(9999-12-31 23:59:59.999_999_9), datetime!(0001-01-01 0:00), datetime!(2024-03-01 0:00)]);
+    let events: Table<Event, &rusqlite::Connection> = Table::from_source(&connection);
+    let now = datetime!(2024-01-01 0:00);
+    assert_eq!(query!(events.where_(|e| e.at + Duration::days(7) > now).select(|e| e.id)).to_list().unwrap(), [3]);
+    assert_eq!(query!(events.where_(|e| e.at - Duration::days(70) < now).select(|e| e.id)).to_list().unwrap(), [3], "the first day has none before it");
+    assert_eq!(query!(events.select(|e| Some(functions::add_months(e.day, 1)))).to_list().unwrap(), [None, Some(date!(0001-02-01)), Some(date!(2024-04-01))]);
+}
+
+#[test]
+fn durations_have_the_format_of_a_time_span() {
+    use linqrs::query::FromValue;
+
+    // As Entity Framework has written them.
+    let written = [
+        (Duration::minutes(90), "01:30:00"),
+        (Duration::ZERO, "00:00:00"),
+        (-(Duration::days(1) + Duration::hours(2) + Duration::minutes(3) + Duration::seconds(4) + Duration::milliseconds(500)), "-1.02:03:04.5000000"),
+        (Duration::nanoseconds(100), "00:00:00.0000001"),
+        (Duration::days(10_675_199), "10675199.00:00:00"),
+    ];
+    for (duration, form) in written {
+        assert_eq!((text(duration).as_str(), Duration::from_value(Value::Text(form.into()))), (form, Ok(duration)));
+    }
+    assert_eq!(text(Duration::nanoseconds(-99)), "00:00:00", "finer than a tick");
+    assert_eq!(Duration::from_value(Value::Text("1.02:03".into())), Ok(Duration::hours(26) + Duration::minutes(3)));
+    for wrong in ["", "1", "1:2:3:4", "--01:00:00", "+1.00:00:00", "1.-1:00:00", "24:00:00", "1.5.00:00:00", "99999999999999999999.00:00:00", "x"] {
+        assert_eq!(Duration::from_value(Value::Text(wrong.into())), Err(Value::Text(wrong.into())), "{wrong}");
+    }
+}
+
+#[tokio::test]
+async fn calculations_async() {
+    let conn = SharedConnection::connect("sqlite::memory:").await.unwrap();
+    conn.lock().await.unwrap().execute(SCHEMA).await.unwrap();
+    let events: Table<Event, SharedConnection<SqliteConnection>> = Table::from_source(conn);
+    events.add(&event("one", at(8, 0, 0, 0)));
+    events.source().save_changes_async().await.unwrap();
+    let now = at(9, 0, 0, 0);
+    let read = query!(events.where_(|e| e.at + Duration::hours(2) > now && now - e.at >= Duration::HOUR).select(|e| (e.local + Duration::DAY, (now - e.at).whole_minutes()))).to_list_async().await.unwrap();
+    assert_eq!(read, [(datetime!(2024-03-02 8:00 +2), 60)]);
+}
+
+#[test]
+fn calculations_are_sql_for_sqlite_only() {
+    let now = datetime!(2024-02-15 0:00);
+    let query = query!(Task::query().where_(|t| t.started + Duration::days(7) > now && now - t.started > t.planned).select(|t| (Duration::hours(t.days), (t.planned + t.planned).whole_days())));
+    let sql = query.to_sql(&Sqlite);
+    assert_eq!(
+        sql.sql,
+        r#"SELECT linqrs_duration(("days") * 36000000000), (linqrs_ticks(linqrs_duration(linqrs_ticks("planned") + linqrs_ticks("planned"))) / 864000000000) FROM "tasks" WHERE linqrs_date_add("started", ?) > ? AND linqrs_date_diff(?, "started") > "planned" COLLATE linqrs_duration"#
+    );
+    assert_eq!(sql.params[0], Value::Text("7.00:00:00".into()));
+    let message = std::panic::catch_unwind(|| query.to_sql(&Postgres)).unwrap_err();
+    assert!(message.downcast_ref::<String>().map(String::as_str).or(message.downcast_ref::<&str>().copied()).unwrap().contains("only translated to SQL for SQLite"));
+}
+
+/// The type of a literal comes from the column beside it, on either side.
+#[test]
+fn literals_have_the_type_of_the_column_beside_them() {
+    let tasks = tasks();
+    let numbers = query!(tasks.where_(|t| t.id == 2).select(|t| (10 - t.days, t.days - 10, 1 + t.days, (if t.id == 1 { 1 } else { 2 }) + t.days, (if t.id == 1 { 1 } else { 2 }) - t.days, t.days + (if t.id == 1 { 1 } else { 2 }), -(1 - t.days)))).to_list().unwrap();
+    assert_eq!(numbers, [(5, -5, 6, 7, -3, 7, 4)]);
 }
 
 /// Columns of a month and a weekday are the numbers of .NET.
