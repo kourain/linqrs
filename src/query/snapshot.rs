@@ -633,6 +633,12 @@ impl Snapshot {
         self.related.iter().filter(|related| !related.is_earlier).count()
     }
 
+    /// Whether queries have returned lists of it, and `other` has none of them where it was.
+    pub(crate) fn has_lists_elsewhere(&self, other: &Snapshot) -> bool {
+        let is_there = |place: &ListPlace| other.place_in(place.navigation, place.memory).is_some();
+        self.places.iter().any(|place| place.is_loaded) && !self.places.iter().any(is_there)
+    }
+
     /// The place of the list at `position`, if that is still in `memory`.
     pub(crate) fn place_in(&self, position: usize, memory: Memory) -> Option<&ListPlace> {
         self.places.iter().find(|place| place.navigation == position && place.memory == memory)

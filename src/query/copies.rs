@@ -13,7 +13,7 @@ use super::change::next_number;
 use super::distance::Distance;
 use super::graph::Principal;
 use super::navigation::{Link, Memory, RelatedVisitor, RowKey};
-use super::snapshot::{Given, Lists, Related, Snapshot, Spot, next_time};
+use super::snapshot::{Given, Lists, Related, Snapshot, Spot, next_copy, next_time};
 use super::tracker::{KnownRow, RowId};
 use super::value::{is_empty, is_same};
 use super::{Change, EntityValues, QueryError, Value};
@@ -93,6 +93,9 @@ struct Copies {
     earlier: Vec<Arc<Snapshot>>,
     /// The numbers of those into which `load` has put more since. Only a clone is still as they were.
     past: Vec<u64>,
+    /// Those in whose place another one came that has none of their lists: it was a clone, and the program may still
+    /// have the one that a query has returned. The memory of its lists tells when that comes again.
+    originals: Vec<Arc<Snapshot>>,
     /// When a query last returned one of them, and when one with lists.
     loaded: u64,
     filled: u64,
@@ -129,10 +132,16 @@ impl Copies {
     /// Makes `snapshot` the last one, in place of the earlier ones of the same copy, which was `before`.
     fn push(&mut self, snapshot: Arc<Snapshot>, before: Option<&Snapshot>) {
         let copies = [Some(snapshot.copy), before.map(|before| before.copy)];
+        let is_same = |copy: u64| copies.contains(&Some(copy));
+        self.originals.retain(|original| !is_same(original.copy));
+        let replaced = self.iter().filter(|copy| is_same(copy.copy) && copy.has_lists_elsewhere(&snapshot));
+        let originals: Vec<_> = replaced.map(|copy| Arc::new(Snapshot { copy: next_copy(), ..Snapshot::clone(copy) })).collect();
+        self.originals.splice(0..0, originals);
+        self.originals.truncate(MOST_COPIES);
         let last = std::mem::replace(&mut self.last, snapshot);
-        self.earlier.retain(|earlier| !copies.contains(&Some(earlier.copy)));
-        self.past.retain(|past| !copies.contains(&Some(*past)));
-        if copies.contains(&Some(last.copy)) {
+        self.earlier.retain(|earlier| !is_same(earlier.copy));
+        self.past.retain(|past| !is_same(*past));
+        if is_same(last.copy) {
             return;
         }
         self.earlier.insert(0, last);
@@ -352,6 +361,7 @@ impl Graphs {
                 last: snapshot,
                 earlier: Vec::new(),
                 past: Vec::new(),
+                originals: Vec::new(),
                 loaded: 0,
                 filled: 0,
                 forgotten: Forgotten {
@@ -522,7 +532,7 @@ impl Graphs {
     pub(crate) fn closest<E: EntityValues>(&self, row: &RowId, entity: &E, address: usize, rows: &HashMap<RowId, KnownRow>) -> Option<Before> {
         let copies = self.seen.get(row)?;
         let unseen = self.unseen_copy::<E>(row, rows.get(row));
-        if copies.earlier.is_empty() && unseen.is_none() {
+        if copies.earlier.is_empty() && copies.originals.is_empty() && unseen.is_none() {
             return self.before(&copies.last, row);
         }
         // The memory in which a query returned a list tells the most, wherever the entity is by now. When several
@@ -545,7 +555,8 @@ impl Graphs {
             let own = reset.filter(|(time, _)| *time > snapshot.since).map_or(distance.own, |(_, own)| distance.own.min(own));
             Distance { own, ..distance }
         };
-        let known: Vec<(&Arc<Snapshot>, Distance)> = copies.at(address).map(|snapshot| (snapshot, distance(snapshot))).collect();
+        let originals = copies.originals.iter().map(|snapshot| (snapshot, distance(snapshot))).filter(|(_, distance)| distance.loaded > 0);
+        let known: Vec<(&Arc<Snapshot>, Distance)> = copies.at(address).map(|snapshot| (snapshot, distance(snapshot))).chain(originals).collect();
         let last_loaded = known.iter().filter(|(_, distance)| distance.loaded > 0).map(|(snapshot, _)| snapshot.time).max();
         // Where the program's copy is known to have been, one from before a load was not.
         let is_any_told = copies.iter().any(|snapshot| is_told(snapshot) && !copies.is_past(snapshot));

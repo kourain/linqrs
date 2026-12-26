@@ -1384,6 +1384,75 @@ fn an_entity_is_known_where_it_was_given_alone() {
     }
 }
 
+/// A function that only borrows the blog adds a post to a clone. The blog that the query has returned does not get
+/// that, and is known by the memory of its lists. So saving it later deletes nothing but what it has lost itself.
+#[test]
+fn the_original_of_a_clone_keeps_what_the_clone_has_added() {
+    for (count, comes_later) in [(0, false), (2, false), (0, true), (2, true)] {
+        let db = open_with(&[blog("Rust", ["First", "Second"][..count].iter().map(|title| post(title)).collect())]);
+        let mut rust = if comes_later { db.blog.find(11).execute().unwrap().unwrap() } else { loaded(&db, "Rust") };
+        if comes_later {
+            db.blog.entry(&mut rust).collection(|b| b.posts).load().unwrap();
+        }
+        for number in 0..3 {
+            let mut copy = rust.clone();
+            copy.posts.push(post(&format!("New {number}")));
+            db.blog.update(&copy);
+            assert_eq!(db.save_changes().unwrap(), 1);
+            rust.name = format!("Name {number}");
+            assert_eq!(update_and_save(&db, &mut rust), 1, "{count}, {comes_later}: {number}");
+        }
+        assert_eq!(db.post.count().execute().unwrap(), count + 3);
+        rust.posts.clear();
+        assert_eq!(update_and_save(&db, &mut rust), count, "{count}, {comes_later}");
+        assert_eq!(db.post.count().execute().unwrap(), 3);
+        // Once it is full, the list tells no more, and what the blog was before does not count.
+        rust.posts.extend((0..rust.posts.capacity()).map(|number| post(&format!("Last {number}"))));
+        db.blog.update(&rust);
+        rust.posts.pop();
+        let left = rust.posts.len();
+        assert_eq!(update_and_save(&db, &mut rust), left, "{count}, {comes_later}");
+    }
+    // The same for a post in the blog, which gets a comment on its own.
+    for gets_comments in [false, true] {
+        let db = open_with(&[blog("Rust", vec![Post { comments: vec![comment("Good")], ..post("First") }])]);
+        let mut rust = if gets_comments { query!(db.blog.include(|b| b.posts)).single().execute().unwrap() } else { loaded(&db, "Rust") };
+        if gets_comments {
+            db.post.entry(&mut rust.posts[0]).collection(|p| p.comments).load().unwrap();
+        }
+        rust.posts[0].title = "Changed".into();
+        db.post.update(&rust.posts[0]);
+        assert_eq!(db.save_changes().unwrap(), 1);
+        let mut copy = rust.posts[0].clone();
+        copy.comments.push(comment("New"));
+        db.post.update(&copy);
+        assert_eq!(db.save_changes().unwrap(), 2);
+        rust.posts[0].comments[0].text = "Better".into();
+        assert_eq!(update_and_save(&db, &mut rust), 1, "{gets_comments}");
+        rust.posts[0].comments.clear();
+        assert_eq!(update_and_save(&db, &mut rust), 1, "{gets_comments}");
+        assert_eq!(query!(db.comment.select(|c| c.text)).to_list().unwrap(), ["New"]);
+    }
+}
+
+/// The list of the first copy is loaded, though it is empty. Another copy, from a query without the list, adds a post.
+#[test]
+fn an_empty_list_is_known_after_another_copy_has_added() {
+    for (order, clears) in [(false, false), (false, true), (true, false), (true, true)] {
+        let db = open_with(&[blog("Rust", Vec::new())]);
+        let (one, two) = (find(&db), loaded(&db, "Rust"));
+        let (mut other, mut rust) = if order { (find(&db), two) } else { (one, loaded(&db, "Rust")) };
+        other.posts.push(post("New"));
+        assert_eq!(update_and_save(&db, &mut other), 1);
+        rust.name = "Changed".into();
+        if clears {
+            rust.posts.clear();
+        }
+        assert_eq!(update_and_save(&db, &mut rust), 1, "{order}, {clears}");
+        assert_eq!(db.post.count().execute().unwrap(), 1, "{order}, {clears}");
+    }
+}
+
 /// One copy of the blog has its posts, and the others were loaded without them, before that or later. The program
 /// adds new posts and posts that it has found to all of them, and takes some out. Only those are deleted that the
 /// loaded one has lost, or none when it may be another one.
