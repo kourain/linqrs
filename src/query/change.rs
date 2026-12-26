@@ -2,7 +2,7 @@
 //! Entity Framework change tracker.
 
 // Only the database drivers use the crate-private parts.
-#![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code, unused_imports))]
+#![cfg_attr(not(any(feature = "db-sqlite", feature = "_async")), allow(dead_code, unused_imports))]
 
 use std::borrow::Cow;
 use std::fmt;

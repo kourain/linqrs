@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use super::{DataSource, DbContext, Entity, Executor, FromRow, QueryError, Queryable, RowReader, SqlQuery, SqlValue, Sqlite, Value};
+use super::{DataSource, DbContext, Dialect, Entity, Executor, FromRow, QueryError, Queryable, RowReader, SqlQuery, SqlValue, Sqlite, Value};
 
 /// A value of type `T` that a [`CompiledQuery`] gets when it runs. A query closure uses it like a value of
 /// that type.
@@ -109,9 +109,19 @@ impl<P: Params, R: FromRow> CompiledQuery<P, R> {
     /// ```
     #[track_caller]
     pub fn new<E: Entity, O>(build: impl FnOnce(P::Marks) -> Queryable<E, R, O>) -> Self {
+        Self::on(&Sqlite, build)
+    }
+
+    /// The same for another database, such as `&Postgres`.
+    ///
+    /// ```ignore
+    /// let by_name = CompiledQuery::<(String,), User>::on(&Postgres, |(name,)| query!(User::query().where_(|u| u.name == name)));
+    /// ```
+    #[track_caller]
+    pub fn on<E: Entity, O, D: Dialect + ?Sized>(dialect: &D, build: impl FnOnce(P::Marks) -> Queryable<E, R, O>) -> Self {
         let query = build(P::marks());
         let is_tracking = !query.model().no_tracking;
-        let SqlQuery { sql, params } = query.to_sql(&Sqlite);
+        let SqlQuery { sql, params } = query.to_sql(dialect);
         let index = |value: Value| match &value {
             Value::Text(text) if text.contains(MARK) => {
                 let index = text.strip_prefix(MARK).and_then(|index| index.parse().ok());

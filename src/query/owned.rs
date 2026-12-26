@@ -40,6 +40,9 @@ pub trait Owned: Sized {
     #[doc(hidden)]
     const COLUMN_ZEROS: &'static [Option<&'static str>];
 
+    #[doc(hidden)]
+    const COLUMN_STORES: &'static [super::StoreType];
+
     /// The columns with their whole `names`. All can be `NULL` when it is in an `Option` or a variant.
     #[doc(hidden)]
     fn columns_at(names: &'static [&'static str], table: Option<u8>, nullable: bool) -> Self::Columns;
@@ -249,7 +252,7 @@ impl<T: Owned> IntoExpr for OwnedColumns<Option<T>> {
 
     fn into_expr(self) -> Expr<Self::Type> {
         let name = self.names[const { marker::<T>() }];
-        Expr::new(Node::Column { table: self.table, name, kind: super::ValueKind::Plain, nullable: true })
+        Expr::new(Node::Column { table: self.table, name, kind: super::ValueKind::Plain, store: super::StoreType::Unknown, nullable: true })
     }
 }
 
@@ -306,6 +309,7 @@ pub struct Columns {
     pub names: &'static [&'static str],
     pub types: &'static [(&'static str, bool)],
     pub zeros: &'static [Option<&'static str>],
+    pub stores: &'static [super::StoreType],
     /// Whether all of them can be `NULL`.
     pub optional: bool,
 }
@@ -400,6 +404,21 @@ pub const fn types<const COUNT: usize>(lists: &[Columns]) -> [(&'static str, boo
         while index < lists[list].types.len() {
             let (sql_type, nullable) = lists[list].types[index];
             all[count] = (sql_type, nullable || lists[list].optional);
+            count += 1;
+            index += 1;
+        }
+        list += 1;
+    }
+    all
+}
+
+pub const fn stores<const COUNT: usize>(lists: &[Columns]) -> [super::StoreType; COUNT] {
+    let mut all = [super::StoreType::Unknown; COUNT];
+    let (mut count, mut list) = (0, 0);
+    while list < lists.len() {
+        let mut index = 0;
+        while index < lists[list].stores.len() {
+            all[count] = lists[list].stores[index];
             count += 1;
             index += 1;
         }

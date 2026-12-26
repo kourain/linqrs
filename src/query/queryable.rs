@@ -1250,7 +1250,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// # #[entity(table = "orders")]
     /// # struct Order { id: i64, user_id: i64, total: f64 }
     /// let sql = query!(User::query().average(|u| u.age)).to_sql(&Postgres);
-    /// assert_eq!(sql.sql, r#"SELECT AVG("age") FROM "users""#);
+    /// assert_eq!(sql.sql, r#"SELECT CAST(AVG("age") AS DOUBLE PRECISION) FROM "users""#);
     /// ```
     #[track_caller]
     pub fn average<T, F>(&self, selector: F) -> Scalar<Option<f64>, S>

@@ -22,7 +22,11 @@ sea-query = ["query", "dep:sea-query"]
 db-sqlite = ["sql", "dep:rusqlite"]
 # Runs queries on SQLite through `sqlx` on the Tokio runtime. SQLite is compiled into the crate.
 # rusqlite is used only to define the functions that SQLite lacks.
-db-sqlite-async = ["sql", "dep:sqlx", "dep:tokio", "dep:rusqlite", "dep:futures-core", "dep:async-stream"]
+db-sqlite-async = ["_async", "sqlx/sqlite", "dep:rusqlite"]
+# Runs queries on PostgreSQL through `sqlx`, async on the Tokio runtime and blocking.
+db-postgres = ["_async", "sqlx/postgres"]
+# What every driver on `sqlx` needs. Not for use on its own.
+_async = ["sql", "dep:sqlx", "dep:tokio", "dep:futures-core", "dep:async-stream"]
 # Date and time columns of the crate time, stored as text in the formats of Entity Framework on SQLite.
 time = ["query", "dep:time"]
 # GUID columns of uuid, stored as uppercase text as Entity Framework stores them on SQLite.
@@ -41,8 +45,8 @@ linqrs_macros = { version = "0.1.0", path = "macros", optional = true }
 sea-query = { version = "1.0.2", optional = true, default-features = false, features = ["backend-postgres", "backend-mysql", "backend-sqlite"] }
 # rusqlite and sqlx must link the same libsqlite3-sys: rusqlite 0.44 needs 0.41, which sqlx 0.9 does not accept.
 rusqlite = { version = "0.43.0", optional = true, features = ["bundled", "collation", "functions"] }
-sqlx = { version = "0.9.1", optional = true, default-features = false, features = ["sqlite", "runtime-tokio"] }
-tokio = { version = "1", optional = true, default-features = false, features = ["sync", "time"] }
+sqlx = { version = "0.9.1", optional = true, default-features = false, features = ["runtime-tokio"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "time"] }
 futures-core = { version = "0.3.34", optional = true }
 async-stream = { version = "0.3.6", optional = true }
 time = { version = "0.3.55", optional = true, default-features = false, features = ["macros", "parsing"] }

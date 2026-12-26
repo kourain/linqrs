@@ -91,7 +91,7 @@ impl ExecutionStrategy {
     /// ```ignore
     /// let rows = ExecutionStrategy::retry_on_failure().execute_async(async || db.save_changes_async().await).await?;
     /// ```
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub async fn execute_async<T>(self, mut operation: impl AsyncFnMut() -> Result<T, QueryError>) -> Result<T, QueryError> {
         let mut retries = 0;
         loop {
@@ -120,21 +120,38 @@ impl QueryError {
         let is_locked = |code: i32| matches!(code & 0xff, BUSY | LOCKED);
         match self {
             QueryError::Migration { source, .. } => source.is_transient(),
-            QueryError::Database(error) => code_of(error.as_ref()).is_some_and(is_locked),
+            QueryError::Database(error) => code_of(error.as_ref()).is_some_and(is_locked) || is_transient_on_server(error.as_ref()),
             _ => false,
         }
     }
 }
 
 /// The code of an error of SQLite.
+/// Whether a database server may answer the next time: the connection broke, the server is not ready, or another
+/// transaction was in the way. The codes are those of Npgsql.
+fn is_transient_on_server(error: &(dyn Error + 'static)) -> bool {
+    #[cfg(feature = "_async")]
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut) => return true,
+        Some(sqlx::Error::Database(failure)) => {
+            const CODES: [&str; 13] = ["40001", "40P01", "53000", "53100", "53200", "53300", "53400", "55006", "55P03", "57P03", "57P05", "58000", "58030"];
+            return failure.code().is_some_and(|code| code.len() == 5 && (code.starts_with("08") || CODES.contains(&&*code)));
+        }
+        _ => {}
+    }
+    let _ = error;
+    false
+}
+
 fn code_of(error: &(dyn Error + 'static)) -> Option<i32> {
     #[cfg(feature = "db-sqlite")]
     if let Some(rusqlite::Error::SqliteFailure(failure, _)) = error.downcast_ref::<rusqlite::Error>() {
         return Some(failure.extended_code);
     }
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     if let Some(sqlx::Error::Database(failure)) = error.downcast_ref::<sqlx::Error>() {
-        return failure.code()?.parse().ok();
+        // One of five characters is an `SQLSTATE` of another database.
+        return failure.code().filter(|code| code.len() < 5)?.parse().ok();
     }
     let _ = error;
     None

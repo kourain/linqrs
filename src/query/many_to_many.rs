@@ -193,12 +193,17 @@ const fn key_type<E: EntityValues>() -> (&'static str, bool) {
     if E::KEY[0] < E::COLUMN_TYPES.len() { (E::COLUMN_TYPES[E::KEY[0]].0, false) } else { ("", false) }
 }
 
+const fn key_store<E: EntityValues>() -> super::StoreType {
+    if E::KEY[0] < E::COLUMN_STORES.len() { E::COLUMN_STORES[E::KEY[0]] } else { super::StoreType::Unknown }
+}
+
 impl<M: ManyToMany, T: EntityValues, const RELATED: usize> EntityValues for LinkRow<'_, M, T, RELATED> {
     type Key = (<M::First as EntityValues>::Key, <M::Second as EntityValues>::Key);
 
     const KEY: &'static [usize] = &[0, 1];
     const GENERATED: &'static [usize] = &[];
     const COLUMN_TYPES: &'static [(&'static str, bool)] = &[key_type::<M::First>(), key_type::<M::Second>()];
+    const COLUMN_STORES: &'static [super::StoreType] = &[key_store::<M::First>(), key_store::<M::Second>()];
     const FOREIGN_KEYS: &'static [ForeignKey] = &[ForeignKey::to::<M::First>(FIRST), ForeignKey::to::<M::Second>(SECOND)];
     const LINKS_TO: Option<&'static str> = Some(T::TABLE);
 

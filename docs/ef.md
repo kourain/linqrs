@@ -2,7 +2,7 @@
 
 `linqrs` gives Rust the data layer that an ASP.NET Core developer knows: a `DbContext` with its tables, LINQ queries, change tracking, `SaveChanges`, `Include` and migrations. It follows Entity Framework Core 10, and every operation that reaches the database has a blocking and an async form. This page sets each part of Entity Framework beside its Rust form, and says where the two differ and why.
 
-Queries run on SQLite. For PostgreSQL and MySQL, the crate writes the SQL and you run it. The [README](../README.md#running-queries) explains each feature at length, and [LINQ on iterators](linq_iterator.md) covers LINQ on lists in memory.
+Queries run on SQLite and [PostgreSQL](../README.md#postgresql). For MySQL, the crate writes the SQL and you run it. The [README](../README.md#running-queries) explains each feature at length, and [LINQ on iterators](linq_iterator.md) covers LINQ on lists in memory.
 
 | Part | What it covers |
 | --- | --- |
@@ -29,6 +29,7 @@ No Cargo feature is on by default. Choose the blocking driver, the async one or 
 [dependencies]
 linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite-async"] }    # async, with sqlx and Tokio
 # linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite"] }        # blocking, with rusqlite
+# linqrs = { path = "../linqrs", features = ["dbctx", "db-postgres"] }      # PostgreSQL, async and blocking
 ```
 
 ```rust
@@ -416,7 +417,7 @@ Each migration runs in a transaction of its own. The names of keys, indexes and 
 
 ## Column types
 
-Values are stored as Entity Framework stores them on SQLite, so an ASP.NET Core application and a Rust one can use the same database.
+Values are stored as Entity Framework stores them, on SQLite as text where it has no type, and on PostgreSQL with [the types of Npgsql](../README.md#postgresql), so an ASP.NET Core application and a Rust one can use the same database.
 
 | .NET | Rust | Difference and reason |
 | --- | --- | --- |
@@ -457,7 +458,8 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 
 | Entity Framework | Instead |
 | --- | --- |
-| Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
+| Queries on MySQL and other databases | `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
+| Generated migrations for PostgreSQL | SQL files written by hand, which `migrate` runs. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |

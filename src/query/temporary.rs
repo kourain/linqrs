@@ -3,7 +3,7 @@
 //! Entity Framework gives such a key a temporary value.
 
 // Only the database drivers use the parts that save.
-#![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
+#![cfg_attr(not(any(feature = "db-sqlite", feature = "_async")), allow(dead_code))]
 
 use std::sync::atomic::{AtomicI64, Ordering};
 

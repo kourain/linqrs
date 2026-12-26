@@ -1,11 +1,11 @@
-use super::expr::{AggregateFunction, Assignment, BinaryOp, DateMath, Function, LikeKind, NO_DATE_MATH, Node};
+use super::expr::{AggregateFunction, Assignment, BinaryOp, DateMath, DatePart, Function, LikeKind, NO_DATE_MATH, Node};
 use super::filters::ContextFilters;
 use super::joins::{UNJOINED, column};
 use super::navigation::Link;
 use super::queryable::{and, join_operand};
 use super::required::columns_of;
 use super::scope::Scopes;
-use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, ValueKind, semantics};
+use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, StoreType, Translator, Value, ValueKind, semantics};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,7 +193,7 @@ fn kind_of(node: &Node) -> ValueKind {
         Node::Subquery(query) => kind_of_rows(query),
         Node::Cast { to: NumberType::Decimal, .. } => ValueKind::Decimal,
         Node::Function(function, args) if decimal_function(*function).is_some() => first(&mut args.iter()),
-        Node::Function(Function::DateMath(math), args) => match math {
+        Node::Function(Function::DateMath(math, _), args) => match math {
             DateMath::After | DateMath::Before | DateMath::AddMonths => kind_of(&args[0]),
             DateMath::Between | DateMath::AddDurations | DateMath::SubtractDurations | DateMath::Of(_) => ValueKind::Duration,
             DateMath::Whole(_) | DateMath::Seconds => ValueKind::Plain,
@@ -203,6 +203,64 @@ fn kind_of(node: &Node) -> ValueKind {
         Node::Case { branches, otherwise } => first(&mut branches.iter().map(|(_, value)| value).chain([&**otherwise])),
         _ => ValueKind::Plain,
     }
+}
+
+/// What the values of `node` are, as far as its columns tell.
+fn type_of(node: &Node) -> StoreType {
+    let first = |nodes: &mut dyn Iterator<Item = &Node>| nodes.map(type_of).find(|store| *store != StoreType::Unknown).unwrap_or_default();
+    match node {
+        Node::Column { store, .. } => *store,
+        Node::Value(Value::Int(_)) => StoreType::Int64,
+        Node::Value(Value::Float(_)) => StoreType::Float64,
+        Node::Value(Value::Bool(_)) => StoreType::Bool,
+        Node::Value(Value::Blob(_)) => StoreType::Blob,
+        Node::Binary(op, left, right) if binary_precedence(*op) >= ADDITIVE => match (type_of(left), type_of(right)) {
+            (StoreType::Unknown, store) | (store, StoreType::Unknown) => store,
+            (left, right) => {
+                const RANKS: [StoreType; 6] = [StoreType::Int16, StoreType::Int32, StoreType::Int64, StoreType::Decimal, StoreType::Float32, StoreType::Float64];
+                let rank = |store| RANKS.iter().position(|ranked| *ranked == store);
+                if rank(left) < rank(right) { right } else { left }
+            }
+        },
+        Node::Binary(op, ..) if binary_precedence(*op) <= COMPARISON => StoreType::Bool,
+        Node::Not(_) | Node::Like { .. } | Node::IsNull { .. } | Node::In { .. } | Node::InQuery { .. } | Node::Exists { .. } => StoreType::Bool,
+        Node::Neg(operand) | Node::Outer(operand) => type_of(operand),
+        Node::Subquery(query) => query.projection.as_ref().and_then(|nodes| nodes.first()).map_or(StoreType::Unknown, type_of),
+        Node::Cast { to, .. } => match to {
+            NumberType::SmallInt => StoreType::Int16,
+            NumberType::Integer => StoreType::Int32,
+            NumberType::BigInt => StoreType::Int64,
+            NumberType::Real => StoreType::Float32,
+            NumberType::Double => StoreType::Float64,
+            NumberType::Decimal => StoreType::Decimal,
+        },
+        Node::Function(function, args) => match function {
+            Function::Lower | Function::Upper | Function::Trim | Function::TrimStart | Function::TrimEnd | Function::Replace | Function::Concat | Function::Substring => StoreType::Text,
+            Function::Length => StoreType::Int32,
+            Function::DatePart(DatePart::Date) => StoreType::Date,
+            Function::DatePart(DatePart::Time) => StoreType::Time,
+            Function::DatePart(_) => StoreType::Int32,
+            Function::DateMath(DateMath::After | DateMath::Before | DateMath::AddMonths, of) => *of,
+            Function::DateMath(DateMath::Whole(_), _) => StoreType::Int64,
+            Function::DateMath(DateMath::Seconds, _) => StoreType::Float64,
+            Function::DateMath(..) => StoreType::Duration,
+            _ => first(&mut args.iter()),
+        },
+        Node::Aggregate(AggregateFunction::Count, _) => StoreType::Int64,
+        Node::Aggregate(AggregateFunction::Average, _) => StoreType::Float64,
+        Node::Aggregate(function, Some(argument)) => match (function, type_of(argument)) {
+            (AggregateFunction::Sum, StoreType::Int16 | StoreType::Int32) => StoreType::Int64,
+            (_, store) => store,
+        },
+        Node::Coalesce(value, fallback) => first(&mut [&**value, &**fallback].into_iter()),
+        Node::Case { branches, otherwise } => first(&mut branches.iter().map(|(_, value)| value).chain([&**otherwise])),
+        _ => StoreType::Unknown,
+    }
+}
+
+/// Whether a parameter is in `node`.
+fn has_value(node: &Node) -> bool {
+    matches!(node, Node::Value(_) | Node::In { .. }) || node.children().into_iter().any(has_value)
 }
 
 /// The function that calculates `op` for decimals stored as text.
@@ -283,6 +341,9 @@ struct Writer<'d, D: ?Sized> {
     sql: String,
     params: Vec<Value>,
     scopes: Scopes,
+    /// The keys of `GROUP BY` or `DISTINCT` in the query that is written, and their SQL once it is there. An expression
+    /// with a parameter is only the same as another one, for the database, when both have the same parameter.
+    repeated: Vec<(Node, Option<String>)>,
 }
 
 impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
@@ -292,6 +353,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             sql: String::new(),
             params: Vec::new(),
             scopes: Scopes::default(),
+            repeated: Vec::new(),
         }
     }
 
@@ -397,6 +459,14 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     /// The rows of a query, which `is_subquery` tells to be in an expression.
     fn rows(&mut self, state: &QueryModel, is_subquery: bool) {
         let around = self.scopes.enter(&state.source, is_subquery);
+        // Where a parameter has a number, it can be used again.
+        let is_numbered = self.dialect.placeholder(1) != self.dialect.placeholder(2);
+        let keys = match &state.projection {
+            Some(nodes) if state.distinct && !state.ordering.is_empty() => &nodes[..],
+            _ => &[],
+        };
+        let keys = keys.iter().chain(&state.group_by).filter(|key| is_numbered && has_value(key)).map(|key| (key.clone(), None)).collect();
+        let repeated = std::mem::replace(&mut self.repeated, keys);
         self.sql.push_str("SELECT ");
         if state.distinct {
             self.sql.push_str("DISTINCT ");
@@ -421,6 +491,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         self.ordering(&state.ordering);
         let paging = self.dialect.limit_offset(state.take, state.skip);
         self.sql.push_str(&paging);
+        self.repeated = repeated;
         self.scopes.leave(around);
     }
 
@@ -706,7 +777,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Function::Ceiling => "CEILING",
             Function::Sqrt => "SQRT",
             Function::Power => "POWER",
-            Function::DatePart(_) | Function::DateMath(_) => unreachable!("the dialect writes these"),
+            Function::DatePart(_) | Function::DateMath(..) => unreachable!("the dialect writes these"),
             Function::Random => self.dialect.random_function(),
         }
     }
@@ -719,6 +790,22 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     }
 
     fn node(&mut self, node: &Node) {
+        let Some(key) = self.repeated.iter().position(|(key, _)| key == node) else {
+            return self.write(node);
+        };
+        let sql = match self.repeated[key].1.clone() {
+            Some(sql) => sql,
+            None => {
+                let before = std::mem::take(&mut self.sql);
+                self.write(node);
+                std::mem::replace(&mut self.sql, before)
+            }
+        };
+        self.sql.push_str(&sql);
+        self.repeated[key].1 = Some(sql);
+    }
+
+    fn write(&mut self, node: &Node) {
         match node {
             Node::Column { table, name, .. } => {
                 self.qualifier(*table);
@@ -847,14 +934,21 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push_str(&joined.expect("`+` joins two texts"));
             }
             Node::Function(Function::DatePart(part), args) => {
-                let kind = self.kind(&args[0]);
+                let kind = match self.kind(&args[0]) {
+                    ValueKind::Plain if self.dialect.has_decimals() && type_of(&args[0]) == StoreType::Instant => ValueKind::Instant,
+                    kind => kind,
+                };
                 let operand = self.text(&args[0]);
                 self.sql.push_str(&self.dialect.date_part(*part, &operand, kind));
             }
-            Node::Function(Function::DateMath(math), args) => {
+            Node::Function(Function::DateMath(math, of), args) => {
                 let operands: Vec<String> = args.iter().map(|arg| self.text(arg)).collect();
                 let operands: Vec<&str> = operands.iter().map(String::as_str).collect();
-                self.sql.push_str(&self.dialect.date_math(*math, &operands).expect(NO_DATE_MATH));
+                self.sql.push_str(&self.dialect.date_math(*math, &operands, *of).expect(NO_DATE_MATH));
+            }
+            Node::Function(Function::Substring, args) if args.len() == 3 => {
+                let [text, start, length] = [0, 1, 2].map(|index| self.text(&args[index]));
+                self.sql.push_str(&self.dialect.substring(&text, &start, &length));
             }
             Node::Function(function, args) => {
                 let decimal = if self.kind(node) == ValueKind::Decimal { decimal_function(*function) } else { None };
@@ -864,6 +958,14 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push(')');
             }
             Node::Aggregate(AggregateFunction::Sum, Some(argument)) if self.kind(argument) == ValueKind::Decimal => self.call("linqrs_sum", &[argument]),
+            Node::Aggregate(AggregateFunction::Sum, Some(argument)) => {
+                let text = self.text(argument);
+                self.sql.push_str(&self.dialect.sum(&text, type_of(argument)));
+            }
+            Node::Aggregate(AggregateFunction::Average, Some(argument)) => {
+                let text = self.text(argument);
+                self.sql.push_str(&self.dialect.average(&text));
+            }
             Node::Aggregate(function, argument) => {
                 self.sql.push_str(aggregate_name(*function));
                 self.sql.push('(');

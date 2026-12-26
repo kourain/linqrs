@@ -723,7 +723,7 @@ fn parts_in_the_sql_of_each_database() {
     assert_eq!(query.to_sql(&Sqlite).params, [Value::Int(2024), Value::Int(3)]);
     assert_eq!(
         query.to_sql(&Postgres).sql,
-        r#"SELECT CAST(EXTRACT(DOW FROM "at") AS INTEGER), CAST(EXTRACT(DAY FROM "local") AS INTEGER), (CAST(EXTRACT(MICROSECONDS FROM "at") AS INTEGER) % 1000000 / 1000), CAST("local" AS DATE), CAST("at" AS TIME) FROM "events" WHERE CAST(EXTRACT(YEAR FROM "at") AS INTEGER) = $1 AND (CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) <> $2 OR CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) IS NULL)"#
+        r#"SELECT CAST(EXTRACT(DOW FROM "at") AS INTEGER), CAST(EXTRACT(DAY FROM "local" AT TIME ZONE 'UTC') AS INTEGER), (CAST(EXTRACT(MICROSECONDS FROM "at") AS INTEGER) % 1000000 / 1000), CAST("local" AT TIME ZONE 'UTC' AS DATE), CAST("at" AS TIME) FROM "events" WHERE CAST(EXTRACT(YEAR FROM "at") AS INTEGER) = $1 AND (CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) <> $2 OR CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) IS NULL)"#
     );
     assert_eq!(
         query.to_sql(&MySql).sql,
@@ -917,7 +917,7 @@ async fn calculations_async() {
 }
 
 #[test]
-fn calculations_are_sql_for_sqlite_only() {
+fn calculations_in_the_sql_of_each_database() {
     let now = datetime!(2024-02-15 0:00);
     let query = query!(Task::query().where_(|t| t.started + Duration::days(7) > now && now - t.started > t.planned).select(|t| (Duration::hours(t.days), (t.planned + t.planned).whole_days())));
     let sql = query.to_sql(&Sqlite);
@@ -926,7 +926,11 @@ fn calculations_are_sql_for_sqlite_only() {
         r#"SELECT linqrs_duration(("days") * 36000000000), (linqrs_ticks(linqrs_duration(linqrs_ticks("planned") + linqrs_ticks("planned"))) / 864000000000) FROM "tasks" WHERE linqrs_date_add("started", ?) > ? AND linqrs_date_diff(?, "started") > "planned" COLLATE linqrs_duration"#
     );
     assert_eq!(sql.params[0], Value::Text("7.00:00:00".into()));
-    let message = std::panic::catch_unwind(|| query.to_sql(&Postgres)).unwrap_err();
+    assert_eq!(
+        query.to_sql(&Postgres).sql,
+        r#"SELECT (CAST("days" AS DOUBLE PRECISION) * INTERVAL '3600000000 microseconds'), CAST(TRUNC(EXTRACT(EPOCH FROM ("planned" + "planned")) * 1000000 / 86400000000) AS BIGINT) FROM "tasks" WHERE ("started" + CAST($1 AS INTERVAL)) > $2 AND (CAST($3 AS TIMESTAMP) - "started") > "planned""#
+    );
+    let message = std::panic::catch_unwind(|| query.to_sql(&MySql)).unwrap_err();
     assert!(message.downcast_ref::<String>().map(String::as_str).or(message.downcast_ref::<&str>().copied()).unwrap().contains("only translated to SQL for SQLite"));
 }
 

@@ -53,7 +53,7 @@ pub fn like(text: Expr<String>, pattern: Expr<String>) -> Expr<bool> {
 /// use linqrs::query::functions;
 ///
 /// let sql = query!(User::query().select(|u| functions::substring(u.name, 0, 3))).to_sql(&Postgres);
-/// assert_eq!(sql.sql, r#"SELECT SUBSTR("name", $1, $2) FROM "users""#);
+/// assert_eq!(sql.sql, r#"SELECT SUBSTR("name", CAST($1 AS INTEGER), CAST($2 AS INTEGER)) FROM "users""#);
 /// assert_eq!(sql.params, [Value::Int(1), Value::Int(3)]);
 /// ```
 pub fn substring(text: Expr<String>, start: Expr<usize>, length: Expr<usize>) -> Expr<String> {
@@ -66,7 +66,7 @@ pub fn substring(text: Expr<String>, start: Expr<usize>, length: Expr<usize>) ->
 
 /// The date `months` months after `date`, or before it for a negative number, like `AddMonths`: a day
 /// that the month does not have becomes its last one, as January 31 plus one month is February 29 or 28.
-/// It is `NULL` when the year is not from 1 to 9999. Only for SQLite.
+/// It is `NULL` when the year is not from 1 to 9999 on SQLite. Not for MySQL.
 ///
 /// ```ignore
 /// use linqrs::query::functions;
@@ -75,7 +75,7 @@ pub fn substring(text: Expr<String>, start: Expr<usize>, length: Expr<usize>) ->
 /// ```
 #[cfg(feature = "time")]
 pub fn add_months<T: macro_support::HasDate>(date: Expr<T>, months: Expr<i32>) -> Expr<T> {
-    macro_support::call(Function::DateMath(DateMath::AddMonths), vec![date.into_node(), months.into_node()])
+    macro_support::call(Function::DateMath(DateMath::AddMonths, T::STORE), vec![date.into_node(), months.into_node()])
 }
 
 /// The date `years` years after `date`, or before it for a negative number, like `AddYears`: February 29

@@ -258,7 +258,7 @@ impl Builder {
             Function::Length => return Func::char_length(args.next().expect("one argument")).into(),
             Function::Abs => return Func::abs(args.next().expect("one argument")).into(),
             Function::Random => return Func::random().into(),
-            Function::DateMath(_) => panic!("{NO_DATE_MATH}"),
+            Function::DateMath(..) => panic!("{NO_DATE_MATH}"),
             Function::DatePart(part) => return date_part(part, args.next().expect("one argument")),
             Function::Trim => "TRIM",
             Function::TrimStart => "LTRIM",

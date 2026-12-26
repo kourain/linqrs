@@ -10,7 +10,7 @@ pub use super::entity::first_temporary_key;
 pub use super::many_to_many::{ManyToMany, links, links_mut};
 #[cfg(feature = "dbctx")]
 pub use super::many_to_many::table_between;
-pub use super::owned::{Columns, Is, IsSome, Own, OwnedColumns, OwnedField, Part, Reach, bytes, check_names, count, names, size, types, unknown_variant, variant_column, variant_row, zeros};
+pub use super::owned::{Columns, Is, IsSome, Own, OwnedColumns, OwnedField, Part, Reach, bytes, check_names, count, names, size, stores, types, unknown_variant, variant_column, variant_row, zeros};
 pub use super::navigation::{ManyRelated, Memory, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
 #[cfg(feature = "dbctx")]
 pub use super::filters::{ContextFilters, TableFilters};
@@ -108,16 +108,17 @@ pub fn read_made<T: FromRow + SqlValue<T>>(value: Value) -> Result<Value, super:
     T::from_row(&mut RowReader::new(vec![value])).map(|value| value.to_value())
 }
 
-/// The SQL of `value` as a default.
-pub fn default_literal(value: &Value) -> String {
-    match value {
-        Value::Null => "NULL".to_owned(),
-        Value::Bool(flag) => i32::from(*flag).to_string(),
-        Value::Int(number) => number.to_string(),
-        Value::Float(number) => format!("{number:?}"),
-        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
-        Value::Blob(bytes) => format!("X'{}'", bytes.iter().map(|byte| format!("{byte:02X}")).collect::<String>()),
+/// What the column of an enum holds that is stored as its number, one of `numbers`: an `int`, as in Entity Framework,
+/// unless one is too large for it.
+pub const fn enum_store(numbers: &[i128]) -> super::StoreType {
+    let mut index = 0;
+    while index < numbers.len() {
+        if numbers[index] < i32::MIN as i128 || numbers[index] > i32::MAX as i128 {
+            return super::StoreType::Int64;
+        }
+        index += 1;
     }
+    super::StoreType::Int32
 }
 
 /// Panics for the number of an enum's variant that an integer column cannot hold. In a constant,
@@ -654,7 +655,7 @@ mod dates {
 
     use super::{AsNumber, MinusWith, Plus, PlusWith, call};
     use crate::query::expr::{DateMath, DatePart, DurationUnit, Function, Node};
-    use crate::query::{Expr, NumberType};
+    use crate::query::{Expr, FromValue, NumberType, StoreType};
 
     /// Types with a date, whose year, month and days a query can take.
     #[diagnostic::on_unimplemented(
@@ -662,7 +663,7 @@ mod dates {
         note = "`year`, `month`, `day`, `ordinal` and `weekday` are of a `Date`, `PlainDateTime`, `UtcDateTime` or `OffsetDateTime` of the crate `time`",
         note = "take a part of an `Option` after `unwrap`, as in `p.sent_at.unwrap().year()`, which is `NULL` without a value"
     )]
-    pub trait HasDate {}
+    pub trait HasDate: FromValue {}
 
     /// Types with a time, whose hour and smaller parts a query can take.
     #[diagnostic::on_unimplemented(
@@ -714,8 +715,8 @@ mod dates {
         time(HasBoth) -> Time = Time;
     }
 
-    fn math(math: DateMath, left: Node, right: Node) -> Node {
-        Node::Function(Function::DateMath(math), vec![left, right])
+    fn math<T: FromValue>(math: DateMath, left: Node, right: Node) -> Node {
+        Node::Function(Function::DateMath(math, T::STORE), vec![left, right])
     }
 
     macro_rules! impl_math {
@@ -725,7 +726,7 @@ mod dates {
                     type Output = $ty;
 
                     fn plus(left: Node, right: Node) -> Node {
-                        math(DateMath::After, left, right)
+                        math::<$ty>(DateMath::After, left, right)
                     }
                 }
 
@@ -733,7 +734,7 @@ mod dates {
                     type Output = $ty;
 
                     fn minus(left: Node, right: Node) -> Node {
-                        math(DateMath::Before, left, right)
+                        math::<$ty>(DateMath::Before, left, right)
                     }
                 }
 
@@ -741,7 +742,7 @@ mod dates {
                     type Output = Duration;
 
                     fn minus(left: Node, right: Node) -> Node {
-                        math(DateMath::Between, left, right)
+                        math::<$ty>(DateMath::Between, left, right)
                     }
                 }
             )+
@@ -752,7 +753,7 @@ mod dates {
 
     impl Plus for Duration {
         fn plus(left: Node, right: Node) -> Node {
-            math(DateMath::AddDurations, left, right)
+            math::<Duration>(DateMath::AddDurations, left, right)
         }
     }
 
@@ -760,7 +761,7 @@ mod dates {
         type Output = Duration;
 
         fn minus(left: Node, right: Node) -> Node {
-            math(DateMath::SubtractDurations, left, right)
+            math::<Duration>(DateMath::SubtractDurations, left, right)
         }
     }
 
@@ -779,11 +780,11 @@ mod dates {
             $(
                 /// `Duration` of a number of units that a column has.
                 pub fn $of<T: Integer>(number: Expr<T>) -> Expr<Duration> {
-                    call(Function::DateMath(DateMath::Of(DurationUnit::$unit)), vec![number.into_node()])
+                    call(Function::DateMath(DateMath::Of(DurationUnit::$unit), StoreType::Duration), vec![number.into_node()])
                 }
 
                 pub fn $whole(operand: Expr<Duration>) -> Expr<i64> {
-                    call(Function::DateMath(DateMath::Whole(DurationUnit::$unit)), vec![operand.into_node()])
+                    call(Function::DateMath(DateMath::Whole(DurationUnit::$unit), StoreType::Duration), vec![operand.into_node()])
                 }
             )+
         };
@@ -798,15 +799,15 @@ mod dates {
     }
 
     pub fn duration_milliseconds<T: Integer>(number: Expr<T>) -> Expr<Duration> {
-        call(Function::DateMath(DateMath::Of(DurationUnit::Millisecond)), vec![number.into_node()])
+        call(Function::DateMath(DateMath::Of(DurationUnit::Millisecond), StoreType::Duration), vec![number.into_node()])
     }
 
     pub fn duration_microseconds<T: Integer>(number: Expr<T>) -> Expr<Duration> {
-        call(Function::DateMath(DateMath::Of(DurationUnit::Microsecond)), vec![number.into_node()])
+        call(Function::DateMath(DateMath::Of(DurationUnit::Microsecond), StoreType::Duration), vec![number.into_node()])
     }
 
     pub fn as_seconds_f64(operand: Expr<Duration>) -> Expr<f64> {
-        call(Function::DateMath(DateMath::Seconds), vec![operand.into_node()])
+        call(Function::DateMath(DateMath::Seconds, StoreType::Duration), vec![operand.into_node()])
     }
 
     /// `p.created_at.month() as i32`.

@@ -124,11 +124,11 @@ impl<T: ?Sized> DataSource for Arc<T> {
     }
 }
 
-#[cfg(feature = "db-sqlite-async")]
-impl DataSource for sqlx::SqlitePool {
-    type Target = sqlx::SqlitePool;
+#[cfg(feature = "_async")]
+impl<DB: sqlx::Database> DataSource for sqlx::Pool<DB> {
+    type Target = Self;
 
-    fn target(&self) -> &sqlx::SqlitePool {
+    fn target(&self) -> &Self {
         self
     }
 }
@@ -1296,7 +1296,7 @@ pub trait AsyncContext {
 
 // Streaming
 
-#[cfg(feature = "db-sqlite-async")]
+#[cfg(feature = "_async")]
 impl<E, R, O, S> Queryable<E, R, O, S>
 where
     E: QuerySource,

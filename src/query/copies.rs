@@ -2,7 +2,7 @@
 //! as the program had them when the context last saw them.
 
 // Only the database drivers use the parts that save.
-#![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
+#![cfg_attr(not(any(feature = "db-sqlite", feature = "_async")), allow(dead_code))]
 
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;

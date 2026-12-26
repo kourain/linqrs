@@ -3,7 +3,7 @@
 //! wrote. It has no lock and no connection: a `SharedConnection` keeps one behind a mutex.
 
 // Only the database drivers use the parts that save.
-#![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
+#![cfg_attr(not(any(feature = "db-sqlite", feature = "_async")), allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -1334,13 +1334,13 @@ impl Tracker {
     }
 
     /// Records that the statement that commits `save` is about to run.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub(crate) fn start_commit(&mut self, save: Save) {
         self.committing = Some(save);
     }
 
     /// Whether a save is committing, or was cancelled while it did.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub(crate) fn is_committing(&self) -> bool {
         self.committing.is_some()
     }
@@ -1364,6 +1364,12 @@ impl Tracker {
     /// The number of the last savepoint that the program has named `name`. Names have no case, as in SQLite.
     pub(crate) fn savepoint(&self, name: &str) -> Option<u64> {
         self.levels.iter().skip(1).rev().find(|level| level.name.eq_ignore_ascii_case(name)).map(|level| level.number)
+    }
+
+    /// Whether there is a savepoint with this number.
+    #[cfg(feature = "_async")]
+    pub(crate) fn has_savepoint(&self, number: u64) -> bool {
+        self.levels.iter().skip(1).any(|level| level.number == number)
     }
 
     pub(crate) fn create_savepoint(&mut self, name: &str, number: u64) {

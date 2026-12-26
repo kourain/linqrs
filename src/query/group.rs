@@ -464,7 +464,7 @@ impl<E: QuerySource, P: Clone> Group<E, P> {
     /// # #[entity(table = "orders")]
     /// # struct Order { id: i64, user_id: i64, total: f64 }
     /// let sql = query!(Order::query().group_by(|o| o.user_id).select(|g| (g.key(), g.average(|o| o.total)))).to_sql(&Postgres);
-    /// assert_eq!(sql.sql, r#"SELECT "user_id", AVG("total") FROM "orders" GROUP BY "user_id""#);
+    /// assert_eq!(sql.sql, r#"SELECT "user_id", CAST(AVG("total") AS DOUBLE PRECISION) FROM "orders" GROUP BY "user_id""#);
     /// ```
     pub fn average<T, F>(&self, selector: F) -> Expr<f64>
     where

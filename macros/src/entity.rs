@@ -43,6 +43,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let mut row_version = None;
     let mut column_types = Vec::new();
     let mut column_zeros = Vec::new();
+    let mut column_stores = Vec::new();
     let mut made = Made::default();
     let mut indexes = Vec::new();
     let mut foreign_keys = Vec::new();
@@ -109,6 +110,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         };
         column_types.push(quote!((#sql_type, <#ty as ::linqrs::query::FromRow>::NULLABLE)));
         column_zeros.push(quote!(<#ty as ::linqrs::query::FromRow>::SQL_ZERO));
+        column_stores.push(owned::store_of(attributes.sql_type.is_some(), ty));
         made.add(position, field, attributes)?;
         if let Some(condition) = &attributes.check {
             let name = format!("CK_{}_{column}", table.value());
@@ -230,11 +232,16 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let (is_missing, required) = (navigations.is_missing, navigations.required);
 
     // The columns of owned fields come after all others, so that these have the positions of their fields.
-    let (columns, types_constant, zeros_constant) = if owned_fields.is_empty() {
-        (quote!(&[#(#column_names),*]), quote!(&[#(#column_types),*]), quote!(&[#(#column_zeros),*]))
+    let (columns, types_constant, zeros_constant, stores_constant) = if owned_fields.is_empty() {
+        (quote!(&[#(#column_names),*]), quote!(&[#(#column_types),*]), quote!(&[#(#column_zeros),*]), quote!(&[#(#column_stores),*]))
     } else {
-        let lists = owned::lists(&column_names, &column_types, &column_zeros, &owned_fields);
-        (owned::names_of(&lists), owned::others_of(&lists, "types", quote!((&'static str, bool))), owned::others_of(&lists, "zeros", quote!(::core::option::Option<&'static str>)))
+        let lists = owned::lists(&column_names, &column_types, &column_zeros, &column_stores, &owned_fields);
+        (
+            owned::names_of(&lists),
+            owned::others_of(&lists, "types", quote!((&'static str, bool))),
+            owned::others_of(&lists, "zeros", quote!(::core::option::Option<&'static str>)),
+            owned::others_of(&lists, "stores", quote!(::linqrs::query::StoreType)),
+        )
     };
     let owned_handles = owned_fields.iter().map(OwnedField::field);
     let owned_values = owned_fields.iter().zip(owned::widths(column_names.len(), &owned_fields)).map(|(field, first)| {
@@ -326,6 +333,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
             const COLUMN_TYPES: &'static [(&'static str, bool)] = #types_constant;
             const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = #zeros_constant;
+            const COLUMN_STORES: &'static [::linqrs::query::StoreType] = #stores_constant;
             #constraint_constants
             #checks
             #tables_between
@@ -398,9 +406,9 @@ impl Made {
             match (value, sql) {
                 (Some(value), _) => {
                     let value = given(value);
-                    quote!(::linqrs::query::macro_support::default_literal(&#value))
+                    quote!(::linqrs::query::ColumnDefault::Value(#value))
                 }
-                (_, sql) => quote!(::std::format!("({})", #sql)),
+                (_, sql) => quote!(::linqrs::query::ColumnDefault::Sql(::std::string::String::from(#sql))),
             },
         ));
         // `false` is a value of its own when the default is `true`, as in Entity Framework.
@@ -421,7 +429,7 @@ impl Made {
             quote! {
                 const DEFAULTS: &'static [usize] = &[#(#default_positions),*];
 
-                fn default_sql(position: usize) -> ::core::option::Option<::std::string::String> {
+                fn column_default(position: usize) -> ::core::option::Option<::linqrs::query::ColumnDefault> {
                     match position {
                         #(#default_positions => ::core::option::Option::Some(#defaults),)*
                         _ => ::core::option::Option::None,

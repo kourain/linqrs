@@ -53,7 +53,7 @@ fn aggregates() {
     assert_eq!(min.to_sql(&Postgres).sql, r#"SELECT MIN("name") FROM "users""#);
     assert_eq!(query!(User::query().max(|u| u.age)).to_sql(&Postgres).sql, r#"SELECT MAX("age") FROM "users""#);
     let average: Scalar<Option<f64>> = query!(User::query().average(|u| u.age));
-    assert_eq!(average.to_sql(&Postgres).sql, r#"SELECT AVG("age") FROM "users""#);
+    assert_eq!(average.to_sql(&Postgres).sql, r#"SELECT CAST(AVG("age") AS DOUBLE PRECISION) FROM "users""#);
     let count: Scalar<i64> = User::query().long_count();
     assert_eq!(count.to_sql(&Postgres).sql, r#"SELECT COUNT(*) FROM "users""#);
 }
@@ -102,7 +102,7 @@ fn group_by_with_having_ordering_and_aggregates() {
     let sql = groups.to_sql(&Postgres);
     assert_eq!(
         sql.sql,
-        r#"SELECT "age", COUNT(*), MAX("name"), SUM("id") FROM "users" WHERE "age" > $1 GROUP BY "age" HAVING COUNT(*) > $2 ORDER BY COUNT(*) DESC, "age""#
+        r#"SELECT "age", COUNT(*), MAX("name"), CAST(SUM("id") AS BIGINT) FROM "users" WHERE "age" > $1 GROUP BY "age" HAVING COUNT(*) > $2 ORDER BY COUNT(*) DESC, "age""#
     );
     assert_eq!(sql.params, [Value::Int(1), Value::Int(1)]);
 }
@@ -110,7 +110,7 @@ fn group_by_with_having_ordering_and_aggregates() {
 #[test]
 fn group_by_several_columns_counting_and_nesting() {
     let sql = query!(User::query().group_by(|u| (u.age, u.email)).select(|g| (g.key().0, g.key().1, g.average(|u| u.id)))).to_sql(&Postgres);
-    assert_eq!(sql.sql, r#"SELECT "age", "email", AVG("id") FROM "users" GROUP BY "age", "email""#);
+    assert_eq!(sql.sql, r#"SELECT "age", "email", CAST(AVG("id") AS DOUBLE PRECISION) FROM "users" GROUP BY "age", "email""#);
 
     let sql = query!(User::query().group_by(|u| u.age)).to_sql(&Postgres);
     assert_eq!(sql.sql, r#"SELECT "age" FROM "users" GROUP BY "age""#);
@@ -220,7 +220,7 @@ fn coalesce_case_and_string_functions() {
     .to_sql(&Postgres);
     assert_eq!(
         sql.sql,
-        r#"SELECT COALESCE("email", $1), CASE WHEN "age" < $2 THEN $3 WHEN "age" < $4 THEN $5 ELSE $6 END, REPLACE(TRIM("name"), $7, $8), SUBSTR("name", $9, $10), ABS("age") FROM "users""#
+        r#"SELECT COALESCE("email", $1), CASE WHEN "age" < $2 THEN $3 WHEN "age" < $4 THEN $5 ELSE $6 END, REPLACE(TRIM("name"), $7, $8), SUBSTR("name", CAST($9 AS INTEGER), CAST($10 AS INTEGER)), ABS("age") FROM "users""#
     );
     assert_eq!(
         sql.params,
@@ -243,7 +243,7 @@ fn coalesce_case_and_string_functions() {
 
     let start = 2usize;
     let sql = query!(User::query().select(|u| functions::substring(u.name, start + u.name.len() - u.name.len(), 1))).to_sql(&Postgres);
-    assert_eq!(sql.sql, r#"SELECT SUBSTR("name", $1 + LENGTH("name") - LENGTH("name") + $2, $3) FROM "users""#);
+    assert_eq!(sql.sql, r#"SELECT SUBSTR("name", CAST($1 + LENGTH("name") - LENGTH("name") + $2 AS INTEGER), CAST($3 AS INTEGER)) FROM "users""#);
 }
 
 #[test]

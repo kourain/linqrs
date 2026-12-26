@@ -1,4 +1,4 @@
-use super::{DateMath, DatePart, NumberType, ValueKind};
+use super::{DateMath, DatePart, NumberType, StoreType, ValueKind};
 
 /// SQL syntax that differs between databases.
 pub trait Dialect {
@@ -116,40 +116,63 @@ pub trait Dialect {
     /// ```
     fn date_part(&self, part: DatePart, operand: &str, kind: ValueKind) -> String {
         let _ = kind;
-        let integer = |field: &str| format!("CAST(EXTRACT({field} FROM {operand}) AS INTEGER)");
-        // The seconds count too in these.
-        let fraction = || format!("{} % 1000000", integer("MICROSECONDS"));
-        match part {
-            DatePart::Year => integer("YEAR"),
-            DatePart::Month => integer("MONTH"),
-            DatePart::Day => integer("DAY"),
-            DatePart::Ordinal => integer("DOY"),
-            DatePart::Weekday => integer("DOW"),
-            DatePart::Hour => integer("HOUR"),
-            DatePart::Minute => integer("MINUTE"),
-            // A cast rounds a fraction.
-            DatePart::Second => format!("CAST(TRUNC(EXTRACT(SECOND FROM {operand})) AS INTEGER)"),
-            DatePart::Millisecond => format!("({} / 1000)", fraction()),
-            DatePart::Microsecond => format!("({})", fraction()),
-            DatePart::Nanosecond => format!("({} * 1000)", fraction()),
-            DatePart::Date => format!("CAST({operand} AS DATE)"),
-            DatePart::Time => format!("CAST({operand} AS TIME)"),
-        }
+        date_part(part, operand)
     }
 
     /// The SQL expression that calculates with dates, times and durations, or `None` when this crate does not
     /// calculate with them on the database: a query that does then panics when it becomes SQL. That is so for
-    /// PostgreSQL and MySQL. On SQLite, it is a function that this crate defines on the connection.
+    /// MySQL. On SQLite, it is a function that this crate defines on the connection. `of` tells what the date or time
+    /// is: a [`StoreType::Date`], [`Time`](StoreType::Time), [`DateTime`](StoreType::DateTime) or
+    /// [`Instant`](StoreType::Instant), or a [`Duration`](StoreType::Duration) where there is only one.
     ///
     /// ```no_run
-    /// use linqrs::query::{DateMath, Dialect, Postgres, Sqlite};
+    /// use linqrs::query::{DateMath, Dialect, MySql, Postgres, Sqlite, StoreType};
     ///
-    /// assert_eq!(Sqlite.date_math(DateMath::After, &["a", "b"]).unwrap(), "linqrs_date_add(a, b)");
-    /// assert_eq!(Postgres.date_math(DateMath::After, &["a", "b"]), None);
+    /// assert_eq!(Sqlite.date_math(DateMath::After, &["a", "b"], StoreType::DateTime).unwrap(), "linqrs_date_add(a, b)");
+    /// assert_eq!(Postgres.date_math(DateMath::After, &["a", "b"], StoreType::DateTime).unwrap(), "(a + b)");
+    /// assert_eq!(MySql.date_math(DateMath::After, &["a", "b"], StoreType::DateTime), None);
     /// ```
-    fn date_math(&self, math: DateMath, operands: &[&str]) -> Option<String> {
-        let _ = (math, operands);
+    fn date_math(&self, math: DateMath, operands: &[&str], of: StoreType) -> Option<String> {
+        let _ = (math, operands, of);
         None
+    }
+
+    /// The sum of `argument`, whose values are `of`. PostgreSQL adds up a `bigint` as `numeric`, which becomes a `bigint`
+    /// again, as in Entity Framework.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite, StoreType};
+    ///
+    /// assert_eq!(Sqlite.sum("a", StoreType::Int64), "SUM(a)");
+    /// assert_eq!(Postgres.sum("a", StoreType::Int64), "CAST(SUM(a) AS BIGINT)");
+    /// ```
+    fn sum(&self, argument: &str, of: StoreType) -> String {
+        let _ = of;
+        format!("SUM({argument})")
+    }
+
+    /// The average of `argument` as a `double`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.average("a"), "AVG(a)");
+    /// assert_eq!(Postgres.average("a"), "CAST(AVG(a) AS DOUBLE PRECISION)");
+    /// ```
+    fn average(&self, argument: &str) -> String {
+        format!("AVG({argument})")
+    }
+
+    /// The part of `text` from the character at `start`, counted from 1.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.substring("a", "1", "2"), "SUBSTR(a, 1, 2)");
+    /// assert_eq!(Postgres.substring("a", "1", "2"), "SUBSTR(a, CAST(1 AS INTEGER), CAST(2 AS INTEGER))");
+    /// ```
+    fn substring(&self, text: &str, start: &str, length: &str) -> String {
+        format!("SUBSTR({text}, {start}, {length})")
     }
 
     /// The function that counts the characters of a string.
@@ -237,6 +260,29 @@ pub trait Dialect {
     }
 }
 
+/// A part of a date or time in standard SQL.
+fn date_part(part: DatePart, operand: &str) -> String {
+    let integer = |field: &str| format!("CAST(EXTRACT({field} FROM {operand}) AS INTEGER)");
+    // The seconds count too in these.
+    let fraction = || format!("{} % 1000000", integer("MICROSECONDS"));
+    match part {
+        DatePart::Year => integer("YEAR"),
+        DatePart::Month => integer("MONTH"),
+        DatePart::Day => integer("DAY"),
+        DatePart::Ordinal => integer("DOY"),
+        DatePart::Weekday => integer("DOW"),
+        DatePart::Hour => integer("HOUR"),
+        DatePart::Minute => integer("MINUTE"),
+        // A cast rounds a fraction.
+        DatePart::Second => format!("CAST(TRUNC(EXTRACT(SECOND FROM {operand})) AS INTEGER)"),
+        DatePart::Millisecond => format!("({} / 1000)", fraction()),
+        DatePart::Microsecond => format!("({})", fraction()),
+        DatePart::Nanosecond => format!("({} * 1000)", fraction()),
+        DatePart::Date => format!("CAST({operand} AS DATE)"),
+        DatePart::Time => format!("CAST({operand} AS TIME)"),
+    }
+}
+
 fn quote_with(name: &str, quote: char) -> String {
     let escaped = name.replace(quote, &format!("{quote}{quote}"));
     format!("{quote}{escaped}{quote}")
@@ -258,6 +304,71 @@ impl Dialect for Postgres {
     fn position_function(&self) -> &'static str {
         "STRPOS"
     }
+
+    fn date_part(&self, part: DatePart, operand: &str, kind: ValueKind) -> String {
+        // Otherwise the time zone of the session would decide.
+        let operand = if kind == ValueKind::Instant { in_utc(operand) } else { operand.to_owned() };
+        date_part(part, &operand)
+    }
+
+    fn sum(&self, argument: &str, of: StoreType) -> String {
+        if of == StoreType::Int64 { format!("CAST(SUM({argument}) AS BIGINT)") } else { format!("SUM({argument})") }
+    }
+
+    fn average(&self, argument: &str) -> String {
+        format!("CAST(AVG({argument}) AS DOUBLE PRECISION)")
+    }
+
+    fn substring(&self, text: &str, start: &str, length: &str) -> String {
+        format!("SUBSTR({text}, CAST({start} AS INTEGER), CAST({length} AS INTEGER))")
+    }
+
+    fn date_math(&self, math: DateMath, operands: &[&str], of: StoreType) -> Option<String> {
+        // The server cannot tell what a parameter is between two others.
+        let typed = |operand: &str, of: StoreType| match of {
+            _ if !operand.strip_prefix('$').is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit())) => operand.to_owned(),
+            StoreType::Date => format!("CAST({operand} AS DATE)"),
+            StoreType::Time => format!("CAST({operand} AS TIME)"),
+            StoreType::Instant => format!("CAST({operand} AS TIMESTAMP WITH TIME ZONE)"),
+            StoreType::Duration => format!("CAST({operand} AS INTERVAL)"),
+            _ => format!("CAST({operand} AS TIMESTAMP)"),
+        };
+        let moved = |date: &str, sign: &str, by: &str| match of {
+            // A day has 24 hours, also where the clock changes.
+            StoreType::Instant => format!("(({} {sign} {by}) AT TIME ZONE 'UTC')", in_utc(&typed(date, of))),
+            _ => format!("({} {sign} {by})", typed(date, of)),
+        };
+        let seconds = |duration: &str| format!("EXTRACT(EPOCH FROM {})", typed(duration, StoreType::Duration));
+        Some(match (math, operands) {
+            (DateMath::After | DateMath::Before, [date, by]) => {
+                // Rust counts whole days.
+                let by = if of == StoreType::Date { format!("CAST(TRUNC({} / 86400) AS INTEGER)", seconds(by)) } else { typed(by, StoreType::Duration) };
+                moved(date, if math == DateMath::After { "+" } else { "-" }, &by)
+            }
+            (DateMath::Between, [end, start]) => {
+                let length = format!("({} - {})", typed(end, of), typed(start, of));
+                if of == StoreType::Date { format!("({length} * INTERVAL '1 day')") } else { length }
+            }
+            (DateMath::AddMonths, [date, months]) => {
+                let moved = moved(date, "+", &format!("MAKE_INTERVAL(months => CAST({months} AS INTEGER))"));
+                if of == StoreType::Date { format!("CAST({moved} AS DATE)") } else { moved }
+            }
+            (DateMath::AddDurations | DateMath::SubtractDurations, [left, right]) => {
+                let sign = if math == DateMath::AddDurations { "+" } else { "-" };
+                format!("({} {sign} {})", typed(left, StoreType::Duration), typed(right, StoreType::Duration))
+            }
+            (DateMath::Of(unit), [number]) => format!("(CAST({number} AS DOUBLE PRECISION) * INTERVAL '{} microseconds')", unit.ticks() / 10),
+            (DateMath::Whole(unit), [duration]) => format!("CAST(TRUNC({} * 1000000 / {}) AS BIGINT)", seconds(duration), unit.ticks() / 10),
+            (DateMath::Seconds, [duration]) => format!("CAST({} AS DOUBLE PRECISION)", seconds(duration)),
+            _ => return None,
+        })
+    }
+}
+
+/// A `timestamp with time zone` as the date and time in UTC.
+fn in_utc(operand: &str) -> String {
+    let is_name = operand.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'"' | b'.' | b'_'));
+    if is_name { format!("{operand} AT TIME ZONE 'UTC'") } else { format!("({operand}) AT TIME ZONE 'UTC'") }
 }
 
 /// SQLite: `"identifier"` and `?` placeholders.
@@ -307,7 +418,7 @@ impl Dialect for Sqlite {
         }
     }
 
-    fn date_math(&self, math: DateMath, operands: &[&str]) -> Option<String> {
+    fn date_math(&self, math: DateMath, operands: &[&str], _of: StoreType) -> Option<String> {
         let call = |function: &str| format!("{function}({})", operands.join(", "));
         Some(match (math, operands) {
             (DateMath::After, _) => call("linqrs_date_add"),

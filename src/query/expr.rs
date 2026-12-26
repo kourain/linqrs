@@ -1,7 +1,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::{FromRow, Hop, QueryModel, Value, ValueKind};
+use super::{FromRow, Hop, QueryModel, StoreType, Value, ValueKind};
 
 /// The untyped expression tree that a [`Dialect`](super::Dialect) renders as SQL.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +18,8 @@ pub enum Node {
         name: &'static str,
         /// How the values compare on a database that stores them as text.
         kind: ValueKind,
+        /// What the column holds, from which the type of an expression follows.
+        store: StoreType,
         /// Whether the column can be `NULL`, which it can when its Rust type is an `Option`.
         nullable: bool,
     },
@@ -32,6 +34,8 @@ pub enum Node {
         name: &'static str,
         /// How the values compare on a database that stores them as text.
         kind: ValueKind,
+        /// What the column holds, from which the type of an expression follows.
+        store: StoreType,
         /// Whether the column can be `NULL` where there is a related entity.
         nullable: bool,
     },
@@ -126,6 +130,7 @@ impl Node {
             table: None,
             name,
             kind: ValueKind::Plain,
+            store: StoreType::Unknown,
             nullable: false,
         }
     }
@@ -134,16 +139,17 @@ impl Node {
     /// columns, as a pattern in `matches!` is one.
     pub(crate) fn through(mut self, table: Option<u8>, hop: Hop) -> Self {
         match self {
-            Node::Column { name, kind, nullable, .. } => Node::Related {
+            Node::Column { name, kind, store, nullable, .. } => Node::Related {
                 table,
                 path: vec![hop],
                 name,
                 kind,
+                store,
                 nullable,
             },
-            Node::Related { mut path, name, kind, nullable, .. } => {
+            Node::Related { mut path, name, kind, store, nullable, .. } => {
                 path.insert(0, hop);
-                Node::Related { table, path, name, kind, nullable }
+                Node::Related { table, path, name, kind, store, nullable }
             }
             _ => {
                 for child in self.children_mut() {
@@ -382,7 +388,8 @@ pub enum Function {
     /// A part of a date or time, from `year()`, `date()` and so on.
     DatePart(DatePart),
     /// A calculation with dates, times and durations, from `+`, `-` and so on.
-    DateMath(DateMath),
+    /// The second part tells what the date or time is.
+    DateMath(DateMath, StoreType),
     /// A random number without arguments, from `shuffle`: `RANDOM()` on PostgreSQL and
     /// SQLite, `RAND()` on MySQL.
     Random,
@@ -447,7 +454,7 @@ pub enum DateMath {
 
 /// Why a query with a [`DateMath`] is no SQL for a database.
 #[cfg_attr(not(any(feature = "sql", feature = "sea-query")), allow(dead_code))]
-pub(crate) const NO_DATE_MATH: &str = "calculating with a date or time column is only translated to SQL for SQLite: calculate with the value it is compared with";
+pub(crate) const NO_DATE_MATH: &str = "calculating with a date or time column is only translated to SQL for SQLite and PostgreSQL: calculate with the value it is compared with";
 
 /// A unit of a duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,6 +618,7 @@ pub struct Column<T> {
     name: &'static str,
     table: Option<u8>,
     kind: ValueKind,
+    store: StoreType,
     nullable: bool,
     _type: PhantomData<fn() -> T>,
 }
@@ -641,6 +649,7 @@ impl<T> Column<T> {
             name,
             table: None,
             kind: T::KIND,
+            store: T::STORE,
             nullable: T::NULLABLE,
             _type: PhantomData,
         }
@@ -777,6 +786,7 @@ impl<T> IntoExpr for Column<T> {
             table: self.table,
             name: self.name,
             kind: self.kind,
+            store: self.store,
             nullable: self.nullable,
         })
     }

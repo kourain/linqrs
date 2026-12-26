@@ -8,7 +8,7 @@
 //! which rows the filter leaves out.
 
 // Only the database drivers use it.
-#![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
+#![cfg_attr(not(any(feature = "db-sqlite", feature = "_async")), allow(dead_code))]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
