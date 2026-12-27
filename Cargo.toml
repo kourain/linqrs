@@ -38,6 +38,8 @@ rust_decimal = ["query", "dep:rust_decimal"]
 # Columns of `BitFlags<T>` of enumflags2, a set of flags stored as its number like an enum with
 # `[Flags]`, and `contains` in a query like `HasFlag`.
 enumflags2 = ["query", "dep:enumflags2"]
+# Columns with JSON documents: `Json<T>` for what serde reads and writes, and questions about them in a query.
+json = ["query", "dep:serde", "dep:serde_json"]
 # Binds queries to a connection or pool, like `DbSet<T>` in Entity Framework, so that they run with
 # `to_list()` or `first_async()`. Combine it with `db-sqlite` or `db-sqlite-async`.
 dbctx = ["sql"]
@@ -55,6 +57,8 @@ time = { version = "0.3.55", optional = true, default-features = false, features
 uuid = { version = "1.29.3", optional = true, default-features = false, features = ["std"] }
 rust_decimal = { version = "1.43.0", optional = true, default-features = false, features = ["std"] }
 enumflags2 = { version = "0.7.12", optional = true }
+serde = { version = "1", optional = true, features = ["derive"] }
+serde_json = { version = "1", optional = true }
 
 [[test]]
 name = "query_translate"

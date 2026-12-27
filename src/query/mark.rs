@@ -5,7 +5,7 @@
 use super::{StoreType, Value};
 
 const TEXT: &str = "\u{0}linqrs parameter ";
-const STORES: [StoreType; 16] = [
+const STORES: [StoreType; 17] = [
     StoreType::Unknown,
     StoreType::Bool,
     StoreType::Int16,
@@ -22,6 +22,7 @@ const STORES: [StoreType; 16] = [
     StoreType::Duration,
     StoreType::Uuid,
     StoreType::Decimal,
+    StoreType::Json,
 ];
 
 /// How the database gets the value.

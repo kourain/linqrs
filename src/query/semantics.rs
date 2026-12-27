@@ -302,7 +302,9 @@ impl Nulls {
             }
             Node::Function(function, args) => {
                 let (args, nulls): (Vec<_>, Vec<_>) = args.into_iter().map(|arg| self.value(arg)).unzip();
-                (Node::Function(function, args), nulls.contains(&true))
+                // A document may have nothing at a path.
+                let is_optional = matches!(function, Function::Json(super::JsonFunction::Value, _));
+                (Node::Function(function, args), is_optional || nulls.contains(&true))
             }
             Node::Aggregate(function, Some(argument)) => {
                 let (argument, nullable) = self.value(*argument);

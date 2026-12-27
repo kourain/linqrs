@@ -1,4 +1,4 @@
-use super::expr::{AggregateFunction, Assignment, BinaryOp, DateMath, DatePart, Function, LikeKind, NO_DATE_MATH, Node};
+use super::expr::{AggregateFunction, Assignment, BinaryOp, DateMath, DatePart, Function, JsonFunction, LikeKind, NO_DATE_MATH, NO_JSON, Node};
 use super::filters::ContextFilters;
 use super::joins::{UNJOINED, column};
 use super::navigation::Link;
@@ -204,6 +204,11 @@ fn kind_of(node: &Node) -> ValueKind {
             DateMath::Between | DateMath::AddDurations | DateMath::SubtractDurations | DateMath::Of(_) => ValueKind::Duration,
             DateMath::Whole(_) | DateMath::Seconds => ValueKind::Plain,
         },
+        Node::Function(Function::Json(JsonFunction::Value, store), _) => match store {
+            StoreType::Decimal => ValueKind::Decimal,
+            StoreType::Duration => ValueKind::Duration,
+            _ => ValueKind::Plain,
+        },
         Node::Aggregate(AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max, Some(argument)) => kind_of(argument),
         Node::Coalesce(value, fallback) => first(&mut [&**value, &**fallback].into_iter()),
         Node::Case { branches, otherwise } => first(&mut branches.iter().map(|(_, value)| value).chain([&**otherwise])),
@@ -247,6 +252,7 @@ fn type_of(node: &Node) -> StoreType {
             Function::DatePart(DatePart::Date) => StoreType::Date,
             Function::DatePart(DatePart::Time) => StoreType::Time,
             Function::DatePart(_) => StoreType::Int32,
+            Function::Json(_, store) => *store,
             Function::DateMath(DateMath::After | DateMath::Before | DateMath::AddMonths, of) => *of,
             Function::DateMath(DateMath::Whole(_), _) => StoreType::Int64,
             Function::DateMath(DateMath::Seconds, _) => StoreType::Float64,
@@ -460,8 +466,8 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Some(mark) => Mark { used: Use::Beside(of), ..mark }.to_value(),
             None => self.dialect.parameter(value.clone(), of),
         };
-        // A text beside a decimal would be compared as a floating-point number.
-        let is_typed = value != Value::Null && (is_alone || of == StoreType::Decimal);
+        // A text beside a decimal would be compared as a floating-point number, and beside a document as another text.
+        let is_typed = value != Value::Null && (is_alone || matches!(of, StoreType::Decimal | StoreType::Json));
         let before = std::mem::take(&mut self.sql);
         self.param(value);
         let written = std::mem::replace(&mut self.sql, before);
@@ -939,7 +945,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Function::Ceiling => "CEILING",
             Function::Sqrt => "SQRT",
             Function::Power => "POWER",
-            Function::DatePart(_) | Function::DateMath(..) => unreachable!("the dialect writes these"),
+            Function::DatePart(_) | Function::DateMath(..) | Function::Json(..) => unreachable!("the dialect writes these"),
             Function::Random => self.dialect.random_function(),
         }
     }
@@ -1139,6 +1145,19 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 let operands: Vec<String> = args.iter().enumerate().map(operand).collect();
                 let operands: Vec<&str> = operands.iter().map(String::as_str).collect();
                 self.sql.push_str(&self.dialect.date_math(*math, &operands, *of).expect(NO_DATE_MATH));
+            }
+            Node::Function(Function::Json(function, store), args) => {
+                let document = self.text(&args[0]);
+                let answer = match (function, args.get(1)) {
+                    // The path is part of the statement, since not every database takes a parameter there.
+                    (JsonFunction::Value, Some(Node::Value(Value::Text(path)))) => self.dialect.json(*function, &[&document, &format!("'{path}'")], *store),
+                    (_, Some(part)) => {
+                        let part = self.text(part);
+                        self.dialect.json(*function, &[&document, &part], *store)
+                    }
+                    (_, None) => self.dialect.json(*function, &[&document], *store),
+                };
+                self.sql.push_str(&answer.expect(NO_JSON));
             }
             Node::Function(Function::Substring, args) if args.len() == 3 => {
                 let [text, start, length] = [0, 1, 2].map(|index| self.text(&args[index]));

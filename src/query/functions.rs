@@ -12,6 +12,8 @@
 
 #[cfg(feature = "time")]
 use super::expr::DateMath;
+#[cfg(feature = "json")]
+pub use super::json::json_value;
 use super::expr::{BinaryOp, Function, LikeKind, Node};
 use super::macro_support;
 use super::{Expr, Value};

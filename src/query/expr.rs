@@ -390,6 +390,8 @@ pub enum Function {
     /// A calculation with dates, times and durations, from `+`, `-` and so on.
     /// The second part tells what the date or time is.
     DateMath(DateMath, StoreType),
+    /// A question about a JSON document, and what the answer is.
+    Json(JsonFunction, StoreType),
     /// A random number without arguments, from `shuffle`: `RANDOM()` on PostgreSQL and
     /// SQLite, `RAND()` on MySQL.
     Random,
@@ -490,6 +492,22 @@ impl DurationUnit {
         }
     }
 }
+
+/// What a query asks of a JSON document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JsonFunction {
+    /// Whether a list has an element, which is a document too, from `p.tags.contains("rust")`.
+    Contains,
+    /// The number of elements of a list, from `p.tags.len()`.
+    Length,
+    /// The value at a path, from [`functions::json_value`](super::functions::json_value).
+    Value,
+}
+
+/// Why a query with a [`JsonFunction`] is no SQL for a database.
+#[cfg_attr(not(any(feature = "sql", feature = "sea-query")), allow(dead_code))]
+pub(crate) const NO_JSON: &str = "a question about a JSON document is not translated for this database";
 
 /// The aggregate function of a [`Node::Aggregate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -708,6 +708,8 @@ dependencies = [
  "rusqlite",
  "rust_decimal",
  "sea-query",
+ "serde",
+ "serde_json",
  "sqlx",
  "time",
  "tokio",

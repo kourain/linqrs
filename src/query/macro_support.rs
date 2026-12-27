@@ -502,7 +502,8 @@ pub fn ends_with(target: Expr<String>, pattern: Expr<String>) -> Expr<bool> {
 
 /// What `contains` and `is_empty` ask of a text or of a set of flags.
 #[diagnostic::on_unimplemented(
-    message = "`contains` and `is_empty` ask about a text or a set of flags, not about `{Self}`",
+    message = "`contains` and `is_empty` ask about a text, a set of flags or a list in a JSON document, not about `{Self}`",
+    note = "a list in a column is a `Json<Vec<T>>`, with the feature `json`",
     note = "a set of flags is `BitFlags` of the crate `enumflags2`, with the feature `enumflags2`"
 )]
 pub trait Contains: Sized {
@@ -597,8 +598,20 @@ pub fn to_uppercase(operand: Expr<String>) -> Expr<String> {
     call(Function::Upper, vec![operand.into_node()])
 }
 
-pub fn len(operand: Expr<String>) -> Expr<usize> {
-    call(Function::Length, vec![operand.into_node()])
+/// What has a length: a text, and a list in a JSON document.
+#[diagnostic::on_unimplemented(message = "a query cannot ask for the length of `{Self}`", note = "a text and a `Json<Vec<T>>` have one")]
+pub trait Length {
+    fn length(operand: Node) -> Node;
+}
+
+impl Length for String {
+    fn length(operand: Node) -> Node {
+        Node::Function(Function::Length, vec![operand])
+    }
+}
+
+pub fn len<T: Length>(operand: Expr<T>) -> Expr<usize> {
+    Expr::new(T::length(operand.into_node()))
 }
 
 pub fn trim(operand: Expr<String>) -> Expr<String> {

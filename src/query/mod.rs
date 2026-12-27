@@ -64,6 +64,8 @@ mod group;
 #[cfg(feature = "dbctx")]
 mod interceptor;
 mod joins;
+#[cfg(feature = "json")]
+mod json;
 #[cfg(feature = "dbctx")]
 mod layout;
 #[cfg(feature = "dbctx")]
@@ -168,7 +170,7 @@ pub use include::{Include, IncludeScalar};
 pub use execute::AsyncStreamExecutor;
 #[cfg(feature = "_async")]
 pub use futures_core::Stream;
-pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, DateMath, DatePart, DurationUnit, Expr, Function, IntoExpr, LikeKind, Node, Number, NumberType, Setters};
+pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, DateMath, DatePart, DurationUnit, Expr, Function, IntoExpr, JsonFunction, LikeKind, Node, Number, NumberType, Setters};
 pub use group::{Group, GroupedQueryable};
 pub use joins::Hop;
 pub use linqrs_macros::{DbEnum, Entity, Owned};
@@ -181,6 +183,8 @@ pub use projection::Projection;
 pub use queryable::{JoinOperand, Ordered, QueryOperand, Queryable, Scalar, Unordered};
 pub use raw::{RawSql, SqlPart, SqlRow, SqlRows};
 pub use required::Required;
+#[cfg(feature = "json")]
+pub use json::Json;
 pub use row::{ColumnDefault, FromRow, FromValue, QueryError, RowReader, StoreType};
 #[cfg(feature = "sea-query")]
 pub use sea::SeaQuery;

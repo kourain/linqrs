@@ -259,6 +259,8 @@ pub enum StoreType {
     Duration,
     Uuid,
     Decimal,
+    /// A JSON document.
+    Json,
 }
 
 /// What a column holds, and whether its SQL type is given, as `#[entity(sql_type = "...")]` does, whatever the database is.

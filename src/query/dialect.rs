@@ -1,5 +1,5 @@
 use super::stored_times::{DAY, date_time_text, parse_date_time, parse_interval};
-use super::{DateMath, DatePart, DurationUnit, NumberType, StoreType, Value, ValueKind};
+use super::{DateMath, DatePart, DurationUnit, JsonFunction, NumberType, StoreType, Value, ValueKind};
 
 /// SQL syntax that differs between databases.
 pub trait Dialect {
@@ -135,6 +135,21 @@ pub trait Dialect {
     /// ```
     fn date_math(&self, math: DateMath, operands: &[&str], of: StoreType) -> Option<String> {
         let _ = (math, operands, of);
+        None
+    }
+
+    /// The SQL expression that asks a JSON document, the first of the `operands`, or `None` when the database cannot. The
+    /// second one is an element as a document, or a path as a literal text. The answer is `of`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, JsonFunction, MySql, Postgres, Sqlite, StoreType};
+    ///
+    /// assert_eq!(Sqlite.json(JsonFunction::Length, &["a"], StoreType::Int32).unwrap(), "JSON_ARRAY_LENGTH(a)");
+    /// assert_eq!(Postgres.json(JsonFunction::Contains, &["a", "$1"], StoreType::Bool).unwrap(), "(a @> CAST($1 AS JSONB))");
+    /// assert_eq!(MySql.json(JsonFunction::Contains, &["a", "?"], StoreType::Bool).unwrap(), "JSON_CONTAINS(a, ?)");
+    /// ```
+    fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
+        let _ = (function, operands, of);
         None
     }
 
@@ -411,6 +426,34 @@ impl Dialect for Postgres {
         "STRPOS"
     }
 
+    fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
+        Some(match (function, operands) {
+            (JsonFunction::Contains, [list, element]) => format!("({list} @> CAST({element} AS JSONB))"),
+            (JsonFunction::Length, [list]) => format!("JSONB_ARRAY_LENGTH({list})"),
+            (JsonFunction::Value, [document, path]) => {
+                let text = format!("(JSONB_PATH_QUERY_FIRST({document}, {path}) #>> '{{}}')");
+                let name = match of {
+                    StoreType::Bool => "BOOLEAN",
+                    StoreType::Int16 => "SMALLINT",
+                    StoreType::Int32 => "INTEGER",
+                    StoreType::Int64 => "BIGINT",
+                    StoreType::Float32 => "REAL",
+                    StoreType::Float64 => "DOUBLE PRECISION",
+                    StoreType::Decimal => "NUMERIC",
+                    StoreType::Date => "DATE",
+                    StoreType::Time => "TIME",
+                    StoreType::DateTime => "TIMESTAMP",
+                    StoreType::Instant => "TIMESTAMP WITH TIME ZONE",
+                    StoreType::Uuid => "UUID",
+                    StoreType::Json => return Some(format!("JSONB_PATH_QUERY_FIRST({document}, {path})")),
+                    _ => return Some(text),
+                };
+                format!("CAST({text} AS {name})")
+            }
+            _ => return None,
+        })
+    }
+
     fn date_part(&self, part: DatePart, operand: &str, kind: ValueKind) -> String {
         // Otherwise the time zone of the session would decide.
         let operand = if kind == ValueKind::Instant { in_utc(operand) } else { operand.to_owned() };
@@ -492,6 +535,15 @@ impl Dialect for Sqlite {
 
     fn like_ignores_case(&self) -> bool {
         true
+    }
+
+    fn json(&self, function: JsonFunction, operands: &[&str], _of: StoreType) -> Option<String> {
+        Some(match (function, operands) {
+            (JsonFunction::Contains, [list, element]) => format!("EXISTS (SELECT 1 FROM JSON_EACH({list}) WHERE value = JSON_EXTRACT({element}, '$'))"),
+            (JsonFunction::Length, [list]) => format!("JSON_ARRAY_LENGTH({list})"),
+            (JsonFunction::Value, [document, path]) => format!("JSON_EXTRACT({document}, {path})"),
+            _ => return None,
+        })
     }
 
     fn has_decimals(&self) -> bool {
@@ -668,6 +720,7 @@ impl Dialect for MySql {
     fn typed_placeholder(&self, placeholder: &str, of: StoreType) -> String {
         let name = match of {
             StoreType::Decimal => "DECIMAL(65, 30)",
+            StoreType::Json => "JSON",
             StoreType::Date => "DATE",
             // MySQL takes the parameter of such a cast for a date and time.
             StoreType::Time | StoreType::Duration => return format!("CAST(CAST({placeholder} AS CHAR) AS TIME(6))"),
@@ -675,6 +728,30 @@ impl Dialect for MySql {
             _ => return placeholder.to_owned(),
         };
         format!("CAST({placeholder} AS {name})")
+    }
+
+    fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
+        Some(match (function, operands) {
+            (JsonFunction::Contains, [list, element]) => format!("JSON_CONTAINS({list}, {element})"),
+            (JsonFunction::Length, [list]) => format!("JSON_LENGTH({list})"),
+            (JsonFunction::Value, [document, path]) => {
+                // A `null` in the document is a value there.
+                let found = format!("NULLIF(JSON_EXTRACT({document}, {path}), CAST('null' AS JSON))");
+                match of {
+                    // What `NULLIF` returns is no document any more, but its bytes.
+                    StoreType::Json => format!("CONVERT({found} USING utf8mb4)"),
+                    StoreType::Bool => format!("({found} = CAST('true' AS JSON))"),
+                    StoreType::Int16 | StoreType::Int32 | StoreType::Int64 => format!("CAST({found} AS SIGNED)"),
+                    StoreType::Float32 | StoreType::Float64 => format!("CAST({found} AS DOUBLE)"),
+                    StoreType::Decimal => format!("CAST({found} AS DECIMAL(65, 30))"),
+                    StoreType::Date => format!("CAST(JSON_UNQUOTE({found}) AS DATE)"),
+                    StoreType::Time => format!("CAST(JSON_UNQUOTE({found}) AS TIME(6))"),
+                    StoreType::DateTime | StoreType::Instant => format!("CAST(JSON_UNQUOTE({found}) AS DATETIME(6))"),
+                    _ => format!("CONVERT(JSON_UNQUOTE({found}) USING utf8mb4)"),
+                }
+            }
+            _ => return None,
+        })
     }
 
     fn literal(&self, value: &Value) -> Option<String> {

@@ -5,7 +5,7 @@ use sea_query::{
     TableRef, UnionType,
 };
 
-use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, NO_DATE_MATH, Node};
+use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, NO_DATE_MATH, NO_JSON, Node};
 use super::joins::UNJOINED;
 use super::scope::Scopes;
 use super::{DatePart, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, semantics};
@@ -259,6 +259,7 @@ impl Builder {
             Function::Abs => return Func::abs(args.next().expect("one argument")).into(),
             Function::Random => return Func::random().into(),
             Function::DateMath(..) => panic!("{NO_DATE_MATH}"),
+            Function::Json(..) => panic!("{NO_JSON}"),
             Function::DatePart(part) => return date_part(part, args.next().expect("one argument")),
             Function::Trim => "TRIM",
             Function::TrimStart => "LTRIM",

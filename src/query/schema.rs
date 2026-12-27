@@ -60,6 +60,8 @@ impl Database {
             (Database::MySql, StoreType::DateTime | StoreType::Instant) => "datetime(6)",
             (Database::MySql, StoreType::Uuid) => "char(36)",
             (Database::MySql, StoreType::Decimal) => "decimal(65,30)",
+            (Database::MySql, StoreType::Json) => "json",
+            (Database::Postgres, StoreType::Json) => "jsonb",
             (Database::Postgres, StoreType::Bool) => "boolean",
             (Database::Postgres, StoreType::Int16) => "smallint",
             (Database::Postgres, StoreType::Int32) => "integer",

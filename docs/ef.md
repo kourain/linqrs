@@ -434,6 +434,7 @@ Values are stored as Entity Framework stores them, on SQLite as text where it ha
 | Inheritance in one table, `OfType<Card>()` | An enum with `#[derive(Owned)]`, `matches!(o.payment, Payment::Card { .. })` | Rust has no inheritance: what all have in common is in the entity, and the rest in the variants. |
 | `HasConversion<string>()` | `#[db_enum(text)]` on the enum | It applies to the enum in every column, not to one property. |
 | `[Flags] enum`, `HasFlag` | `BitFlags<T>`, `contains` | Feature `enumflags2`, a crate for sets of flags, which Rust enums are not. |
+| `List<string>`, `ComplexProperty(...).ToJson()` | `Json<Vec<String>>`, `Json<Details>` | Feature `json`. `p.tags.contains("x")` and `p.tags.len()` ask a list. A property inside a document is read with `functions::json_value::<i32, _>(p.details, "$.views")`, since the macro does not see the type of the document. |
 | `HasConversion(...)` with your own functions | `FromValue` and `SqlValue` for a type of your own | The conversion belongs to the type, not to one property. |
 | `[Column("full_name", TypeName = "TEXT")]` | `#[entity(column = "full_name", sql_type = "TEXT")]` | The type is only used to create the column. |
 
