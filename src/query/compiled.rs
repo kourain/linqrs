@@ -2,7 +2,9 @@
 
 use std::marker::PhantomData;
 
-use super::{DataSource, DbContext, Dialect, Entity, Executor, FromRow, QueryError, Queryable, RowReader, SqlQuery, SqlValue, Sqlite, Value};
+use super::mark::{Mark, Use};
+use super::stored_times::parse_interval;
+use super::{DataSource, DbContext, Dialect, Entity, Executor, FromRow, FromValue, QueryError, Queryable, RowReader, SqlQuery, SqlValue, Sqlite, Value};
 
 /// A value of type `T` that a [`CompiledQuery`] gets when it runs. A query closure uses it like a value of
 /// that type.
@@ -21,11 +23,9 @@ impl<T> Clone for Param<T> {
 impl<T> Copy for Param<T> {}
 
 /// What stands for a parameter until the query runs: no text of a program has it.
-const MARK: &str = "\u{0}linqrs parameter ";
-
-impl<T> SqlValue<T> for Param<T> {
+impl<T: FromValue> SqlValue<T> for Param<T> {
     fn to_value(&self) -> Value {
-        Value::Text(format!("{MARK}{}", self.index))
+        Mark::new(self.index, T::STORE).to_value()
     }
 }
 
@@ -88,7 +88,7 @@ impl_params!(A 0, B 1, C 2, D 3, E 4, F 5);
 pub struct CompiledQuery<P, R> {
     sql: String,
     /// The value of each placeholder, or the index of its parameter.
-    values: Vec<Result<Value, usize>>,
+    values: Vec<Result<Value, Mark>>,
     is_tracking: bool,
     _marker: PhantomData<fn(P) -> R>,
 }
@@ -122,19 +122,22 @@ impl<P: Params, R: FromRow> CompiledQuery<P, R> {
         let query = build(P::marks());
         let is_tracking = !query.model().no_tracking;
         let SqlQuery { sql, params } = query.to_sql(dialect);
-        let index = |value: Value| match &value {
-            Value::Text(text) if text.contains(MARK) => {
-                let index = text.strip_prefix(MARK).and_then(|index| index.parse().ok());
-                Err(index.expect("a parameter of a compiled query is a whole value, and no part of a pattern"))
-            }
-            _ => Ok(value),
+        let mark = |value: Value| {
+            assert!(!Mark::is_within(&value), "a parameter of a compiled query is a whole value, and no part of a pattern");
+            Mark::of(&value).map_or(Ok(value), Err)
         };
-        CompiledQuery { sql, values: params.into_iter().map(index).collect(), is_tracking, _marker: PhantomData }
+        CompiledQuery { sql, values: params.into_iter().map(mark).collect(), is_tracking, _marker: PhantomData }
     }
 
-    fn command(&self, params: P) -> SqlQuery {
+    fn command<D: Dialect + ?Sized>(&self, dialect: &D, params: P) -> SqlQuery {
         let given = params.into_values();
-        let value = |value: &Result<Value, usize>| value.clone().unwrap_or_else(|index| given[index].clone());
+        let value = |value: &Result<Value, Mark>| {
+            value.clone().unwrap_or_else(|mark| match (mark.used, &given[mark.index]) {
+                (Use::Beside(store), value) => dialect.parameter(value.clone(), store),
+                (Use::Microseconds, Value::Text(text)) => parse_interval(text).map_or(Value::Null, Value::Int),
+                (Use::Microseconds, value) => value.clone(),
+            })
+        };
         SqlQuery { sql: self.sql.clone(), params: self.values.iter().map(value).collect() }
     }
 
@@ -157,7 +160,8 @@ impl<P: Params, R: FromRow> CompiledQuery<P, R> {
     where
         <C::Source as DataSource>::Target: Executor,
     {
-        let rows = db.source().target().fetch(&self.command(params))?;
+        let executor = db.source().target();
+        let rows = executor.fetch(&self.command(executor.dialect(), params))?;
         self.read(db.source(), rows)
     }
 
@@ -183,7 +187,9 @@ impl<P: Params, R: FromRow> CompiledQuery<P, R> {
     where
         for<'a> &'a <C::Source as DataSource>::Target: super::AsyncExecutor,
     {
-        let rows = super::AsyncExecutor::fetch(db.source().target(), self.command(params)).await?;
+        let executor = db.source().target();
+        let command = self.command(super::AsyncExecutor::dialect(&executor), params);
+        let rows = super::AsyncExecutor::fetch(executor, command).await?;
         self.read(db.source(), rows)
     }
 

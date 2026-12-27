@@ -4,6 +4,7 @@ use super::joins::{UNJOINED, column};
 use super::navigation::Link;
 use super::queryable::{and, join_operand};
 use super::required::columns_of;
+use super::mark::{Mark, Use};
 use super::scope::Scopes;
 use super::stored_times::parse_interval;
 use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, StoreType, Translator, Value, ValueKind, semantics};
@@ -219,6 +220,7 @@ fn type_of(node: &Node) -> StoreType {
         Node::Value(Value::Float(_)) => StoreType::Float64,
         Node::Value(Value::Bool(_)) => StoreType::Bool,
         Node::Value(Value::Blob(_)) => StoreType::Blob,
+        Node::Value(value) => Mark::of(value).map_or(StoreType::Unknown, |mark| mark.store),
         Node::Binary(op, left, right) if binary_precedence(*op) >= ADDITIVE => match (type_of(left), type_of(right)) {
             (StoreType::Unknown, store) | (store, StoreType::Unknown) => store,
             (left, right) => {
@@ -282,6 +284,11 @@ fn is_stored(node: &Node) -> bool {
 
 fn is_integer(store: StoreType) -> bool {
     matches!(store, StoreType::Int16 | StoreType::Int32 | StoreType::Int64)
+}
+
+/// Whether `pattern` is a text that is there already, for a `LIKE`.
+fn is_known(pattern: &Node) -> bool {
+    matches!(pattern, Node::Value(value) if Mark::of(value).is_none())
 }
 
 /// Whether a parameter is in `node`.
@@ -438,6 +445,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
 
     fn param(&mut self, value: Value) {
         if let Some(literal) = self.writes_literals.then(|| self.dialect.literal(&value)).flatten() {
+            assert!(Mark::of(&value).is_none(), "on MySQL, a parameter of a compiled query cannot be in a key of group_by, or in what distinct and order_by share");
             self.sql.push_str(&literal);
             return;
         }
@@ -448,7 +456,10 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
 
     /// A value beside an expression that holds `of`, or in one if it `is_alone` there.
     fn value(&mut self, value: &Value, of: StoreType, is_alone: bool) {
-        let value = self.dialect.parameter(value.clone(), of);
+        let value = match Mark::of(value) {
+            Some(mark) => Mark { used: Use::Beside(of), ..mark }.to_value(),
+            None => self.dialect.parameter(value.clone(), of),
+        };
         // A text beside a decimal would be compared as a floating-point number.
         let is_typed = value != Value::Null && (is_alone || of == StoreType::Decimal);
         let before = std::mem::take(&mut self.sql);
@@ -485,6 +496,9 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     /// A duration as a number of microseconds.
     fn count(&mut self, node: &Node) {
         match node {
+            Node::Value(value) if Mark::of(value).is_some() => {
+                self.param(Mark::of(value).map_or(Value::Null, |mark| Mark { used: Use::Microseconds, ..mark }.to_value()));
+            }
             Node::Value(Value::Text(text)) => match parse_interval(text) {
                 Some(length) => self.param(Value::Int(length)),
                 None => self.node(node),
@@ -1004,12 +1018,12 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push('-');
                 self.child(operand, UNARY, true);
             }
-            Node::Like { target, pattern, kind: LikeKind::Contains } if self.dialect.like_ignores_case() || !matches!(**pattern, Node::Value(_)) => {
+            Node::Like { target, pattern, kind: LikeKind::Contains } if self.dialect.like_ignores_case() || !is_known(pattern) => {
                 self.call(self.dialect.position_function(), &[target, pattern]);
                 self.sql.push_str(" > 0");
             }
             // In a pattern, `%` and `_` of a column would be wildcards.
-            Node::Like { target, pattern, kind: kind @ (LikeKind::StartsWith | LikeKind::EndsWith) } if !matches!(**pattern, Node::Value(_)) => {
+            Node::Like { target, pattern, kind: kind @ (LikeKind::StartsWith | LikeKind::EndsWith) } if !is_known(pattern) => {
                 let length = self.dialect.length_function();
                 self.sql.push_str("SUBSTR(");
                 self.node(target);

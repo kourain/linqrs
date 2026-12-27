@@ -73,6 +73,8 @@ mod matching;
 #[doc(hidden)]
 pub mod macro_support;
 mod many_to_many;
+#[cfg(feature = "sql")]
+mod mark;
 mod model;
 #[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
 mod model_diff;

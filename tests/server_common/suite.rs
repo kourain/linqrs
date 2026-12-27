@@ -612,6 +612,12 @@ async fn bulk_changes_streams_batches_and_compiled_queries() {
     assert_eq!((count, likes, first.title.as_str()), (4, 27, "a"));
     let popular = CompiledQuery::<(i32, String), Post>::on(DIALECT, |(likes, title): (Param<i32>, Param<String>)| query!(Post::query().where_(|p| p.likes > likes && p.title != title).order_by(|p| p.id)));
     assert_eq!(popular.to_list_async(&db, (4, "c".into())).await.unwrap().len(), 2);
+    let found = CompiledQuery::<(String, String, i32, i32), Post>::on(DIALECT, |(part, start, three, two): (Param<String>, Param<String>, Param<i32>, Param<i32>)| {
+        query!(Post::query().where_(|p| (p.title.contains(part) || p.title.starts_with(start)) && p.likes / two == three).order_by(|p| p.id))
+    });
+    let titles: Vec<String> = found.to_list_async(&db, ("?".into(), "o".into(), 5, 2)).await.unwrap().into_iter().map(|post| post.title).collect();
+    assert_eq!(titles, ["b?"]);
+    assert_eq!(found.to_list_async(&db, ("%".into(), "ol".into(), 1, 2)).await.unwrap().len(), 1);
     assert_eq!(query!(db.post.where_(|p| p.tags.any()).execute_delete_async()).await.unwrap(), 1);
     assert_eq!(query!(db.post.where_(|p| p.likes > 5 || p.likes == 3 && p.title.len() == 3).execute_delete_async()).await.unwrap(), 3);
     let name = "Ann";
@@ -893,6 +899,16 @@ async fn durations_are_the_same_wherever_they_come_from() {
     let spans = [rows[0].span, rows[3].span];
     assert_eq!(query!(db.every.where_(|e| spans.contains(&e.span)).count()).execute_async().await.unwrap(), 2);
     assert_eq!(query!(db.every.where_(|e| spans.contains(&(e.span + Duration::ZERO))).count()).execute_async().await.unwrap(), 2);
+    // The same in queries that are translated before the values are there.
+    type Times = (Duration, OffsetDateTime, Decimal, Duration);
+    let compiled = CompiledQuery::<Times, i64>::on(DIALECT, |(span, moment, price, length): (Param<Duration>, Param<OffsetDateTime>, Param<Decimal>, Param<Duration>)| {
+        query!(Every::query().where_(|e| e.span > span && e.moment < moment && e.price != price && e.at - at < length && e.at + length > at).order_by(|e| e.id).select(|e| e.id))
+    });
+    for row in &rows {
+        let (span, moment, price, length) = (row.span - Duration::DAY, (row.moment + hour).to_offset(time::macros::offset!(+7)), row.price, Duration::days(3));
+        let expected: Vec<i64> = rows.iter().filter(|e| e.span > span && e.moment < moment && e.price != price && e.at - at < length && e.at + length > at).map(|e| e.id).collect();
+        assert_eq!(compiled.to_list_async(&db, (span, moment, price, length)).await.unwrap(), expected);
+    }
     let sorted = query!(db.every.order_by_descending(|e| e.span - hour).select(|e| e.span)).to_list_async().await.unwrap();
     assert!(sorted.is_sorted_by(|one, next| one >= next));
     query!(db.every.where_(|e| e.flag).execute_update_async(|e| (e.span.set(e.span + hour), e.at.set(e.at + hour), e.clock.set(e.clock - hour)))).await.unwrap();
