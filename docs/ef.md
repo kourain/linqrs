@@ -442,7 +442,7 @@ Values are stored as Entity Framework stores them, on SQLite as text where it ha
 | Inheritance in one table, `OfType<Card>()` | An enum with `#[derive(Owned)]`, `matches!(o.payment, Payment::Card { .. })` | Rust has no inheritance: what all have in common is in the entity, and the rest in the variants. |
 | `HasConversion<string>()` | `#[db_enum(text)]` on the enum | It applies to the enum in every column, not to one property. |
 | `[Flags] enum`, `HasFlag` | `BitFlags<T>`, `contains` | Feature `enumflags2`, a crate for sets of flags, which Rust enums are not. |
-| `List<string>`, `ComplexProperty(...).ToJson()` | `Json<Vec<String>>`, `Json<Details>` | Feature `json`. With `#[derive(JsonType)]` on `Details`, closures use what is in the document: `p.details.author.name`, `p.tags[0]`, `p.details.items.where_(\|i\| i.price > 9.5).any()` and `p.details.views.set(5)`. `update` writes the whole document. |
+| `List<string>`, `ComplexProperty(...).ToJson()` | `Json<Vec<String>>`, `Json<Details>` | Feature `json`. With `#[derive(JsonType)]` on `Details`, closures use what is in the document: `p.details.author.name`, `p.tags[0]`, `p.details.items.where_(\|i\| i.price > 9.5).any()` and `p.details.views.set(5)`. `update` writes the values that have changed, and a list as a whole. |
 | `HasConversion(...)` with your own functions | `FromValue` and `SqlValue` for a type of your own | The conversion belongs to the type, not to one property. |
 | `[Column("full_name", TypeName = "TEXT")]` | `#[entity(column = "full_name", sql_type = "TEXT")]` | The type is only used to create the column. |
 

@@ -157,6 +157,21 @@ pub trait Dialect {
         ""
     }
 
+    /// The JSON `document` of a column with other `parts`, each a path as a literal text and a document, when it has all of
+    /// them already, and otherwise the document `whole`: what `update` writes when a part of a document has changed. The
+    /// parts and `whole` are texts, and come in this order. `None` makes `update` write the document as a whole.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Sqlite};
+    ///
+    /// let sql = Sqlite.json_with_parts("a", &[("'$.b'", "?")], "?").unwrap();
+    /// assert_eq!(sql, "CASE WHEN JSON_TYPE(a, '$.b') IS NOT NULL THEN JSON_SET(a, '$.b', JSON(?)) ELSE ? END");
+    /// ```
+    fn json_with_parts(&self, document: &str, parts: &[(&str, &str)], whole: &str) -> Option<String> {
+        let _ = (document, parts, whole);
+        None
+    }
+
     /// The SQL expression that asks a JSON document, the first of the `operands`, or `None` when the database cannot. The
     /// second one is an element as a document, or a path as a literal text. The answer is `of`.
     ///
@@ -533,6 +548,12 @@ impl Dialect for Postgres {
         Some(format!("(SELECT * FROM JSONB_ARRAY_ELEMENTS({list}) AS e({value}))"))
     }
 
+    fn json_with_parts(&self, document: &str, parts: &[(&str, &str)], whole: &str) -> Option<String> {
+        let has: Vec<String> = parts.iter().map(|(path, _)| format!("{document} #> {} IS NOT NULL", path_array(path))).collect();
+        let set = parts.iter().fold(document.to_owned(), |set, (path, value)| format!("JSONB_SET({set}, {}, CAST({value} AS JSONB))", path_array(path)));
+        Some(format!("CASE WHEN {} THEN {set} ELSE CAST({whole} AS JSONB) END", has.join(" AND ")))
+    }
+
     fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
         Some(match (function, operands) {
             (JsonFunction::Contains, [list, element]) => format!("({list} @> CAST({element} AS JSONB))"),
@@ -664,6 +685,12 @@ impl Dialect for Sqlite {
 
     fn json_elements(&self, list: &str, _value: &str) -> Option<String> {
         Some(format!("JSON_EACH({list})"))
+    }
+
+    fn json_with_parts(&self, document: &str, parts: &[(&str, &str)], whole: &str) -> Option<String> {
+        let has: Vec<String> = parts.iter().map(|(path, _)| format!("JSON_TYPE({document}, {path}) IS NOT NULL")).collect();
+        let set: String = parts.iter().map(|(path, value)| format!(", {path}, JSON({value})")).collect();
+        Some(format!("CASE WHEN {} THEN JSON_SET({document}{set}) ELSE {whole} END", has.join(" AND ")))
     }
 
     fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
@@ -895,6 +922,12 @@ impl Dialect for MySql {
 
     fn json_elements(&self, list: &str, value: &str) -> Option<String> {
         Some(format!("JSON_TABLE({list}, '$[*]' COLUMNS ({value} JSON PATH '$'))"))
+    }
+
+    fn json_with_parts(&self, document: &str, parts: &[(&str, &str)], whole: &str) -> Option<String> {
+        let paths: Vec<&str> = parts.iter().map(|(path, _)| *path).collect();
+        let set: String = parts.iter().map(|(path, value)| format!(", {path}, CAST({value} AS JSON)")).collect();
+        Some(format!("CASE WHEN JSON_CONTAINS_PATH({document}, 'all', {}) THEN JSON_SET({document}{set}) ELSE CAST({whole} AS JSON) END", paths.join(", ")))
     }
 
     /// MySQL 8.4 reads the function before the row whose list it is when it makes a semijoin of `EXISTS`.

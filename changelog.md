@@ -79,6 +79,7 @@
 - A foreign key can refer to other unique columns than the primary key, like `HasPrincipalKey` and `HasAlternateKey`: `#[entity(foreign_key = Country, principal_key = code)]` on a field, and `principal_key(code, part)` in `foreign_key(...)` for several. Navigations, `include`, `load`, saved graphs, the order of a save and migrations follow it, and `dbcontext scaffold` writes it instead of leaving the foreign key out.
 - Query closures go into JSON documents, like the properties of a complex type with `ToJson()`: `#[derive(JsonType)]` on the struct lets them use `p.details.author.name`, `p.tags[0]` and `p.details.items.where_(|i| i.price > 9.5).any()`, and `execute_update` sets one value in a document with `p.details.views.set(5)`. `JsonFunction` gains `Element` and `Set`, `Source` gains `Elements`, and `Dialect` gains `json_elements` and `hint_for_elements`.
 - `functions::json_value` finds a `Uuid` on SQLite, whatever the case of its letters is in the document, and reads `null` as `None` on PostgreSQL also when the type is a `Json<T>`.
+- `update` writes only the values of a JSON document that have changed, so that another writer may change others at the same time, like Entity Framework. `Dialect` gains `json_with_parts`, without which the document is written as a whole.
 
 ## 0.1.0
 

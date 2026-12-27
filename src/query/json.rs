@@ -334,15 +334,102 @@ impl JsonPlace {
         let mut path = "$".to_owned();
         for step in &self.steps[..self.count] {
             match step {
-                Step::Field(name) if name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_') && name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_') => {
-                    path.push('.');
-                    path.push_str(name);
-                }
-                Step::Field(name) => path.push_str(&format!(".\"{name}\"")),
+                Step::Field(name) => push_name(&mut path, name),
                 Step::Element(index) => path.push_str(&format!("[{index}]")),
             }
         }
         Node::Value(Value::Text(path))
+    }
+}
+
+/// Adds the field `name` to a path.
+fn push_name(path: &mut String, name: &str) {
+    let is_plain = name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_') && name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_');
+    path.push_str(&if is_plain { format!(".{name}") } else { format!(".\"{name}\"") });
+}
+
+/// The most values that an update sets in one document.
+#[cfg(feature = "sql")]
+const MOST_PARTS: usize = 16;
+
+/// What an update sets in the document `before` to make it `after`: paths, each with the document that belongs there. When
+/// many values have changed, it sets the objects around them. Nothing when the document as a whole is another one.
+///
+/// The fields of an object must be the same ones before and after. A list that has changed is set as a whole: when another
+/// writer has added or removed an element, its positions are no longer those that the program knows.
+#[cfg(feature = "sql")]
+pub(crate) fn changed_parts(before: &str, after: &str) -> Vec<(String, Value)> {
+    use serde_json::Value as Document;
+
+    /// Whether every object is one that is set as a whole, or adds its changed fields to `parts`.
+    fn compare(before: &Document, after: &Document, path: &str, depth: usize, parts: &mut Vec<(String, Value)>) -> bool {
+        // The names of a map may come from anywhere, and become a part of the statement.
+        let is_name = |name: &String| !name.is_empty() && name.chars().all(|letter| letter.is_alphanumeric() || matches!(letter, '_' | '-' | ' '));
+        let (Document::Object(old), Document::Object(new)) = (before, after) else {
+            return false;
+        };
+        if depth == 0 || !old.keys().eq(new.keys()) {
+            return false;
+        }
+        let changed: Vec<_> = old.iter().zip(new.values()).filter(|((_, old), new)| old != new).collect();
+        if !changed.iter().all(|((name, _), _)| is_name(name)) {
+            return false;
+        }
+        for ((name, old), new) in changed {
+            let mut path = path.to_owned();
+            push_name(&mut path, name);
+            if !compare(old, new, &path, depth - 1, parts) {
+                parts.push((path, Value::Text(new.to_string())));
+            }
+        }
+        true
+    }
+
+    let (Ok(before), Ok(after)) = (serde_json::from_str::<Document>(before), serde_json::from_str::<Document>(after)) else {
+        return Vec::new();
+    };
+    for depth in (1..=DEEPEST).rev() {
+        let mut parts = Vec::new();
+        if !compare(&before, &after, "$", depth, &mut parts) {
+            break;
+        }
+        if parts.len() <= MOST_PARTS {
+            return parts;
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(all(test, feature = "sql"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_update_sets_what_has_changed() {
+        let parts = |before: serde_json::Value, after: serde_json::Value| -> Vec<String> {
+            let parts = changed_parts(&before.to_string(), &after.to_string());
+            parts.into_iter().map(|(path, value)| if let Value::Text(value) = value { format!("{path} {value}") } else { path }).collect()
+        };
+        let before = serde_json::json!({"a": 1, "b": {"c d": "x", "e": {"f": null}}, "list": [{"x": 1}, 2], "it's": 1, "map": {"p": 1}});
+        let with = |change: fn(&mut serde_json::Value)| {
+            let mut after = before.clone();
+            change(&mut after);
+            parts(before.clone(), after)
+        };
+        assert_eq!(with(|after| after["a"] = 2.5.into()), ["$.a 2.5"]);
+        assert_eq!(with(|after| (after["b"]["c d"], after["b"]["e"]["f"]) = ("é\"".into(), true.into())), [r#"$.b."c d" "é\"""#, "$.b.e.f true"]);
+        assert_eq!(with(|after| after["b"]["e"] = serde_json::Value::Null), ["$.b.e null"]);
+        // A list, and an object with other fields.
+        assert_eq!(with(|after| after["list"][0]["x"] = 5.into()), [r#"$.list [{"x":5},2]"#]);
+        assert_eq!(with(|after| after["map"]["q"] = 2.into()), [r#"$.map {"p":1,"q":2}"#]);
+        // The document as a whole.
+        assert!(with(|after| after["more"] = 1.into()).is_empty());
+        assert!(with(|after| after["it's"] = 2.into()).is_empty());
+        assert!(parts(serde_json::json!([1]), serde_json::json!([2])).is_empty());
+        // Many changes in one object, and in all of the document.
+        let wide = |number: i32| (0..40).map(|field| (format!("f{field}"), serde_json::Value::from(number))).collect::<serde_json::Map<_, _>>();
+        assert_eq!(parts(serde_json::json!({"in": wide(1), "a": 1}), serde_json::json!({"in": wide(2), "a": 2})).len(), 2);
+        assert!(parts(wide(1).into(), wide(2).into()).is_empty());
     }
 }
 

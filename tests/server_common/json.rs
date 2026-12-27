@@ -3,9 +3,8 @@
 use std::collections::HashMap;
 
 use linqrs::query;
-#[allow(unused_imports)]
 use linqrs::query::RawSql;
-use linqrs::query::{CompiledQuery, DbContext, Entity, Json, JsonType, Param, Queryable, SharedConnection, Table, functions};
+use linqrs::query::{Change, CompiledQuery, DbContext, Entity, EntityValues, Json, JsonType, Param, Queryable, SharedConnection, Table, functions};
 use serde::{Deserialize, Serialize};
 
 type Shared = SharedConnection<Conn>;
@@ -506,5 +505,145 @@ mod texts {
         let rows = query!(db.row.order_by(|r| r.id)).to_list_async().await.unwrap();
         assert_eq!(rows[0].offer.0, Offer { code: two, price: limit, old: Some(price(3)), codes: vec![two, code(1)] });
         assert_eq!((rows[1].offer.code, rows[1].offer.price, rows[1].code, rows[1].price), (code(9), price(2) * price(3), code(0), price(2)));
+    }
+}
+
+/// A document that has got more fields since the first rows, and another name for one of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonType)]
+struct Profile {
+    name: String,
+    #[serde(alias = "years")]
+    age: i32,
+    #[serde(default)]
+    home: Home,
+    #[serde(default)]
+    notes: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonType)]
+struct Home {
+    city: String,
+    rooms: Vec<i32>,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "users_with_profiles")]
+struct User {
+    id: i64,
+    profile: Json<Profile>,
+    more: Option<Json<Profile>>,
+}
+
+#[derive(DbContext)]
+struct Users {
+    user: Table<User, Shared>,
+}
+
+fn profile(name: &str) -> Profile {
+    Profile { name: name.into(), age: 1, home: Home { city: "Huế".into(), rooms: vec![1, 2] }, notes: HashMap::new() }
+}
+
+/// `update` leaves what it has not changed as another writer has left it, and loses nothing where the document in the row
+/// is another one than the struct makes.
+#[tokio::test]
+async fn an_update_writes_what_has_changed_in_a_document() {
+    let Some(conn) = connect("json_parts").await else {
+        return;
+    };
+    let db = Users::new(conn);
+    db.ensure_deleted_async().await.unwrap();
+    db.ensure_created_async().await.unwrap();
+    for name in ["a", "b", "c", "d"] {
+        db.user.add(&User { id: 0, profile: Json(profile(name)), more: (name == "a").then(|| Json(profile("more"))) });
+    }
+    db.save_changes_async().await.unwrap();
+    db.source().discard_changes();
+    db.execute_sql_async(RawSql::trusted(r#"UPDATE users_with_profiles SET profile = '{"name": "old", "years": 50}' WHERE id = 2"#)).await.unwrap();
+    let mut users = query!(db.user.order_by(|u| u.id)).to_list_async().await.unwrap();
+    assert_eq!(users[1].profile.0, Profile { name: "old".into(), age: 50, home: Home::default(), notes: HashMap::new() });
+
+    // Another writer changes other parts, a list, and what is in the document with the changed one.
+    query!(db.user.where_(|u| u.id == 1).execute_update_async(|u| (u.profile.age.set(90), u.profile.home.rooms.set(Json(vec![7])), u.more.name.set("theirs")))).await.unwrap();
+    users[0].profile.home.city = "it's \"new\" \\ é".into();
+    users[0].profile.notes.insert("it's '$.a'".into(), "x".into());
+    users[0].more.as_mut().unwrap().age = 5;
+    // Neither has the second row the struct around the city, nor the age by its name.
+    users[1].profile.home.city = "Vinh".into();
+    users[2].profile.age += 1;
+    users[2].more = Some(Json(profile("new")));
+    db.user.update_range(&users);
+    assert_eq!(db.save_changes_async().await.unwrap(), 3);
+    let read = query!(db.user.as_no_tracking().order_by(|u| u.id)).to_list_async().await.unwrap();
+    let mut expected = users.clone();
+    expected[0].profile.age = 90;
+    expected[0].profile.home.rooms = vec![7];
+    expected[0].more.as_mut().unwrap().name = "theirs".into();
+    assert_eq!(read, expected);
+    users[1].profile.age = 51;
+    db.user.update(&users[1]);
+    db.save_changes_async().await.unwrap();
+    assert_eq!(db.user.as_no_tracking().find_async(2).await.unwrap().unwrap(), users[1]);
+
+    // The statement itself, and that a document of another kind is written as a whole.
+    let before = users[3].values();
+    users[3].profile.age = 2;
+    let one = Change::update_from(&before, &users[3]).unwrap();
+    assert_eq!(one.to_sql(DIALECT).params.len(), 3, "the part, the whole and the key: {}", one.to_sql(DIALECT).sql);
+    assert_eq!(one.value("profile"), Some(&users[3].values()[1]), "an interceptor sees the document");
+    db.user.update(&users[3]);
+    db.save_changes_async().await.unwrap();
+    // A document that has become `NULL` meanwhile.
+    users[0].more.as_mut().unwrap().age = 6;
+    query!(db.user.where_(|u| u.id == 1).execute_update_async(|u| u.more.set(None))).await.unwrap();
+    db.user.update(&users[0]);
+    db.save_changes_async().await.unwrap();
+    assert_eq!(db.user.as_no_tracking().find_async(1).await.unwrap().unwrap().more, users[0].more);
+}
+
+/// Random changes of documents are in the database as the program has them.
+#[tokio::test]
+async fn random_changes_of_documents_are_saved() {
+    let Some((db, mut all)) = drawings("json_random").await else {
+        return;
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |end: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % end as u64) as usize
+    };
+    all = query!(db.drawing.order_by(|d| d.id)).to_list_async().await.unwrap_or(all);
+    for step in 0..60 {
+        for _ in 0..1 + below(4) {
+            let number = below(1000) as i32;
+            let one = &mut all[below(12)];
+            let shape = &mut one.shape.0;
+            match below(16) {
+                0 => shape.name = format!("n'{number}\""),
+                1 => shape.side_count = number,
+                2 => shape.area = (number % 2 == 0).then_some(f64::from(number) / 8.0),
+                3 => shape.is_round = !shape.is_round,
+                4 => shape.kind = Kind::Odd,
+                5 => shape.odd = shape.odd.map_or(Some(Kind::VeryPlain), |_| None),
+                6 => shape.owner = shape.owner.is_none().then(|| person(number)),
+                7 => shape.owner.iter_mut().for_each(|owner| owner.age = Some(number)),
+                8 => shape.corners.push(Corner { x: 1.0, tags: vec!["é".into()] }),
+                9 => shape.corners.iter_mut().for_each(|corner| corner.x += 0.5),
+                10 => drop(shape.labels.pop()),
+                11 => shape.extra = serde_json::json!({"n": number, "m": [number]}),
+                12 => shape.place.city = format!("city {number}"),
+                13 => shape.next = shape.next.is_none().then(|| Box::new(self::shape(number % 6))),
+                14 => shape.next.iter_mut().for_each(|next| next.owner.iter_mut().for_each(|owner| owner.name = format!("deep {number}"))),
+                _ => one.more = one.more.is_none().then(|| Json(person(number))),
+            }
+        }
+        db.drawing.update_range(&all);
+        db.save_changes_async().await.unwrap_or_else(|error| panic!("{step}: {error}"));
+        assert_eq!(query!(db.drawing.as_no_tracking().order_by(|d| d.id)).to_list_async().await.unwrap(), all, "{step}");
+        if below(5) == 0 {
+            db.source().discard_changes();
+            all = query!(db.drawing.order_by(|d| d.id)).to_list_async().await.unwrap();
+        }
     }
 }

@@ -1596,7 +1596,7 @@ db.post.update(&post);
 - What is missing in a document is `NULL`, also below an `Option`: `p.details.author.name` of a post without an author is not `"Ann"`, and `p.details.author == None` finds that post.
 - `p.tags[9]` is `NULL` after the end of the list. The position is a value of the program and part of the SQL.
 - `set` leaves the rest of the document as it is, and does nothing where the struct or list around the value is missing. `p.tags[9].set(...)` after the end is left to the database: PostgreSQL and MySQL add the value to the list.
-- `update` writes the whole document when something in it has changed, where Entity Framework writes one property if only that has changed.
+- `update` writes only the values of a document that have changed, so that another writer may change others at the same time. A list that has changed is written as a whole, where Entity Framework writes a property of an element by its position, which may be that of another element by then. The document is written as a whole where the row lacks one of these values, such as a field that the struct has got since, where more than 16 have changed that no object holds together, and for a column with a `sql_type`.
 - Npgsql stores a `List<string>` as an array, `text[]`. Here it is `jsonb`, so a table that Entity Framework has made needs a type of your own.
 - The names of a map are written in their order, so that a `HashMap` with the same content is no change.
 

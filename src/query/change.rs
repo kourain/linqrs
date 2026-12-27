@@ -45,6 +45,9 @@ pub struct Change {
     /// The columns written: all but the generated ones for an insert, the changed ones for an
     /// update, none for a delete.
     columns: Vec<(&'static str, Value)>,
+    /// What an update sets in the JSON documents of some of these columns, instead of the whole document: paths, each with
+    /// the document that belongs there.
+    parts: Vec<(&'static str, Vec<(String, Value)>)>,
     /// The row version an update increases by one.
     increment: Option<&'static str>,
     /// The columns that find the row of an update or delete, with the values they must have:
@@ -133,6 +136,7 @@ impl PartialEq for Change {
         self.kind == other.kind
             && self.table == other.table
             && self.columns == other.columns
+            && self.parts == other.parts
             && self.increment == other.increment
             && self.conditions == other.conditions
             && self.returning.iter().flat_map(Returning::columns).eq(other.returning.iter().flat_map(Returning::columns))
@@ -194,6 +198,7 @@ impl Change {
             table: E::TABLE,
             stores: (E::COLUMNS, E::COLUMN_STORES),
             columns,
+            parts: Vec::new(),
             increment: None,
             conditions: Vec::new(),
             returning,
@@ -265,7 +270,20 @@ impl Change {
     pub(crate) fn update_known<E: EntityValues>(known: &KnownRow, values: Vec<Value>, left_out: &[usize]) -> Option<Self> {
         let is_changed = |position: usize| values[position] != known.values[position] || (known.uncertain.contains(&position) && !left_out.contains(&position));
         let changed: Vec<usize> = (0..E::COLUMNS.len()).filter(|&position| is_written::<E>(position) && is_changed(position)).collect();
-        (!changed.is_empty()).then(|| Self::update_columns::<E>(known, values, &changed))
+        #[cfg(feature = "json")]
+        let parts = {
+            // One with a type of its own in the database may be no document there. Where another writer has changed the
+            // document, the program may have either.
+            let is_document = |position: &&usize| E::COLUMN_STORES.get(**position) == Some(&(StoreType::Json, false)) && !known.uncertain.contains(*position);
+            let parts_of = |&position: &usize| match (&known.values[position], &values[position]) {
+                (Value::Text(before), Value::Text(after)) => Some((E::COLUMNS[position], super::json::changed_parts(before, after))),
+                _ => None,
+            };
+            changed.iter().filter(is_document).filter_map(parts_of).filter(|(_, parts)| !parts.is_empty()).collect()
+        };
+        #[cfg(not(feature = "json"))]
+        let parts = Vec::new();
+        (!changed.is_empty()).then(|| Change { parts, ..Self::update_columns::<E>(known, values, &changed) })
     }
 
     /// The update of the `written` columns to `values`, for the row whose key and concurrency
@@ -296,6 +314,7 @@ impl Change {
             table: E::TABLE,
             stores: (E::COLUMNS, E::COLUMN_STORES),
             columns,
+            parts: Vec::new(),
             increment: row_version,
             conditions: conditions::<E>(&known.values),
             returning: Returning::new::<E>(row_version, computed::<E>()),
@@ -355,6 +374,7 @@ impl Change {
             table: E::TABLE,
             stores: (E::COLUMNS, E::COLUMN_STORES),
             columns: Vec::new(),
+            parts: Vec::new(),
             increment: None,
             conditions: conditions::<E>(original),
             returning: None,
@@ -429,6 +449,7 @@ impl Change {
             return false;
         };
         let value = value.to_value();
+        self.parts.retain(|(column, _)| *column != name);
         match self.columns.iter_mut().find(|(other, _)| *other == name) {
             Some((_, old)) => *old = value.clone(),
             None => self.columns.push((name, value.clone())),
@@ -711,7 +732,19 @@ impl Change {
                 format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), values.join(", "))
             }
             Kind::Update => {
-                let mut set: Vec<String> = self.columns.iter().map(|(name, value)| format!("{} = {}", dialect.quote_identifier(name), bind(name, value))).collect();
+                let mut value_of = |name: &'static str, value: &Value| {
+                    let parts = self.parts.iter().find(|(column, _)| *column == name).map(|(_, parts)| parts.as_slice()).unwrap_or_default();
+                    // The dialect says whether it can before the first value has its place.
+                    if parts.is_empty() || dialect.json_with_parts("", &[], "").is_none() {
+                        return bind(name, value);
+                    }
+                    let paths: Vec<String> = parts.iter().map(|(path, _)| format!("'{path}'")).collect();
+                    let values: Vec<String> = parts.iter().map(|(_, value)| bind(name, value)).collect();
+                    let parts: Vec<(&str, &str)> = paths.iter().zip(&values).map(|(path, value)| (path.as_str(), value.as_str())).collect();
+                    let whole = bind(name, value);
+                    dialect.json_with_parts(&dialect.quote_identifier(name), &parts, &whole).unwrap_or(whole)
+                };
+                let mut set: Vec<String> = self.columns.iter().map(|(name, value)| format!("{} = {}", dialect.quote_identifier(name), value_of(name, value))).collect();
                 if let Some(column) = self.increment {
                     let column = dialect.quote_identifier(column);
                     set.push(format!("{column} = {column} + 1"));
