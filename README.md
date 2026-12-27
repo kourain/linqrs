@@ -1698,4 +1698,4 @@ There in part:
 - `SeaQuery` does not translate questions about JSON documents, nor calculations with dates.
 - `update` tells the copies of an entity apart by what is in them. When a program reads a row twice, changes the foreign key of one copy, saves, and puts the former entity back into its navigation, `update` keeps the foreign key. Change the foreign key too, or call `discard_changes` and read the row again.
 
-Not tried: the tests have only run on Windows so far, with SQLite, PostgreSQL 18, MySQL 8.4 and SQL Server 2022 as LocalDB. The workflow in `.github/workflows/ci.yml` runs them on Linux. MariaDB, Azure SQL and older versions of the databases are not tested.
+The tests run on Linux and Windows with SQLite, PostgreSQL 18, MySQL 8.4 and SQL Server 2022. MariaDB, Azure SQL, macOS and older versions of the databases are not tested.
