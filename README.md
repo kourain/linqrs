@@ -1620,3 +1620,33 @@ Failures follow .NET and are returned as `QueryError`:
 | A database error, such as `SqliteException` | `Database`, with the driver's error |
 
 `Executor` and `AsyncExecutor` are the traits behind every way of running a query. Implement them, and `DataSource` for a bound source, to run queries on another database. `rusqlite` and `sqlx` must link the same SQLite library, so the crate uses `rusqlite` 0.43 with `sqlx` 0.9 and re-exports both as `linqrs::query::rusqlite` and `linqrs::query::sqlx`. Use the re-exports, or depend on the same versions.
+
+## What is not there yet
+
+Against Entity Framework Core 10. The [comparison](docs/ef.md) has what is there but works in another way.
+
+| Not there | Until then |
+| --- | --- |
+| SQL Server, Oracle, Cosmos DB and other databases | `translate(&SeaQuery)`, or a `Dialect` and `Executor` of your own |
+| Inheritance over several tables: table per type (`UseTptMappingStrategy`), table per concrete type (`UseTpcMappingStrategy`) | One table with an [enum](#owned-types-and-inheritance), or an entity for each table with a navigation |
+| One entity in several tables (`SplitToTable`) | An entity for each table with a navigation |
+| Tables of several schemas in one context (`ToTable("orders", "sales")`) | The `search_path` of the connection on PostgreSQL, a connection for each database on MySQL |
+| Lazy loading | `include` and [`load`](#loading-related-rows-later) |
+| Shadow properties | A field of the entity |
+| `OwnsMany` in a table of its own | `Json<Vec<T>>`, or an entity with a foreign key |
+| Sequences (`HasSequence`, `UseHiLo`), comments (`HasComment`) | SQL in a migration |
+| Inserts, updates and deletes by stored procedures | `execute_sql` |
+| `HasData` | [`use_seeding`](#seeding), or `INSERT` in a migration |
+| `migrations bundle`, `migrations script --idempotent` | `migrate` in the program, or `cargo linqrs database update` |
+| `TagWith` | The statement itself in the [log](#logging-and-interceptors) |
+| Window functions, full-text search and recursive queries in a closure | [`sql!`](#sql-by-hand) |
+
+There in part:
+
+- [JSON documents](#json-documents): a closure cannot use a date in a document, a map by its keys, or an enum whose variants have fields. `json_value` reads what has a path.
+- [Owned fields](#owned-types-and-inheritance) have no key, foreign key, index or default.
+- [Query filters](#query-filters) do not apply to a `CompiledQuery`, and interceptors do not work on a pool.
+- `SeaQuery` does not translate questions about JSON documents, nor calculations with dates.
+- `update` tells the copies of an entity apart by what is in them. When a program reads a row twice, changes the foreign key of one copy, saves, and puts the former entity back into its navigation, `update` keeps the foreign key. Change the foreign key too, or call `discard_changes` and read the row again.
+
+Not tried: the tests have only run on Windows so far, with SQLite, PostgreSQL 18 and MySQL 8.4. The workflow in `.github/workflows/ci.yml` runs them on Linux. MariaDB and older versions of PostgreSQL and MySQL are not tested.

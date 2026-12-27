@@ -467,6 +467,8 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 
 ## What is missing
 
+The README has [the whole list](../README.md#what-is-not-there-yet), with what is only there in part and what has not been tried.
+
 | Entity Framework | Instead |
 | --- | --- |
 | Queries on SQL Server and other databases | `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Dialect` and `Executor` or `AsyncExecutor`. |
