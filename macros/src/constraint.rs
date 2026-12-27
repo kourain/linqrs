@@ -292,6 +292,7 @@ mod tests {
 
     #[test]
     fn options_that_do_nothing_are_errors() {
+        assert_eq!(error(parse_quote!(#[entity(view = "a", index(b))] struct A { id: i64, b: i64 })), "a view has no indexes and checks: they belong to the tables that it reads");
         assert_eq!(error(parse_quote!(#[entity(index(id, where = "id > 0"))] struct Post { id: i64 })), "expected `name = \"...\"` or `filter = \"...\"`");
         assert_eq!(error(parse_quote!(#[entity(foreign_key(id, references = Blog, on_update = Cascade))] struct Post { id: i64 })), "expected `references = ...`, `on_delete = ...` or `name = \"...\"`");
         let behaviors = "expected `Cascade`, `SetNull`, `Restrict` or `NoAction`";
@@ -301,7 +302,7 @@ mod tests {
             error(parse_quote!(struct Post { id: i64, #[entity(foreign_key = Blog, foreign_key = Post)] blog_id: i64 })),
             "a field has one `foreign_key`; `foreign_key(...)` on the struct declares another one"
         );
-        assert_eq!(error(parse_quote!(#[entity(indexes(id))] struct Post { id: i64 })), "expected `table = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`");
+        assert_eq!(error(parse_quote!(#[entity(indexes(id))] struct Post { id: i64 })), "expected `table = \"...\"`, `view = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`");
         assert!(error(parse_quote!(struct Post { id: i64, #[entity(uniqe)] slug: String })).contains("`index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `default = ...`"));
     }
 

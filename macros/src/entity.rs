@@ -23,6 +23,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let StructAttributes {
         table,
+        is_view,
         indexes: struct_indexes,
         foreign_keys: struct_foreign_keys,
         checks: mut table_checks,
@@ -328,6 +329,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             type Key = #key_type;
             const KEY: &'static [usize] = &[#(#keys),*];
             const GENERATED: &'static [usize] = &[#(#generated),*];
+            const IS_VIEW: bool = #is_view;
             #(#temporary_key)*
             const CONCURRENCY_TOKENS: &'static [usize] = &[#(#tokens),*];
             const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
@@ -604,6 +606,8 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
 #[derive(Default)]
 struct StructAttributes {
     table: Option<LitStr>,
+    /// Whether the table is a view, which someone else creates.
+    is_view: bool,
     indexes: Vec<Index>,
     foreign_keys: Vec<ForeignKey>,
     /// The names and conditions of the checks.
@@ -616,6 +620,10 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<StructAttributes> {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("table") {
                 found.table = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("view") {
+                found.table = Some(meta.value()?.parse()?);
+                found.is_view = true;
                 Ok(())
             } else if meta.path.is_ident("index") || meta.path.is_ident("unique") {
                 found.indexes.push(Index::parse(&meta, meta.path.is_ident("unique"))?);
@@ -631,9 +639,12 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<StructAttributes> {
                 found.checks.push((name, content.parse()?));
                 Ok(())
             } else {
-                Err(meta.error("expected `table = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`"))
+                Err(meta.error("expected `table = \"...\"`, `view = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`"))
             }
         })?;
+    }
+    if found.is_view && !(found.indexes.is_empty() && found.checks.is_empty()) {
+        return Err(syn::Error::new(found.table.span(), "a view has no indexes and checks: they belong to the tables that it reads"));
     }
     Ok(found)
 }

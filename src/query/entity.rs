@@ -191,6 +191,11 @@ pub trait EntityValues: Entity {
     /// `#[entity(sql_type = "...")]` sets, and nullable for an `Option`.
     const COLUMN_TYPES: &'static [(&'static str, bool)] = &[];
 
+    /// Whether [`TABLE`](Entity::TABLE) is a view, from `#[entity(view = "...")]`, which `ensure_created` and
+    /// `add_migration` do not create.
+    #[doc(hidden)]
+    const IS_VIEW: bool = false;
+
     /// What each column holds, in the order of [`COLUMNS`](Entity::COLUMNS), for databases with more types than SQLite.
     #[doc(hidden)]
     const COLUMN_STORES: &'static [super::row::ColumnStore] = &[];

@@ -576,3 +576,84 @@ fn a_table_that_refers_to_itself_is_rebuilt() {
     connection.execute_batch("DELETE FROM nodes WHERE id = 1").unwrap();
     assert!(names(&connection, "SELECT name FROM nodes").is_empty(), "the key still cascades");
 }
+
+/// The script does what the migrations do, also with a table that is created anew.
+#[test]
+fn a_script_applies_and_records_the_migrations() {
+    let folder = Folder::new();
+    add_all::<first::Db>(&folder);
+    add_all::<third::Db>(&folder);
+    let all = folder.migrations();
+    assert!(all[1].sql().starts_with("PRAGMA foreign_keys = OFF;"));
+    let (source, other) = (empty(), empty());
+    source.migrate(&all[..1]).unwrap();
+    let rows = "INSERT INTO blogs (title) VALUES ('one'); INSERT INTO posts (body, blog_id) VALUES ('x', 1); INSERT INTO authors (name) VALUES ('Ann')";
+    source.lock().execute_batch(rows).unwrap();
+    source.lock().execute_batch(&third::Db::migrations_script(&all, Some(all[0].id())).unwrap()).unwrap();
+    assert_eq!(source.applied_migrations().unwrap(), [all[0].id(), all[1].id()]);
+    assert_eq!(names(&source.lock(), "SELECT body FROM posts"), ["x"]);
+    other.lock().execute_batch(&third::Db::migrations_script(&all, None).unwrap()).unwrap();
+    assert!(other.migrate(&all).unwrap().is_empty());
+    let schema = |shared: &Shared| names(&shared.lock(), "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name <> '__linqrs_migrations' ORDER BY name");
+    assert_eq!(schema(&source), schema(&other));
+}
+
+mod views {
+    use super::*;
+    use linqrs::query;
+
+    #[derive(Entity, Debug, Clone, PartialEq)]
+    #[entity(table = "writers")]
+    struct Writer {
+        id: i64,
+        name: String,
+    }
+
+    #[derive(Entity, Debug, Clone, PartialEq)]
+    #[entity(table = "books")]
+    struct Book {
+        id: i64,
+        #[entity(foreign_key = Writer)]
+        writer_id: i64,
+        pages: i32,
+    }
+
+    /// A view without a key, whose rows lead to a table.
+    #[derive(Entity, Debug, Clone, PartialEq)]
+    #[entity(view = "writer_pages")]
+    struct WriterPages {
+        #[entity(foreign_key = Writer)]
+        writer_id: i64,
+        #[entity(auto_include)]
+        writer: Writer,
+        pages: i64,
+    }
+
+    #[derive(DbContext)]
+    struct Library {
+        writer: Table<Writer, Shared>,
+        book: Table<Book, Shared>,
+        pages: Table<WriterPages, Shared>,
+    }
+
+    #[test]
+    fn a_view_is_read_and_not_created() {
+        let folder = Folder::new();
+        Library::add_migration(&folder.0, "create").unwrap();
+        assert!(!folder.last().contains("writer_pages"));
+        folder.write("30000101000000_view", "CREATE VIEW writer_pages AS SELECT writer_id, SUM(pages) AS pages FROM books GROUP BY writer_id;");
+        assert!(!Library::has_pending_model_changes(&folder.migrations()).unwrap());
+        let db = Library::new(empty());
+        db.migrate(&folder.migrations()).unwrap();
+        let writer = db.writer.add(&Writer { id: 0, name: "Ann".into() }).temporary_key();
+        for pages in [100, 50] {
+            db.book.add(&Book { id: 0, writer_id: writer, pages });
+        }
+        db.save_changes().unwrap();
+        let read = query!(db.pages.where_(|p| p.pages > 100 && p.writer.name == "Ann").include(|p| p.writer)).to_list().unwrap();
+        assert_eq!(read, [WriterPages { writer_id: 1, writer: Writer { id: 1, name: "Ann".into() }, pages: 150 }]);
+        let created = Library::new(empty());
+        created.ensure_created().unwrap();
+        assert_eq!(names(&created.source().lock(), "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite%' ORDER BY name"), ["IX_books_writer_id", "books", "writers"]);
+    }
+}

@@ -314,9 +314,7 @@ mod shared {
     }
 
     async fn run_migration(connection: &mut MySqlConnection, migration: &Migration) -> Result<bool, QueryError> {
-        connection
-            .run("CREATE TABLE IF NOT EXISTS `__linqrs_migrations` (`id` varchar(255) NOT NULL, `position` bigint NOT NULL AUTO_INCREMENT UNIQUE, `applied_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), PRIMARY KEY (`id`))".into())
-            .await?;
+        connection.run(Database::MySql.create_history().into()).await?;
         let id = || vec![Value::Text(migration.id().to_owned())];
         if !connection.fetch_rows(SqlQuery { sql: "SELECT 1 FROM `__linqrs_migrations` WHERE `id` = ?".to_owned(), params: id() }).await?.is_empty() {
             return Ok(false);

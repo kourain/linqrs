@@ -17,7 +17,10 @@ Usage:
   cargo linqrs migrations remove [--force]
   cargo linqrs migrations list
   cargo linqrs migrations has-pending-model-changes
-  cargo linqrs database update
+  cargo linqrs migrations script [<FROM> [<TO>]]
+  cargo linqrs database update [<TARGET>]
+
+`script` prints the SQL of the migrations after FROM, or of all, up to TO. `update` stops after TARGET.
 
 Options of `migrations add`:
   --rename blogs=sites           Renames a table, or a column: --rename blogs.title=name
@@ -87,7 +90,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
         ["migrations", "add", _] => &["--rename", "--default", "--allow-data-loss"],
         ["migrations", "add"] => return Err("a migration needs a name, as in `cargo linqrs migrations add add_stars`".to_owned()),
         ["migrations", "remove"] => &["--force"],
-        ["migrations", "list" | "has-pending-model-changes"] | ["database", "update"] => &[],
+        ["migrations", "list" | "has-pending-model-changes"] | ["migrations", "script"] | ["migrations", "script", _] | ["migrations", "script", _, _] | ["database", "update"] | ["database", "update", _] => &[],
         other => return Err(format!("unknown command `{}`: see `cargo linqrs --help`", other.join(" "))),
     };
     match options.iter().find(|option| !allowed.contains(option)) {
@@ -228,6 +231,7 @@ mod tests {
         assert_eq!(options.cargo, ["--release", "-p", "shop"]);
         assert_eq!(options.context.as_deref(), Some("AppDb"));
         assert_eq!(run("database update").unwrap().command, ["database", "update"]);
+        assert_eq!(run("migrations script 0 add_stars --release").unwrap().command, ["migrations", "script", "0", "add_stars"]);
     }
 
     #[test]

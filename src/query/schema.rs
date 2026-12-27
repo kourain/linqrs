@@ -19,6 +19,20 @@ pub enum Database {
 }
 
 impl Database {
+    /// The statement that creates the history of the migrations where there is none.
+    #[cfg(any(feature = "db-sqlite", feature = "_async"))]
+    pub(crate) fn create_history(self) -> &'static str {
+        match self {
+            Database::Sqlite => r#"CREATE TABLE IF NOT EXISTS "__linqrs_migrations" ("id" TEXT NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#,
+            Database::Postgres => {
+                r#"CREATE TABLE IF NOT EXISTS "__linqrs_migrations" ("id" text NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "position" bigint GENERATED ALWAYS AS IDENTITY, "applied_at" timestamp with time zone NOT NULL DEFAULT now())"#
+            }
+            Database::MySql => {
+                "CREATE TABLE IF NOT EXISTS `__linqrs_migrations` (`id` varchar(255) NOT NULL, `position` bigint NOT NULL AUTO_INCREMENT UNIQUE, `applied_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), PRIMARY KEY (`id`))"
+            }
+        }
+    }
+
     /// The database whose driver in `sqlx` has this name.
     #[cfg(feature = "_async")]
     pub(crate) const fn named(name: &str) -> Self {
@@ -135,6 +149,7 @@ pub struct TableSchema {
     foreign_keys: &'static [ForeignKey],
     /// The tables between this one and others.
     between: &'static [fn() -> TableSchema],
+    is_view: bool,
     /// The statements that add the foreign keys once all tables are there, where the table is created without them.
     constraints: Vec<String>,
     /// What the table consists of, on a database other than SQLite.
@@ -245,6 +260,7 @@ impl TableSchema {
             indexes: indexes::<E>().iter().map(create_index::<E>).collect(),
             foreign_keys: E::FOREIGN_KEYS,
             between: E::TABLES_BETWEEN,
+            is_view: E::IS_VIEW,
             constraints: Vec::new(),
             layout: Layout::default(),
             remake: Self::on::<E>,
@@ -264,6 +280,7 @@ impl TableSchema {
             indexes: layout.indexes.iter().map(|index| database.create_index(E::TABLE, index)).collect(),
             foreign_keys: E::FOREIGN_KEYS,
             between: E::TABLES_BETWEEN,
+            is_view: E::IS_VIEW,
             constraints: layout.foreign_keys.iter().map(|key| database.add_foreign_key(E::TABLE, key)).collect(),
             layout,
             parts,
@@ -480,6 +497,9 @@ pub fn context_tables(own: Vec<TableSchema>) -> Vec<TableSchema> {
         next += 1;
     }
 
+    // Someone else creates a view, and it may read any of the tables.
+    tables.retain(|table| !table.is_view);
+
     fn place(position: usize, principals: &[Vec<usize>], placed: &mut Vec<usize>, seen: &mut [bool]) {
         if !std::mem::replace(&mut seen[position], true) {
             for &principal in &principals[position] {
@@ -654,10 +674,9 @@ pub(crate) fn find_history() -> SqlQuery {
 }
 
 /// Creates the history.
+#[cfg(any(feature = "db-sqlite", feature = "_async"))]
 pub(crate) fn create_history() -> SqlQuery {
-    plain(&format!(
-        r#"CREATE TABLE IF NOT EXISTS "{HISTORY_TABLE}" ("id" TEXT NOT NULL CONSTRAINT "PK_{HISTORY_TABLE}" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#
-    ))
+    plain(Database::Sqlite.create_history())
 }
 
 /// Reads the ids of the applied migrations, in the order they were applied.

@@ -964,19 +964,38 @@ pub trait DbContext {
         Self: Sized,
         Self::Source: BlockingContext,
     {
-        use super::scaffold::{Command, finish, read_migrations, updated};
+        use super::scaffold::{Command, between, finish, read_migrations, updated};
         let folder = folder.as_ref();
         let Some(command) = Command::requested(std::any::type_name::<Self>()) else {
             return;
         };
         let text = |error: QueryError| error.to_string();
         finish(command.and_then(|command| match command {
-            Command::Update => updated(&open().map_err(|error| error.to_string())?.migrate(&read_migrations(folder).map_err(text)?).map_err(text)?),
+            Command::Update(target) => {
+                let migrations = read_migrations(folder).map_err(text)?;
+                let migrations = between(&migrations, None, target.as_deref()).map_err(text)?;
+                updated(&open().map_err(|error| error.to_string())?.migrate(migrations).map_err(text)?)
+            }
             command => {
                 let applied = command.reads_history().then(|| open().map_err(|error| error.to_string()).and_then(|context| context.applied_migrations().map_err(text)));
                 command.answer(&model::<Self>(), folder, applied)
             }
         }))
+    }
+
+    /// The SQL that applies `migrations` and records them in the history, for a database that the program does not reach,
+    /// like `IMigrator.GenerateScript()` and `dotnet ef migrations script`. It begins after the migration `from`, or at the
+    /// first one without it. Those before it have to be there, and those in it must not be.
+    ///
+    /// ```ignore
+    /// std::fs::write("release.sql", AppDb::migrations_script(MIGRATIONS, Some("20260301120000_add_stars"))?)?;
+    /// ```
+    #[cfg(any(feature = "db-sqlite", feature = "_async"))]
+    fn migrations_script(migrations: &[Migration], from: Option<&str>) -> Result<String, QueryError>
+    where
+        Self: Sized,
+    {
+        Ok(super::scaffold::script(super::scaffold::between(migrations, from, None)?, <Self::Source as DataSource>::DATABASE))
     }
 
     /// Answers `cargo linqrs` like [`cargo_linqrs`](Self::cargo_linqrs), for an async context.
@@ -996,7 +1015,7 @@ pub trait DbContext {
         Self: Sized,
         Self::Source: AsyncContext,
     {
-        use super::scaffold::{Command, finish, read_migrations, updated};
+        use super::scaffold::{Command, between, finish, read_migrations, updated};
         async move {
             let folder = folder.as_ref();
             let Some(command) = Command::requested(std::any::type_name::<Self>()) else {
@@ -1005,9 +1024,11 @@ pub trait DbContext {
             let text = |error: QueryError| error.to_string();
             let answer = async {
                 match command? {
-                    Command::Update => {
+                    Command::Update(target) => {
+                        let migrations = read_migrations(folder).map_err(text)?;
+                        let migrations = between(&migrations, None, target.as_deref()).map_err(text)?;
                         let context = open().await.map_err(|error| error.to_string())?;
-                        updated(&context.migrate_async(&read_migrations(folder).map_err(text)?).await.map_err(text)?)
+                        updated(&context.migrate_async(migrations).await.map_err(text)?)
                     }
                     command => {
                         let applied = if command.reads_history() {

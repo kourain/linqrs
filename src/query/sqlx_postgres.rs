@@ -314,9 +314,7 @@ mod shared {
     }
 
     async fn run_migration(connection: &mut PgConnection, migration: &Migration) -> Result<bool, QueryError> {
-        connection
-            .run(r#"CREATE TABLE IF NOT EXISTS "__linqrs_migrations" ("id" text NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "position" bigint GENERATED ALWAYS AS IDENTITY, "applied_at" timestamp with time zone NOT NULL DEFAULT now())"#.into())
-            .await?;
+        connection.run(Database::Postgres.create_history().into()).await?;
         let id = || vec![Value::Text(migration.id().to_owned())];
         if !connection.fetch_rows(SqlQuery { sql: r#"SELECT 1 FROM "__linqrs_migrations" WHERE "id" = $1"#.to_owned(), params: id() }).await?.is_empty() {
             return Ok(false);

@@ -329,6 +329,29 @@ async fn names_and_types_change_with_what_is_there() {
     context.migrate_async(&folder.migrations()).await.unwrap();
 }
 
+/// The script of the migrations does what they do.
+#[tokio::test]
+async fn a_script_applies_and_records_the_migrations() {
+    let Some(conn) = connect("script").await else {
+        return;
+    };
+    let folder = Folder::new();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    folder.write("30000101000000_more", "INSERT INTO authors (name) VALUES ('it''s; ok') -- without a semicolon");
+    folder.write("30000101000001_last", "UPDATE authors SET name = 'last';");
+    let all = folder.migrations();
+    let context = first::Db::new(conn.clone());
+    context.ensure_deleted_async().await.unwrap();
+    conn.execute_sql_async(RawSql::trusted(first::Db::migrations_script(&all[..2], None).unwrap())).await.unwrap();
+    assert_eq!(context.applied_migrations_async().await.unwrap(), [all[0].id(), all[1].id()]);
+    let last = first::Db::migrations_script(&all, Some("MORE")).unwrap();
+    assert!(!last.contains("ok"), "{last}");
+    conn.execute_sql_async(RawSql::trusted(last)).await.unwrap();
+    assert!(context.migrate_async(&all).await.unwrap().is_empty());
+    assert_eq!(texts(&conn, "SELECT name FROM authors".into()).await, ["last"]);
+    assert!(refusal(first::Db::migrations_script(&all, Some("nothing"))).contains("no migration `nothing`"));
+}
+
 /// Two branches that each add a column make the model of both.
 #[test]
 fn migrations_of_two_branches_come_together() {

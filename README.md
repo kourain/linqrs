@@ -920,7 +920,8 @@ A blocking context calls `AppDb::cargo_linqrs("migrations", open)`. Install the 
 | `migrations remove`, `--force` | the same: it deletes the last file, unless it was applied to the database |
 | `migrations list` | the same, with `(Pending)` for those that the database does not have |
 | `migrations has-pending-model-changes` | the same, or `AppDb::has_pending_model_changes(MIGRATIONS)` in a test |
-| `database update` | the same, to the last migration |
+| `migrations script`, `migrations script From To` | the same: it prints the SQL of all migrations, or of those after `From` up to `To`, with the history. `AppDb::migrations_script(MIGRATIONS, from)` returns it |
+| `database update`, `database update AddStars` | the same, to the last migration or to one that is not applied yet |
 | `--context`, `--project` | `--context`, and the options of `cargo run`: `--package`, `--bin`, `--features` and so on |
 
 The migration is an SQL file such as `20260301120000_add_stars.sql`. Read it, change it where you know better, and commit it:
@@ -944,6 +945,7 @@ What the entities do not tell, `migrations add` asks for, and writes nothing unt
 - A change that `ALTER TABLE` cannot make on SQLite, such as another type, `NOT NULL` or a foreign key, creates the table anew and copies its rows, as in Entity Framework. The indexes, triggers and views on it and the defaults of its columns stay, and so does the sequence of the key, so that the key of a deleted row is not given again. A table with a `CHECK` without a name, a `COLLATE`, an `ON UPDATE` or another part that would be lost is not rebuilt: write that migration by hand.
 - [Defaults, computed columns and checks](#defaults-computed-columns-and-checks) are compared too. The rows that exist get the default of a new column. A default that only the database has stays, also when the entity has lost it, since `add` writes the column then.
 - What an entity cannot say, such as a trigger, a view, a `CHECK` without a name or an index on an expression, is no change of the model. Types are compared as SQLite uses them, so `VARCHAR(50)` is `TEXT`, and a field that changes from a date to a GUID, which are both `TEXT`, is not seen.
+- An entity with `#[entity(view = "writer_pages")]` instead of `table` reads a view, like `ToView("...")` with `HasNoKey()`: `ensure_created` and `migrations add` do not create it, so a migration of your own does. It needs no key, and may have navigations.
 - A table that only your own SQL knows would be dropped as one that has lost its entity. Name it on the context: `#[db_context(exclude_from_migrations("audit"))]`.
 
 For [PostgreSQL](#postgresql) and [MySQL](#mysql), the same commands write their SQL, and need no server. The connection of the context, a `SharedConnection`, `BlockingConnection` or pool, tells for which database. What differs:

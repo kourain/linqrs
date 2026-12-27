@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::changes::{Plan, Wishes};
 #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
 use super::model_diff;
+use super::schema::{Token, pieces};
 use super::{Database, Migration, QueryError, TableSchema, server_diff};
 
 #[cfg(not(any(feature = "db-sqlite", feature = "db-sqlite-async")))]
@@ -201,6 +202,39 @@ fn timestamp(time: SystemTime) -> u64 {
     ((year * 100 + month) * 100 + day) * 1_000_000 + second / 3_600 * 10_000 + second / 60 % 60 * 100 + second % 60
 }
 
+/// The migrations after the one named `from` up to the one named `to`, where `0` is before the first one. A name is an id,
+/// or what stands in it after the time.
+pub(super) fn between<'m>(migrations: &'m [Migration], from: Option<&str>, to: Option<&str>) -> Result<&'m [Migration], QueryError> {
+    let place = |name: &str| {
+        let is_it = |migration: &Migration| migration.id() == name || migration.id().split_once('_').is_some_and(|(_, own)| own.eq_ignore_ascii_case(name));
+        let position = migrations.iter().position(is_it).map(|position| position + 1);
+        position.or((name == "0").then_some(0)).ok_or_else(|| refused(format!("there is no migration `{name}`")))
+    };
+    let (start, end) = (from.map_or(Ok(0), place)?, to.map_or(Ok(migrations.len()), place)?);
+    migrations.get(start..end).ok_or_else(|| refused(format!("`{}` comes before `{}`, and a migration has no way back: add another one that takes it back", to.unwrap_or_default(), from.unwrap_or_default())))
+}
+
+/// The SQL that applies `migrations` and records them, each in a transaction.
+pub(super) fn script(migrations: &[Migration], database: Database) -> String {
+    let mut script = format!("{};\n", database.create_history());
+    for migration in migrations {
+        let off = database == Database::Sqlite && migration.turns_foreign_keys_off();
+        let history = database.quote(super::entity::HISTORY_TABLE);
+        let id = format!("'{}'", migration.id().replace('\'', "''"));
+        let record = match database {
+            Database::Sqlite => format!("INSERT INTO {history} (\"id\", \"applied_at\") VALUES ({id}, datetime('now'));"),
+            _ => format!("INSERT INTO {history} ({}) VALUES ({id});", database.quote("id")),
+        };
+        let sql = migration.sql().trim_end();
+        // The last statement needs no semicolon in a file of its own, and may have a comment after it.
+        let end = if pieces(sql).last().is_none_or(|piece| piece.token == Token::Symbol(';')) { "" } else { "\n;" };
+        let begin = if database == Database::MySql { "START TRANSACTION" } else { "BEGIN" };
+        let (before, after) = if off { ("PRAGMA foreign_keys = OFF;\n", "PRAGMA foreign_keys = ON;\n") } else { ("", "") };
+        script += &format!("\n-- {}\n{before}{begin};\n{sql}{end}\n{record}\nCOMMIT;\n{after}", migration.id());
+    }
+    script
+}
+
 // `cargo linqrs`
 
 /// The separator of the arguments that `cargo linqrs` passes on.
@@ -212,7 +246,10 @@ pub(super) enum Command {
     Remove { force: bool },
     List,
     HasPendingModelChanges,
-    Update,
+    /// The SQL of the migrations after the first one, up to the second.
+    Script(Option<String>, Option<String>),
+    /// Applies the migrations up to one, or all.
+    Update(Option<String>),
 }
 
 /// What to print, and the exit code.
@@ -254,7 +291,9 @@ impl Command {
             ["migrations", "remove", "--force"] => Ok(Command::Remove { force: true }),
             ["migrations", "list"] => Ok(Command::List),
             ["migrations", "has-pending-model-changes"] => Ok(Command::HasPendingModelChanges),
-            ["database", "update"] => Ok(Command::Update),
+            ["migrations", "script", names @ ..] if names.len() < 3 => Ok(Command::Script(names.first().map(|name| (*name).to_owned()), names.get(1).map(|name| (*name).to_owned()))),
+            ["database", "update"] => Ok(Command::Update(None)),
+            ["database", "update", target] => Ok(Command::Update(Some((*target).to_owned()))),
             other => Err(format!("this version of linqrs does not know the command {}", other.join(" "))),
         }
     }
@@ -309,7 +348,11 @@ impl Command {
                 [] => Ok(("No changes have been made to the model since the last migration.".to_owned(), 0)),
                 changes => Ok((format!("Changes have been made to the model since the last migration. Add a new migration.{}", list(changes)), 1)),
             },
-            Command::Update => Err("the database is updated by the context".to_owned()),
+            Command::Script(from, to) => {
+                let migrations = migrations()?;
+                Ok((script(between(&migrations, from.as_deref(), to.as_deref()).map_err(text)?, model.database).trim_end().to_owned(), 0))
+            }
+            Command::Update(_) => Err("the database is updated by the context".to_owned()),
         }
     }
 }

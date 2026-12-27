@@ -387,11 +387,12 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `db.Database.EnsureCreated()` | `db.ensure_created()`, `db.ensure_created_async()` | It creates each table that is missing. Entity Framework does nothing when the database has any table. |
 | `db.Database.EnsureDeleted()` | `db.ensure_deleted()`, `db.ensure_deleted_async()` | It drops all tables and views. Entity Framework deletes the file, which an open connection does not allow here. |
 | `db.Database.Migrate()` | `db.migrate(MIGRATIONS)`, `db.migrate_async(MIGRATIONS)` | A migration is SQL, in a file or in the program. |
-| `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list` and `has-pending-model-changes`. |
-| `dotnet ef database update` | `cargo linqrs database update` | Only to the last migration: there is no `Down`, so add another migration to take one back. |
+| `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list`, `script` and `has-pending-model-changes`. |
+| `dotnet ef database update` | `cargo linqrs database update` | Also `database update add_stars`, which stops there. There is no `Down`, so add another migration to take one back. |
 | `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For PostgreSQL and MySQL, comments in the migrations are the snapshot. |
 | A renamed property | `--rename blogs.title=name` | Entity Framework guesses that it is a rename. Here you say so, since a wrong guess puts the values into another column. |
 | A migration that loses data has a warning | It needs `--allow-data-loss` | So that no table is dropped by accident. |
+| `HasNoKey().ToView("writer_pages")` | `#[entity(view = "writer_pages")]` | The view itself is SQL in a migration, as in Entity Framework. |
 | `ExcludeFromMigrations()` | `#[db_context(exclude_from_migrations("audit"))]` | On the context. |
 | `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. |
 | `[Index(nameof(Name))]`, `HasIndex(...).IsUnique()` | `#[entity(index)]`, `#[entity(unique)]` | On a field, or on the struct for several fields: `#[entity(index(blog_id, descending(stars)))]`. |
@@ -463,6 +464,11 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | --- | --- |
 | Queries on SQL Server and other databases | `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Dialect` and `Executor` or `AsyncExecutor`. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
-| `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
+| `Down` of a migration | Another migration that takes the change back. |
+| `migrations bundle`, `migrations script --idempotent` | The program itself, which calls `migrate`, or `cargo linqrs database update`. |
+| `dotnet ef dbcontext scaffold` | Write the entities by hand. |
+| `HasData(...)`, `UseSeeding(...)` | `INSERT` in a migration, or `add` and `save_changes` after `ensure_created`. |
+| `OwnsMany(...)` | `Json<Vec<Item>>`, or an entity with a foreign key. |
+| `HasAlternateKey(...)`, a foreign key to other columns than the primary key | A foreign key to the primary key, and `#[entity(unique)]`. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |
 
