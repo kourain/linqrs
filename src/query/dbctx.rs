@@ -1071,7 +1071,21 @@ pub trait DbContext {
         Self: Sized,
         <Self::Source as DataSource>::Target: Executor,
     {
-        self.source().target().create_tables(&Self::tables())
+        let created = self.source().target().create_tables(&Self::tables())?;
+        self.run_seeding()?;
+        Ok(created)
+    }
+
+    /// Calls the function that `#[db_context(use_seeding(...))]` names.
+    #[doc(hidden)]
+    fn run_seeding(&self) -> Result<(), QueryError> {
+        Ok(())
+    }
+
+    /// Calls the function that `#[db_context(use_async_seeding(...))]` names.
+    #[doc(hidden)]
+    fn run_async_seeding(&self) -> impl Future<Output = Result<(), QueryError>> {
+        std::future::ready(Ok(()))
     }
 
     /// Empties the database, as `Database.EnsureDeleted()` deletes it: drops every table and
@@ -1105,7 +1119,11 @@ pub trait DbContext {
         Self: Sized,
         for<'a> &'a <Self::Source as DataSource>::Target: AsyncExecutor,
     {
-        self.source().target().create_tables(Self::tables())
+        async {
+            let created = self.source().target().create_tables(Self::tables()).await?;
+            self.run_async_seeding().await?;
+            Ok(created)
+        }
     }
 
     /// Empties the database asynchronously, like `Database.EnsureDeletedAsync()`. It drops what
@@ -1133,7 +1151,9 @@ pub trait DbContext {
     where
         Self::Source: BlockingContext,
     {
-        self.source().migrate_blocking(migrations)
+        let ran = self.source().migrate_blocking(migrations)?;
+        self.run_seeding()?;
+        Ok(ran)
     }
 
     /// Takes the database forward or back to the migration named `target`, like `Migrator.Migrate("AddStars")`. See
@@ -1171,7 +1191,11 @@ pub trait DbContext {
     where
         Self::Source: AsyncContext,
     {
-        self.source().migrate_async(migrations)
+        async {
+            let ran = self.source().migrate_async(migrations).await?;
+            self.run_async_seeding().await?;
+            Ok(ran)
+        }
     }
 
     /// Takes the database forward or back to the migration named `target`, like `Migrator.MigrateAsync("AddStars")`. See

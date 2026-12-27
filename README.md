@@ -891,6 +891,28 @@ let ran = db.migrate_async(MIGRATIONS).await?;  // the ids it applied now
 - Several processes can migrate one database at once, as when several instances of an application start: each migration runs in one of them. In a transaction that is open, `migrate` is part of it, and a rollback takes the migrations back. A script has no `BEGIN` or `COMMIT` of its own.
 - SQLite changes a column by rebuilding its table: create the new one, copy the rows, drop the old one, rename. Start such a script with `PRAGMA foreign_keys = OFF;`, or the drop deletes the rows that refer to the table with `ON DELETE CASCADE`. `migrate` turns foreign keys off around the transaction, as Entity Framework does for a rebuild, and rolls back a script that leaves a row without the one it refers to. Such a script cannot run in a transaction that is open.
 
+### Seeding
+
+A function that puts the first rows into the database runs at the end of `ensure_created` and `migrate`, and so of `cargo linqrs database update`, like the one of `UseSeeding` in Entity Framework:
+
+```rust
+#[derive(DbContext)]
+#[db_context(use_async_seeding(seed))]          // or `use_seeding(...)` for the blocking methods
+struct AppDb {
+    role: Table<Role, SharedConnection<PgConnection>>,
+}
+
+async fn seed(db: &AppDb) -> Result<(), QueryError> {
+    if db.role.count_async().await? == 0 {
+        db.role.add(&Role { id: 0, name: "admin".into() });
+        db.save_changes_async().await?;
+    }
+    Ok(())
+}
+```
+
+It runs each time, also when nothing was created or migrated, so it asks first what is there. Several programs that start at once may run it at once, so let a unique index refuse a second row. `migrate_to` does not call it, and neither does `migrate` of a connection, which knows no context.
+
 ### Generating migrations
 
 `cargo linqrs migrations add` writes a migration for what has changed in the entities, like `dotnet ef migrations add`. It needs three things in the application, once:
