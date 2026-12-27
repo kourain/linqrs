@@ -19,7 +19,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  # Every test, on SQLite, PostgreSQL and MySQL. Without the two URLs, the tests on a server do nothing.
+  # Every test, on SQLite, PostgreSQL, MySQL and SQL Server. Without their URLs, the tests on a server do nothing.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -47,7 +47,21 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_PID: Developer
+          MSSQL_SA_PASSWORD: linqrs-Test-1
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P linqrs-Test-1 -Q 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
     env:
+      LINQRS_SQLSERVER_URL: Server=tcp:127.0.0.1,1433;User Id=sa;Password=linqrs-Test-1;TrustServerCertificate=True
       LINQRS_POSTGRES_URL: postgres://postgres:linqrs@127.0.0.1:5432/postgres
       LINQRS_MYSQL_URL: mysql://root@127.0.0.1:3306
     steps:
@@ -97,10 +111,12 @@ jobs:
           - db-sqlite-async
           - db-postgres
           - db-mysql
+          - db-sqlserver
           - dbctx,db-sqlite
           - dbctx,db-sqlite-async,time
           - dbctx,db-postgres
           - dbctx,db-mysql,json
+          - dbctx,db-sqlserver
     env:
       FEATURES: ${{ matrix.features }}
     steps:

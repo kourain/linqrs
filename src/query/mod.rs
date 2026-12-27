@@ -29,7 +29,7 @@
 
 #[cfg(all(feature = "_async", feature = "dbctx"))]
 mod async_connection;
-#[cfg(all(any(feature = "db-postgres", feature = "db-mysql"), feature = "dbctx"))]
+#[cfg(all(any(feature = "db-postgres", feature = "db-mysql", feature = "db-sqlserver"), feature = "dbctx"))]
 mod blocking;
 #[cfg(feature = "sql")]
 mod dialect;
@@ -127,6 +127,12 @@ mod sqlx_sqlite;
 mod mysql_values;
 #[cfg(feature = "db-mysql")]
 mod sqlx_mysql;
+#[cfg(feature = "db-sqlserver")]
+mod sqlserver;
+#[cfg(feature = "db-sqlserver")]
+mod sqlserver_pool;
+#[cfg(feature = "db-sqlserver")]
+mod sqlserver_values;
 #[cfg(feature = "sql")]
 mod stored_times;
 #[cfg(feature = "db-postgres")]
@@ -136,7 +142,7 @@ mod sqlx_postgres;
 mod value;
 
 #[cfg(feature = "sql")]
-pub use dialect::{Dialect, MySql, Postgres, Sqlite};
+pub use dialect::{Dialect, MySql, Postgres, SqlServer, Sqlite};
 #[cfg(feature = "sql")]
 pub use batch::{Batch, BatchItem};
 #[cfg(feature = "dbctx")]
@@ -156,7 +162,7 @@ pub use strategy::ExecutionStrategy;
 #[cfg(all(feature = "_async", feature = "dbctx"))]
 #[doc(hidden)]
 pub use async_connection::{AsyncDriver, DriverCell};
-#[cfg(all(any(feature = "db-postgres", feature = "db-mysql"), feature = "dbctx"))]
+#[cfg(all(any(feature = "db-postgres", feature = "db-mysql", feature = "db-sqlserver"), feature = "dbctx"))]
 pub use blocking::{BlockingConnection, BlockingTransaction};
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
@@ -204,3 +210,10 @@ pub use rusqlite;
 /// The `sqlx` crate that [`AsyncExecutor`] is implemented for, version 0.9.
 #[cfg(feature = "_async")]
 pub use sqlx;
+
+#[cfg(feature = "db-sqlserver")]
+pub use sqlserver::SqlServerConnection;
+#[cfg(feature = "db-sqlserver")]
+pub use sqlserver_pool::{SqlServerLease, SqlServerPool};
+#[cfg(feature = "db-sqlserver")]
+pub use tiberius;

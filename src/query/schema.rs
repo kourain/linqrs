@@ -16,6 +16,7 @@ pub enum Database {
     Sqlite,
     Postgres,
     MySql,
+    SqlServer,
 }
 
 impl Database {
@@ -30,6 +31,18 @@ impl Database {
             Database::MySql => {
                 "CREATE TABLE IF NOT EXISTS `__linqrs_migrations` (`id` varchar(255) NOT NULL, `position` bigint NOT NULL AUTO_INCREMENT UNIQUE, `applied_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), PRIMARY KEY (`id`))"
             }
+            Database::SqlServer => {
+                "IF OBJECT_ID(N'[__linqrs_migrations]') IS NULL CREATE TABLE [__linqrs_migrations] ([id] nvarchar(255) NOT NULL CONSTRAINT [PK___linqrs_migrations] PRIMARY KEY, [position] bigint NOT NULL IDENTITY, [applied_at] datetimeoffset NOT NULL DEFAULT SYSDATETIMEOFFSET())"
+            }
+        }
+    }
+
+    /// The first parameter of a statement.
+    pub(crate) fn first_parameter(self) -> &'static str {
+        match self {
+            Database::Postgres => "$1",
+            Database::SqlServer => "@P1",
+            Database::Sqlite | Database::MySql => "?",
         }
     }
 
@@ -61,6 +74,28 @@ impl Database {
                 "NUMERIC" => "decimal(65,30)",
                 _ => "longtext",
             },
+            (Database::SqlServer, StoreType::Unknown) => match sql_type {
+                "INTEGER" => "bigint",
+                "REAL" => "float",
+                "BLOB" => "varbinary(max)",
+                "NUMERIC" => "decimal(18,2)",
+                _ => "nvarchar(max)",
+            },
+            (Database::SqlServer, StoreType::Bool) => "bit",
+            (Database::SqlServer, StoreType::Int16) => "smallint",
+            (Database::SqlServer, StoreType::Int32) => "int",
+            // `time` has neither a sign nor more than a day.
+            (Database::SqlServer, StoreType::Int64 | StoreType::Duration) => "bigint",
+            (Database::SqlServer, StoreType::Float32) => "real",
+            (Database::SqlServer, StoreType::Float64) => "float",
+            (Database::SqlServer, StoreType::Text | StoreType::Json) => "nvarchar(max)",
+            (Database::SqlServer, StoreType::Blob) => "varbinary(max)",
+            (Database::SqlServer, StoreType::Date) => "date",
+            (Database::SqlServer, StoreType::Time) => "time",
+            (Database::SqlServer, StoreType::DateTime) => "datetime2",
+            (Database::SqlServer, StoreType::Instant) => "datetimeoffset",
+            (Database::SqlServer, StoreType::Uuid) => "uniqueidentifier",
+            (Database::SqlServer, StoreType::Decimal) => "decimal(18,2)",
             (Database::MySql, StoreType::Bool) => "tinyint(1)",
             (Database::MySql, StoreType::Int16) => "smallint",
             (Database::MySql, StoreType::Int32) => "int",
@@ -99,6 +134,8 @@ impl Database {
         match (self, store) {
             (Database::Postgres, StoreType::Bool) => "FALSE",
             (Database::Postgres, StoreType::Blob) => "''",
+            (Database::SqlServer, StoreType::Blob) => "0x",
+            (Database::SqlServer, StoreType::Duration) => "0",
             _ => zero,
         }
     }
@@ -111,6 +148,7 @@ impl Database {
             (ColumnDefault::Value(Value::Blob(bytes)), Database::Postgres) => format!("'\\x{}'", hex(bytes)),
             // A default in parentheses may be of any type, also a `longtext`.
             (ColumnDefault::Value(value), Database::MySql) => format!("({})", literal(value).replace('\\', "\\\\")),
+            (ColumnDefault::Value(value @ (Value::Text(_) | Value::Blob(_) | Value::Float(_))), Database::SqlServer) => server_literal(value),
             (ColumnDefault::Value(value), _) => literal(value),
         }
     }
@@ -118,6 +156,16 @@ impl Database {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+/// The same for a text, bytes or a floating-point number of SQL Server.
+fn server_literal(value: &Value) -> String {
+    match value {
+        Value::Float(number) => format!("{number:e}"),
+        Value::Text(text) => format!("N'{}'", text.replace('\'', "''")),
+        Value::Blob(bytes) => format!("0x{}", hex(bytes)),
+        other => literal(other),
+    }
 }
 
 /// The SQL of `value`.
@@ -273,7 +321,7 @@ impl TableSchema {
         let zero = |(position, zero): (usize, &Option<&'static str>)| zero.map(|zero| database.zero(E::COLUMN_STORES.get(position).copied().unwrap_or_default().0, zero));
         TableSchema {
             name: E::TABLE,
-            create: format!("CREATE TABLE IF NOT EXISTS {} ({})", database.quote(E::TABLE), parts.join(", ")),
+            create: format!("CREATE TABLE {}{} ({})", if database == Database::SqlServer { "" } else { "IF NOT EXISTS " }, database.quote(E::TABLE), parts.join(", ")),
             zeros: E::COLUMN_ZEROS.iter().enumerate().map(zero).collect(),
             column_count: E::COLUMNS.len(),
             defaults: layout.columns.iter().map(|column| column.default.clone()).collect(),
@@ -632,12 +680,12 @@ impl<'m> Step<'m> {
 
     /// Finds the record of the migration in the history. One that is applied has none before, and one that is taken back has it.
     pub(crate) fn find_record(&self, database: Database) -> SqlQuery {
-        self.query(format!("SELECT 1 FROM {} WHERE {} = {}", database.quote(HISTORY_TABLE), database.quote("id"), if database == Database::Postgres { "$1" } else { "?" }))
+        self.query(format!("SELECT 1 FROM {} WHERE {} = {}", database.quote(HISTORY_TABLE), database.quote("id"), database.first_parameter()))
     }
 
     /// Records the migration as applied, or forgets it.
     pub(crate) fn record(&self, database: Database) -> SqlQuery {
-        self.query(self.record_sql(database, if database == Database::Postgres { "$1" } else { "?" }))
+        self.query(self.record_sql(database, database.first_parameter()))
     }
 
     /// The same, with `id` for the id.

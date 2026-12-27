@@ -32,9 +32,27 @@ pub enum Group {
     Batch,
 }
 
-/// A connection of `sqlx` to a database that a context can use.
+/// A connection that a pool may lend.
 #[doc(hidden)]
-pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>> + 'static {
+pub trait Lent: Sized + Send + 'static {
+    /// One of a pool, which goes back there when it is dropped.
+    type Lease: DerefMut<Target = Self> + Send;
+
+    /// Closes the connection instead, when it is dropped.
+    fn close_on_drop(lease: &mut Self::Lease);
+}
+
+impl<C: Connection + 'static> Lent for C {
+    type Lease = PoolConnection<C::Database>;
+
+    fn close_on_drop(lease: &mut Self::Lease) {
+        lease.close_on_drop();
+    }
+}
+
+/// A connection to a database that a context can use.
+#[doc(hidden)]
+pub trait AsyncDriver: Lent + SharedDriver<Cell = Mutex<DriverCell<Self>>> {
     type Dialect: Dialect + Send + Sync + 'static;
 
     /// Whether a statement that was sent ends although its future is dropped, so that it must not run again. That
@@ -90,6 +108,11 @@ pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>>
     /// How long a statement may take or wait.
     fn timeout_sql(timeout: Duration) -> String;
 
+    /// Sets that.
+    fn set_timeout(&mut self, timeout: Duration) -> impl Future<Output = Result<(), QueryError>> + Send {
+        self.run(Self::timeout_sql(timeout).into())
+    }
+
     /// Whether `error` says that there is no savepoint to release.
     fn is_released(error: &QueryError) -> bool {
         let _ = error;
@@ -123,12 +146,12 @@ pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>>
 /// A connection of its own, or one borrowed from a pool and given back when the last
 /// clone of the [`SharedConnection`] is dropped.
 #[doc(hidden)]
-pub enum DriverCell<C: Connection> {
+pub enum DriverCell<C: Lent> {
     Owned(C),
-    Pooled(PoolConnection<C::Database>),
+    Pooled(C::Lease),
 }
 
-impl<C: Connection> Deref for DriverCell<C> {
+impl<C: Lent> Deref for DriverCell<C> {
     type Target = C;
 
     fn deref(&self) -> &C {
@@ -139,7 +162,7 @@ impl<C: Connection> Deref for DriverCell<C> {
     }
 }
 
-impl<C: Connection> DerefMut for DriverCell<C> {
+impl<C: Lent> DerefMut for DriverCell<C> {
     fn deref_mut(&mut self) -> &mut C {
         match self {
             DriverCell::Owned(connection) => connection,
@@ -148,12 +171,12 @@ impl<C: Connection> DerefMut for DriverCell<C> {
     }
 }
 
-impl<C: Connection> DriverCell<C> {
+impl<C: Lent> DriverCell<C> {
     /// Gives the connection up. A pooled one that may still be in a transaction must not go back to the pool, where
     /// the next user would write into that transaction.
     pub(crate) fn release(&mut self, dirty: bool) {
         if dirty && let DriverCell::Pooled(connection) = self {
-            connection.close_on_drop();
+            C::close_on_drop(connection);
         }
     }
 }
@@ -266,7 +289,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// db.source().set_command_timeout_async(Duration::from_secs(5)).await?;
     /// ```
     pub async fn set_command_timeout_async(&self, timeout: Duration) -> Result<(), QueryError> {
-        self.lock().await?.run(C::timeout_sql(timeout).into()).await
+        self.lock().await?.set_timeout(timeout).await
     }
 
     /// Takes a connection from `pool` and shares it, like a `DbContext` scoped to one
@@ -279,7 +302,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// ```
     pub async fn acquire<DB: sqlx::Database<Connection = C>>(pool: &Pool<DB>) -> Result<Self, QueryError>
     where
-        C: Connection<Database = DB>,
+        C: Connection<Database = DB> + Lent<Lease = PoolConnection<DB>>,
     {
         let connection = pool.acquire().await.map_err(QueryError::database)?;
         Ok(Self::from_cell(Mutex::new(DriverCell::Pooled(connection))))
@@ -554,7 +577,12 @@ impl<C: AsyncDriver> SharedConnection<C> {
         let running = self.interceptors().start(&query)?;
         let query = Running::command(&running, &query).clone();
         if returns && has_returning {
-            let rows = Running::end(running, connection.fetch_rows(query).await)?;
+            let mut rows = Running::end(running, connection.fetch_rows(query).await)?;
+            if C::dialect().returns_before_rows() {
+                // They come in any order, with their positions at the end.
+                rows.sort_by_key(|row| if let Some(Value::Int(position)) = row.last() { *position } else { i64::MAX });
+                rows.iter_mut().for_each(|row| drop(row.pop()));
+            }
             if rows.len() != count {
                 return Err(QueryError::database(format!("{count} rows were added and {} were returned", rows.len())));
             }
@@ -655,7 +683,7 @@ impl<C: AsyncDriver> AsyncDatabase for SharedConnection<C> {
 
 impl<DB: sqlx::Database> AsyncDatabase for Pool<DB>
 where
-    DB::Connection: AsyncDriver + Connection<Database = DB>,
+    DB::Connection: AsyncDriver + Connection<Database = DB> + Lent<Lease = PoolConnection<DB>>,
 {
     async fn delete_async(&self) -> Result<bool, QueryError> {
         // The transaction needs one connection, which is closed when this is cancelled.

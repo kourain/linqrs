@@ -24,7 +24,7 @@ Usage:
 `script` prints the SQL that leads from the migration FROM to TO, or of all. `update` goes forward or back to TARGET.
 `0` is before the first migration.
 
-`scaffold` writes the entities for the tables of a database, whose URL is `postgres://...`, `mysql://...` or the path of an
+`scaffold` writes the entities for the tables of a database, whose URL is `postgres://...`, `mysql://...`, `Server=...;Database=...` or the path of an
 SQLite file, and prints them without --output.
 
 Options of `migrations add`:
@@ -90,10 +90,12 @@ impl Scaffold {
             BlockingConnection::open_postgres(&self.url).and_then(|conn| conn.scaffold(&self.context, &tables))
         } else if self.url.starts_with("mysql://") {
             BlockingConnection::open_mysql(&self.url).and_then(|conn| conn.scaffold(&self.context, &tables))
+        } else if ["server=", "data source="].iter().any(|key| self.url.to_lowercase().starts_with(key)) {
+            BlockingConnection::open_sqlserver(&self.url).and_then(|conn| conn.scaffold(&self.context, &tables))
         } else {
             let path = self.url.strip_prefix("sqlite:").unwrap_or(&self.url).trim_start_matches("//");
             if !Path::new(path).is_file() {
-                return Err(format!("there is no database `{path}`: another one than SQLite begins with `postgres://` or `mysql://`"));
+                return Err(format!("there is no database `{path}`: another one than SQLite begins with `postgres://`, `mysql://` or `Server=`"));
             }
             SharedConnection::open(path).and_then(|conn| conn.scaffold(&self.context, &tables))
         };

@@ -48,6 +48,8 @@ pub struct Change {
     /// What an update sets in the JSON documents of some of these columns, instead of the whole document: paths, each with
     /// the document that belongs there.
     parts: Vec<(&'static str, Vec<(String, Value)>)>,
+    /// The column that the database numbers by itself, which an insert may have a key of the program for.
+    numbered: Option<&'static str>,
     /// The row version an update increases by one.
     increment: Option<&'static str>,
     /// The columns that find the row of an update or delete, with the values they must have:
@@ -199,6 +201,7 @@ impl Change {
             stores: (E::COLUMNS, E::COLUMN_STORES),
             columns,
             parts: Vec::new(),
+            numbered: E::GENERATED.first().map(|&position| E::COLUMNS[position]),
             increment: None,
             conditions: Vec::new(),
             returning,
@@ -315,6 +318,7 @@ impl Change {
             stores: (E::COLUMNS, E::COLUMN_STORES),
             columns,
             parts: Vec::new(),
+            numbered: None,
             increment: row_version,
             conditions: conditions::<E>(&known.values),
             returning: Returning::new::<E>(row_version, computed::<E>()),
@@ -375,6 +379,7 @@ impl Change {
             stores: (E::COLUMNS, E::COLUMN_STORES),
             columns: Vec::new(),
             parts: Vec::new(),
+            numbered: None,
             increment: None,
             conditions: conditions::<E>(original),
             returning: None,
@@ -720,16 +725,26 @@ impl Change {
     pub fn to_sql<D: Dialect + ?Sized>(&self, dialect: &D) -> SqlQuery {
         let table = dialect.quote_identifier(self.table);
         let mut params = Vec::new();
+        let returned: Vec<String> = self.returning.iter().filter(|_| self.returns() && dialect.supports_returning()).flat_map(Returning::columns).map(|column| dialect.quote_identifier(column)).collect();
+        let output = if returned.is_empty() || !dialect.returns_before_rows() {
+            String::new()
+        } else {
+            format!(" OUTPUT {}", returned.iter().map(|column| format!("INSERTED.{column}")).collect::<Vec<_>>().join(", "))
+        };
         let mut bind = |name: &str, value: &Value| {
+            if *value == Value::Null && !dialect.binds_null() {
+                return "NULL".to_owned();
+            }
             params.push(dialect.parameter(value.clone(), self.store_of(name)));
             dialect.placeholder(params.len())
         };
         let mut sql = match self.kind {
-            Kind::Insert if self.columns.is_empty() => format!("INSERT INTO {table} {}", dialect.default_values()),
+            Kind::Insert if self.columns.is_empty() => format!("INSERT INTO {table}{output} {}", dialect.default_values()),
             Kind::Insert => {
                 let names: Vec<String> = self.columns.iter().map(|(name, _)| dialect.quote_identifier(name)).collect();
                 let values: Vec<String> = self.columns.iter().map(|(name, value)| bind(name, value)).collect();
-                format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), values.join(", "))
+                let insert = format!("INSERT INTO {table} ({}){output} VALUES ({})", names.join(", "), values.join(", "));
+                if self.chooses_key() { dialect.with_chosen_key(&table, insert) } else { insert }
             }
             Kind::Update => {
                 let mut value_of = |name: &'static str, value: &Value| {
@@ -750,19 +765,16 @@ impl Change {
                     set.push(format!("{column} = {column} + 1"));
                 }
                 let conditions = self.render_conditions(dialect, &mut bind);
-                format!("UPDATE {table} SET {} WHERE {conditions}", set.join(", "))
+                format!("UPDATE {table} SET {}{output} WHERE {conditions}", set.join(", "))
             }
             Kind::Delete => {
                 let conditions = self.render_conditions(dialect, &mut bind);
                 format!("DELETE FROM {table} WHERE {conditions}")
             }
         };
-        if let Some(returning) = self.returning.as_ref().filter(|_| self.returns())
-            && dialect.supports_returning()
-        {
-            let columns: Vec<String> = returning.columns().map(|column| dialect.quote_identifier(column)).collect();
+        if !returned.is_empty() && output.is_empty() {
             sql.push_str(" RETURNING ");
-            sql.push_str(&columns.join(", "));
+            sql.push_str(&returned.join(", "));
         }
         SqlQuery { sql, params }
     }
@@ -795,6 +807,9 @@ impl Change {
     /// One `INSERT` of the rows of several changes that [go together](Self::goes_with).
     #[cfg(feature = "_async")]
     pub(crate) fn insert_all<D: Dialect + ?Sized>(changes: &[&Change], dialect: &D) -> SqlQuery {
+        if dialect.returns_before_rows() {
+            return Self::merge_all(changes, dialect);
+        }
         let mut query = changes[0].to_sql(dialect);
         let (start, returning) = query.sql.split_at(query.sql.rfind(" RETURNING ").filter(|_| dialect.supports_returning() && changes[0].returns()).unwrap_or(query.sql.len()));
         let mut sql = start.to_owned();
@@ -812,6 +827,56 @@ impl Change {
         sql += returning;
         query.sql = sql;
         query
+    }
+
+    /// The same for SQL Server, as Entity Framework writes it: `OUTPUT` returns the rows in any order, so that each has its
+    /// position at its end, and only a `MERGE` knows that.
+    #[cfg(feature = "_async")]
+    fn merge_all<D: Dialect + ?Sized>(changes: &[&Change], dialect: &D) -> SqlQuery {
+        let first = changes[0];
+        let mut params = Vec::new();
+        let names: Vec<String> = first.columns.iter().map(|(name, _)| dialect.quote_identifier(name)).collect();
+        let position = dialect.quote_identifier("_position");
+        let returns = first.returns();
+        let rows: Vec<String> = changes
+            .iter()
+            .enumerate()
+            .map(|(row, change)| {
+                let mut values: Vec<String> = change
+                    .columns
+                    .iter()
+                    .map(|(name, value)| match (value, change.store_of(name)) {
+                        // A column of the rows needs a type that becomes that of the table.
+                        (Value::Null, StoreType::Blob) => "CAST(NULL AS VARBINARY(MAX))".to_owned(),
+                        (Value::Null, _) => "CAST(NULL AS NVARCHAR(MAX))".to_owned(),
+                        (value, store) => {
+                            params.push(dialect.parameter(value.clone(), store));
+                            dialect.placeholder(params.len())
+                        }
+                    })
+                    .collect();
+                values.extend(returns.then(|| row.to_string()));
+                format!("({})", values.join(", "))
+            })
+            .collect();
+        let (table, columns, rows) = (dialect.quote_identifier(first.table), names.join(", "), rows.join(", "));
+        let sql = if returns {
+            let values: Vec<String> = names.iter().map(|name| format!("i.{name}")).collect();
+            let returned: Vec<String> = first.returning.iter().flat_map(Returning::columns).map(|column| format!("INSERTED.{}", dialect.quote_identifier(column))).collect();
+            format!(
+                "MERGE INTO {table} USING (VALUES {rows}) AS i ({columns}, {position}) ON 1 = 0 WHEN NOT MATCHED THEN INSERT ({columns}) VALUES ({}) OUTPUT {}, i.{position};",
+                values.join(", "),
+                returned.join(", ")
+            )
+        } else {
+            format!("INSERT INTO {table} ({columns}) VALUES {rows}")
+        };
+        SqlQuery { sql: if first.chooses_key() { dialect.with_chosen_key(&table, sql) } else { sql }, params }
+    }
+
+    /// Whether an insert writes a key into the column that the database numbers by itself.
+    fn chooses_key(&self) -> bool {
+        self.numbered.is_some_and(|numbered| self.columns.iter().any(|(name, _)| *name == numbered))
     }
 
     /// What the column `name` holds.

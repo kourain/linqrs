@@ -1,7 +1,7 @@
 mod query_common;
 
 use linqrs::query;
-use linqrs::query::{DbEnum, Entity, MySql, Postgres, Sqlite, Value};
+use linqrs::query::{DbEnum, Entity, MySql, Postgres, SqlServer, Sqlite, Value};
 use query_common::{OrderLine, User};
 
 #[test]
@@ -199,4 +199,28 @@ fn closures_outside_query_methods_are_left_alone() {
     let names = ["a", "b"];
     let sql = query!(User::query().where_(|u| u.age > names.iter().map(|name| name.len() as i32).sum::<i32>())).to_sql(&Postgres);
     assert_eq!(sql.params, [Value::Int(2)]);
+}
+
+/// SQL Server has no truth values: a condition is a `CASE` where a value is needed, and a value is compared with 1 where a
+/// condition is.
+#[test]
+fn conditions_and_pages_of_sql_server() {
+    let sql = |query: linqrs::query::SqlQuery| query.sql;
+    let flag = true;
+    for (query, expected) in [
+        (query!(User::query().where_(|u| u.age > 30 && u.email.is_some()).order_by(|u| u.id).select(|u| u.name)).to_sql(&SqlServer), "SELECT [name] FROM [users] WHERE [age] > @P1 AND [email] IS NOT NULL ORDER BY [id]"),
+        (query!(User::query().select(|u| (u.id, u.age > 30))).to_sql(&SqlServer), "SELECT [id], CAST(CASE WHEN [age] > @P1 THEN 1 ELSE 0 END AS BIT) FROM [users]"),
+        (query!(User::query().where_(|u| flag && !(u.age > 30)).select(|u| u.id)).to_sql(&SqlServer), "SELECT [id] FROM [users] WHERE 1 = 1 AND NOT [age] > @P1"),
+        (query!(User::query().where_(|u| (u.age > 30) == (u.id > 5)).select(|u| u.id)).to_sql(&SqlServer), "SELECT [id] FROM [users] WHERE CAST(CASE WHEN [age] > @P1 THEN 1 ELSE 0 END AS BIT) = CAST(CASE WHEN [id] > @P2 THEN 1 ELSE 0 END AS BIT)"),
+        (query!(User::query().select(|u| u.id).take(3)).to_sql(&SqlServer), "SELECT TOP(3) [id] FROM [users]"),
+        (query!(User::query().order_by(|u| u.age).skip(2).take(3).select(|u| u.id)).to_sql(&SqlServer), "SELECT [id] FROM [users] ORDER BY [age] OFFSET 2 ROWS FETCH NEXT 3 ROWS ONLY"),
+        (query!(User::query().skip(2).select(|u| u.id)).to_sql(&SqlServer), "SELECT [id] FROM [users] ORDER BY (SELECT 1) OFFSET 2 ROWS"),
+        (query!(User::query().where_(|u| u.name.contains("50%[a]")).select(|u| u.id)).to_sql(&SqlServer), r"SELECT [id] FROM [users] WHERE [name] LIKE @P1 ESCAPE '\'"),
+        (query!(User::query().order_by(|u| u.age).take(5).where_(|u| u.id > 1).select(|u| u.id)).to_sql(&SqlServer), "SELECT [id] FROM (SELECT TOP(5) [id], [name], [age], [email] FROM [users] ORDER BY [age]) AS [t0] WHERE [id] > @P1 ORDER BY [age]"),
+    ] {
+        assert_eq!(sql(query), expected);
+    }
+    let query = query!(User::query().where_(|u| u.name.contains("50%[a]"))).to_sql(&SqlServer);
+    assert_eq!(query.params, [Value::Text(r"%50\%\[a]%".into())]);
+    assert_eq!(sql(User::query().any().to_sql(&SqlServer)), "SELECT CAST(CASE WHEN EXISTS (SELECT [id], [name], [age], [email] FROM [users]) THEN 1 ELSE 0 END AS BIT)");
 }

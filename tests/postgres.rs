@@ -31,6 +31,10 @@ fn block(name: &str) -> Option<BlockingConnection<Conn>> {
     Some(conn)
 }
 
+async fn acquire(pool: &PgPool) -> Shared {
+    SharedConnection::acquire(pool).await.unwrap()
+}
+
 include!("server_common/suite.rs");
 
 /// Types that only PostgreSQL has, given with `sql_type`.

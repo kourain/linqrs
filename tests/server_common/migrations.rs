@@ -121,28 +121,6 @@ model! {
     pub struct Blog { #[entity(key)] title: String, id: String, url: Option<String>, #[entity(foreign_key = Author, on_delete = Restrict)] owner_id: Option<i64> }
 }
 
-// Defaults, computed columns and checks.
-model! {
-    fifth { author: Author, blog: Blog, post: Post, }
-    #[entity(table = "authors", check("CK_name", "length(name) > 1"))]
-    pub struct Author { id: i64, name: String }
-    #[entity(table = "blogs")]
-    pub struct Blog { id: i64, title: String, #[entity(default = "none")] url: String, #[entity(default = 5)] stars: i32, #[entity(default_sql = "abs(-2)")] rating: f64, #[entity(computed = "title || '!'")] loud: String }
-    #[entity(table = "posts")]
-    pub struct Post { id: i64, #[entity(default = "empty")] body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, #[entity(computed = "length(body)", stored)] size: Option<i64> }
-}
-
-// The same with other ones.
-model! {
-    sixth { author: Author, blog: Blog, post: Post, }
-    #[entity(table = "authors", check("CK_name", "length(name) > 0"))]
-    pub struct Author { id: i64, name: String }
-    #[entity(table = "blogs", check("CK_stars", "stars < 100"))]
-    pub struct Blog { id: i64, title: String, url: Option<String>, #[entity(default = 6)] stars: i32, rating: f64, #[entity(computed = "title || '?'")] loud: String }
-    #[entity(table = "posts")]
-    pub struct Post { id: i64, body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, size: Option<i64>, #[entity(computed = "blog_id * 2")] sum: i64 }
-}
-
 /// Adds the migration to the model `C`, with the values and the consent that it asks for.
 fn add_all<C: DbContext>(folder: &Folder) {
     let mut migration = NewMigration::new(format!("change_{}", folder.migrations().len())).allow_data_loss();
@@ -174,7 +152,7 @@ const TABLES: [&str; 4] = ["authors", "blogs", "posts", "tags"];
 async fn columns(conn: &Shared) -> Vec<(String, Vec<String>)> {
     let mut found = Vec::new();
     for table in TABLES {
-        found.push((table.to_owned(), texts(conn, format!("SELECT column_name FROM information_schema.columns WHERE table_schema = {SCHEMA} AND table_name = '{table}' AND generation_expression IN ('') IS NOT FALSE ORDER BY column_name")).await));
+        found.push((table.to_owned(), texts(conn, COLUMNS.replace("{table}", table)).await));
     }
     found
 }
@@ -218,7 +196,7 @@ async fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(so
             };
             if !columns.is_empty() {
                 let values: Vec<String> = columns.iter().map(value).collect();
-                source.execute_sql_async(RawSql::trusted(format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(", "), values.join(", ")))).await.unwrap_or_else(|error| panic!("{name}: {error}"));
+                source.execute_sql_async(RawSql::trusted(INSERT.replace("{table}", table).replace("{columns}", &columns.join(", ")).replace("{values}", &values.join(", ")))).await.unwrap_or_else(|error| panic!("{name}: {error}"));
             }
         }
     }

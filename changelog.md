@@ -80,6 +80,8 @@
 - Query closures go into JSON documents, like the properties of a complex type with `ToJson()`: `#[derive(JsonType)]` on the struct lets them use `p.details.author.name`, `p.tags[0]` and `p.details.items.where_(|i| i.price > 9.5).any()`, and `execute_update` sets one value in a document with `p.details.views.set(5)`. `JsonFunction` gains `Element` and `Set`, `Source` gains `Elements`, and `Dialect` gains `json_elements` and `hint_for_elements`.
 - `functions::json_value` finds a `Uuid` on SQLite, whatever the case of its letters is in the document, and reads `null` as `None` on PostgreSQL also when the type is a `Json<T>`.
 - `update` writes only the values of a JSON document that have changed, so that another writer may change others at the same time, like Entity Framework. `Dialect` gains `json_with_parts`, without which the document is written as a whole.
+- The `db-sqlserver` feature runs queries, saves, transactions, migrations and `dbcontext scaffold` on SQL Server with `tiberius`, with the column types of Entity Framework: `SharedConnection::connect_sqlserver` with a connection string of ADO.NET, also for LocalDB, `BlockingConnection::open_sqlserver` and a `SqlServerPool`. `Database` gains `SqlServer`, and so does the translator.
+- `Dialect` gains what SQL Server needs, each with a default that changes nothing for others: `has_booleans`, `has_strict_subqueries`, `compares_tuples`, `binds_null`, `returns_before_rows`, `with_chosen_key`, `top`, `length`, `position`, `contains`, `like_pattern`, `remainder` and `typed_value`.
 
 ## 0.1.0
 

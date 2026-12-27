@@ -1,6 +1,6 @@
 //! Dates, times and durations in the texts of a `Value`, those of Entity Framework on SQLite, as microseconds.
 
-#![cfg_attr(not(any(feature = "db-postgres", feature = "db-mysql")), allow(dead_code))]
+#![cfg_attr(not(any(feature = "db-postgres", feature = "db-mysql", feature = "db-sqlserver")), allow(dead_code))]
 
 pub(crate) const SECOND: i64 = 1_000_000;
 pub(crate) const DAY: i64 = 86_400 * SECOND;
@@ -87,6 +87,7 @@ pub(crate) fn date_time_text(microseconds: i64) -> String {
     format!("{} {}", date_text(microseconds.div_euclid(DAY)), time_text(microseconds.rem_euclid(DAY)))
 }
 
+#[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
 pub(crate) fn interval_text(microseconds: i64) -> String {
     let (sign, length) = (if microseconds < 0 { "-" } else { "" }, microseconds.abs());
     let days = if length >= DAY { format!("{}.", length / DAY) } else { String::new() };

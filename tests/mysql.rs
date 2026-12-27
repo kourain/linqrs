@@ -36,6 +36,10 @@ fn block(name: &str) -> Option<BlockingConnection<Conn>> {
     Some(BlockingConnection::open_mysql(&database).unwrap())
 }
 
+async fn acquire(pool: &MySqlPool) -> Shared {
+    SharedConnection::acquire(pool).await.unwrap()
+}
+
 include!("server_common/suite.rs");
 
 /// What only MySQL has: types, a database without case, and limits.

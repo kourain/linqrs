@@ -156,7 +156,7 @@ struct Post {
     likes: i32,
     #[entity(foreign_key = Blog)]
     blog_id: i64,
-    #[entity(foreign_key = Author, on_delete = SetNull)]
+    #[entity(foreign_key = Author)]
     author_id: Option<i64>,
     author: Option<Author>,
     is_deleted: bool,
@@ -752,7 +752,7 @@ async fn a_pool_reads_and_a_request_writes() {
     let reads = Db::new(pool.clone(), false);
     assert_eq!(query!(reads.post.where_(|p| p.likes > 1)).count_async().await.unwrap(), 3);
     assert!(!reads.ensure_created_async().await.unwrap());
-    let request = Db::new(SharedConnection::acquire(&pool).await.unwrap(), false);
+    let request = Db::new(acquire(&pool).await, false);
     let transaction = request.begin_transaction_async().await.unwrap();
     request.author.add(&author("Eve"));
     request.save_changes_async().await.unwrap();
@@ -920,12 +920,26 @@ async fn durations_are_the_same_wherever_they_come_from() {
 }
 
 /// Decimals are exact, where a floating-point number would not be.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "exact")]
+struct Exact {
+    id: i64,
+    #[entity(sql_type = "decimal(38,10)")]
+    price: Decimal,
+}
+
+#[derive(DbContext)]
+struct Exacts<S: DataSource> {
+    every: Table<Exact, S>,
+}
+
 #[tokio::test]
 async fn decimals_are_exact() {
-    let db = open!("decimals");
+    let db = Exacts::new(open!("decimals").source().clone());
+    db.ensure_created_async().await.unwrap();
     let prices: Vec<Decimal> = ["0.1", "0.2", "0.3", "1234567890123456.789", "1234567890123456.788", "-0.0000001"].map(|text| text.parse().unwrap()).into();
     for price in &prices {
-        db.every.add(&Every { price: *price, ..every(1) });
+        db.every.add(&Exact { id: 0, price: *price });
     }
     db.save_changes_async().await.unwrap();
     for price in &prices {

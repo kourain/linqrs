@@ -235,7 +235,9 @@ pub(super) fn between<'m>(migrations: &'m [Migration], from: Option<&str>, to: O
 
 /// The SQL that takes the `steps` and records them, each in a transaction.
 pub(super) fn script(steps: &[Step<'_>], database: Database) -> String {
-    let mut script = format!("{};\n", database.create_history());
+    // The tools of SQL Server send what is before each `GO`, and read it at once.
+    let go = if database == Database::SqlServer { "GO\n" } else { "" };
+    let mut script = format!("{};\n{go}", database.create_history());
     for step in steps {
         let off = database == Database::Sqlite && step.turns_foreign_keys_off();
         let id = format!("'{}'", step.migration.id().replace('\'', "''"));
@@ -243,9 +245,15 @@ pub(super) fn script(steps: &[Step<'_>], database: Database) -> String {
         let sql = step.sql().trim_end();
         // The last statement needs no semicolon in a file of its own, and may have a comment after it.
         let end = if pieces(sql).last().is_none_or(|piece| piece.token == Token::Symbol(';')) { "" } else { "\n;" };
-        let begin = if database == Database::MySql { "START TRANSACTION" } else { "BEGIN" };
+        let begin = match database {
+            Database::MySql => "START TRANSACTION",
+            Database::SqlServer => "BEGIN TRANSACTION",
+            _ => "BEGIN",
+        };
+        // `GO` ends a statement, and is no part of the next one.
+        let end = if database == Database::SqlServer { "\nGO" } else { end };
         let (before, after) = if off { ("PRAGMA foreign_keys = OFF;\n", "PRAGMA foreign_keys = ON;\n") } else { ("", "") };
-        script += &format!("\n-- {}{}\n{before}{begin};\n{sql}{end}\n{record}\nCOMMIT;\n{after}", if step.is_back { "Takes back " } else { "" }, step.migration.id());
+        script += &format!("\n-- {}{}\n{before}{begin};\n{go}{sql}{end}\n{record}\n{go}COMMIT;\n{go}{after}", if step.is_back { "Takes back " } else { "" }, step.migration.id());
     }
     script
 }

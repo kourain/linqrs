@@ -1,6 +1,6 @@
 //! Entities written from a database. Each file in `scaffolded` is what `scaffold` returns for the tables below, compiled with
 //! this test. Run it with `LINQRS_WRITE_SCAFFOLD=1` to write them anew.
-#![cfg(all(feature = "dbctx", feature = "json", feature = "time", feature = "uuid", feature = "rust_decimal", any(all(feature = "db-sqlite", feature = "db-sqlite-async"), feature = "db-postgres", feature = "db-mysql")))]
+#![cfg(all(feature = "dbctx", feature = "json", feature = "time", feature = "uuid", feature = "rust_decimal", any(all(feature = "db-sqlite", feature = "db-sqlite-async"), feature = "db-postgres", feature = "db-mysql", feature = "db-sqlserver")))]
 
 use linqrs::query::{Migration, RawSql, SharedConnection};
 
@@ -123,6 +123,57 @@ mod postgres {
         let program = conn.scaffold_async("ShopDb", &[]).await.unwrap();
         compare("postgres", &program);
         // An entity has no `gin` index, no default for a date that is no `Option`, and no `serial`.
+        let program: Vec<&str> = program.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+        if std::env::var_os("LINQRS_WRITE_SCAFFOLD").is_none() {
+            let db = generated::ShopDb::new(conn.clone());
+            db.ensure_deleted_async().await.unwrap();
+            db.ensure_created_async().await.unwrap();
+            db.migrate_async(&[Migration::new("1_view", "CREATE VIEW order_counts AS SELECT customer_id, count(*) AS orders FROM orders GROUP BY customer_id")]).await.unwrap();
+            assert_eq!(conn.scaffold_async("ShopDb", &[]).await.unwrap().lines().collect::<Vec<_>>(), program);
+        }
+    }
+}
+
+#[cfg(feature = "db-sqlserver")]
+mod sqlserver {
+    use super::*;
+    use linqrs::query::DbContext;
+
+    #[allow(dead_code)]
+    #[path = "../scaffolded/sqlserver.rs"]
+    mod generated;
+
+    const TABLES: &str = r#"
+        CREATE TABLE [Customers] ([Id] bigint IDENTITY CONSTRAINT [PK_Customers] PRIMARY KEY, [FullName] nvarchar(100) NOT NULL, [Code] nvarchar(450) NULL, [CreatedAt] datetime2 NOT NULL DEFAULT (getutcdate()), [IsActive] bit NOT NULL DEFAULT 1, [Mood] nchar(10) NOT NULL DEFAULT N'good', [Version] rowversion);
+        CREATE UNIQUE INDEX [IX_Customers_FullName] ON [Customers] ([FullName]);
+        CREATE UNIQUE INDEX [IX_Customers_Code] ON [Customers] ([Code]) WHERE [Code] IS NOT NULL;
+        CREATE TABLE [products] ([id] int IDENTITY CONSTRAINT [PK_products] PRIMARY KEY, [name] nvarchar(max) NOT NULL DEFAULT N'it''s', [price] decimal(18,2) NOT NULL DEFAULT 1.5, [cost] money, [weight] real, [size] float NOT NULL DEFAULT 2.5, [small] smallint NOT NULL, [byte] tinyint NOT NULL,
+            [guid] uniqueidentifier NOT NULL DEFAULT (newid()), [data] varbinary(max), [day] date, [clock] time NOT NULL, [seen] datetimeoffset(3), [old] datetime, [doubled] AS ([price] * 2) PERSISTED, [loud] AS ([name] + N'!'), CONSTRAINT [CK_price] CHECK ([price] >= 0));
+        CREATE INDEX [by_price] ON [products] ([price] DESC, [small]) WHERE [small] > 1;
+        CREATE INDEX [with_more] ON [products] ([small]) INCLUDE ([name]);
+        CREATE TABLE [orders] ([id] int IDENTITY CONSTRAINT [PK_orders] PRIMARY KEY, [customer_id] bigint NOT NULL CONSTRAINT [FK_orders_Customers_customer_id] REFERENCES [Customers] ([Id]) ON DELETE CASCADE, [product_id] int CONSTRAINT [FK_orders_products_product_id] REFERENCES [products] ON DELETE SET NULL, [type] nvarchar(450), [number] int NOT NULL DEFAULT 7);
+        CREATE INDEX [IX_orders_customer_id] ON [orders] ([customer_id]);
+        CREATE INDEX [IX_orders_product_id] ON [orders] ([product_id]);
+        CREATE INDEX [IX_orders_type] ON [orders] ([type]);
+        CREATE TABLE [reviews] ([id] bigint IDENTITY CONSTRAINT [PK_reviews] PRIMARY KEY, [customer_full_name] nvarchar(100) NOT NULL CONSTRAINT [FK_reviews_Customers_customer_full_name] REFERENCES [Customers] ([FullName]) ON DELETE CASCADE);
+        CREATE INDEX [IX_reviews_customer_full_name] ON [reviews] ([customer_full_name]);
+        CREATE TABLE [order_notes] ([order_id] int NOT NULL CONSTRAINT [to_order] REFERENCES [orders], [line] int NOT NULL, [note] nvarchar(max), CONSTRAINT [PK_order_notes] PRIMARY KEY ([order_id], [line]));
+GO
+        CREATE VIEW [order_counts] AS SELECT [customer_id], count(*) AS [orders] FROM [orders] GROUP BY [customer_id];
+    "#;
+
+    #[tokio::test]
+    async fn entities_of_sqlserver() {
+        let Ok(url) = std::env::var("LINQRS_SQLSERVER_URL") else {
+            return;
+        };
+        let server = SharedConnection::connect_sqlserver(&url).await.unwrap();
+        server.execute_sql_async(RawSql::trusted("IF DB_ID(N'linqrs_scaffold') IS NULL CREATE DATABASE linqrs_scaffold")).await.unwrap();
+        let conn = SharedConnection::connect_sqlserver(&format!("{};Database=linqrs_scaffold", url.trim_end_matches(';'))).await.unwrap();
+        generated::ShopDb::new(conn.clone()).ensure_deleted_async().await.unwrap();
+        conn.execute_sql_async(RawSql::trusted(TABLES)).await.unwrap();
+        let program = conn.scaffold_async("ShopDb", &[]).await.unwrap();
+        compare("sqlserver", &program);
         let program: Vec<&str> = program.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
         if std::env::var_os("LINQRS_WRITE_SCAFFOLD").is_none() {
             let db = generated::ShopDb::new(conn.clone());

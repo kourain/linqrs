@@ -48,13 +48,14 @@ Operators that throw in .NET return a value instead. `first`, `element_at` and `
 
 | Feature | Provides |
 | --- | --- |
-| `sql` | The built-in translator: `to_sql` with `Postgres`, `Sqlite` or `MySql` returns SQL text and its parameters. |
+| `sql` | The built-in translator: `to_sql` with `Postgres`, `Sqlite`, `MySql` or `SqlServer` returns SQL text and its parameters. |
 | `sea-query` | `translate(&SeaQuery)` returns a `sea_query::SelectStatement` for SeaORM, `sea-query-binder` or any sea-query backend. |
 | `query` | `Queryable`, `#[derive(Entity)]`, `#[derive(DbEnum)]`, `query!`, `expr!` and `sql!`, without a translator. Every other feature includes it. |
 | `db-sqlite` | Runs queries on SQLite with `rusqlite`: `to_list_on(&connection)` and `execute_on(&connection)`. Includes `sql`. |
 | `db-sqlite-async` | Runs queries on SQLite with `sqlx` and Tokio: `to_list_on_async(&pool)` and `execute_on_async(&pool)`. Includes `sql`. |
 | `db-postgres` | Runs queries on [PostgreSQL](#postgresql) with `sqlx` and Tokio, and with `dbctx` also in blocking programs. Includes `sql`. |
 | `db-mysql` | Runs queries on [MySQL](#mysql) with `sqlx` and Tokio, and with `dbctx` also in blocking programs. Includes `sql`. |
+| `db-sqlserver` | Runs queries on [SQL Server](#sql-server) with `tiberius` and Tokio, and with `dbctx` also in blocking programs. Includes `sql`. |
 | `dbctx` | Binds a query to a connection or pool, like `DbSet<T>`: `Table<E, S>`, `to_list()`, `first_async()`. Combine it with a feature whose name starts with `db-`. |
 | `time` | Date and time columns of the crate `time`: `PlainDateTime`, `UtcDateTime`, `OffsetDateTime`, `Date`, `Time`. |
 | `uuid` | GUID columns: `Uuid`. |
@@ -288,7 +289,7 @@ let blogs = query!(db.blog
 
 ## Running queries
 
-With `db-sqlite` or `db-sqlite-async`, a query runs on SQLite and returns Rust values. With `db-postgres`, it runs on [PostgreSQL](#postgresql), and with `db-mysql` on [MySQL](#mysql): the examples use SQLite, and only the connection differs. There are two ways to give it the database: bind it to a source once, like a `DbContext`, or pass a connection each time it runs.
+With `db-sqlite` or `db-sqlite-async`, a query runs on SQLite and returns Rust values. With `db-postgres`, it runs on [PostgreSQL](#postgresql), with `db-mysql` on [MySQL](#mysql), and with `db-sqlserver` on [SQL Server](#sql-server): the examples use SQLite, and only the connection differs. There are two ways to give it the database: bind it to a source once, like a `DbContext`, or pass a connection each time it runs.
 
 ### Tables bound to a database (`dbctx`)
 
@@ -974,7 +975,7 @@ What the entities do not tell, `migrations add` asks for, and writes nothing unt
 - An entity with `#[entity(view = "writer_pages")]` instead of `table` reads a view, like `ToView("...")` with `HasNoKey()`: `ensure_created` and `migrations add` do not create it, so a migration of your own does. It needs no key, and may have navigations.
 - A table that only your own SQL knows would be dropped as one that has lost its entity. Name it on the context: `#[db_context(exclude_from_migrations("audit"))]`.
 
-For [PostgreSQL](#postgresql) and [MySQL](#mysql), the same commands write their SQL, and need no server. The connection of the context, a `SharedConnection`, `BlockingConnection` or pool, tells for which database. What differs:
+For [PostgreSQL](#postgresql), [MySQL](#mysql) and [SQL Server](#sql-server), the same commands write their SQL, and need no server. The connection of the context, a `SharedConnection`, `BlockingConnection` or pool, tells for which database. What differs:
 
 - Each file ends with comments that say what it changes, and all of them together are what the next `migrations add` compares with the entities, as Entity Framework does with its model snapshot. Keep these lines. Two branches that change different things have no conflict.
 
@@ -1102,6 +1103,7 @@ added.assign_key(&mut product);             // the id, stars: 3, created_at and 
 
 ```sh
 cargo linqrs dbcontext scaffold postgres://localhost/shop --context ShopDb --output src/model.rs
+cargo linqrs dbcontext scaffold "Server=(localdb)\mssqllocaldb;Database=shop;Trusted_Connection=True"
 cargo linqrs dbcontext scaffold app.db --table users --table orders
 ```
 
@@ -1124,7 +1126,7 @@ pub struct Order {
 - It writes keys, foreign keys with their navigations, indexes, defaults, computed columns, checks and views. What an entity cannot say, such as an index on an expression or a foreign key to another column than the key, is left out with a comment.
 - A navigation is left out where two foreign keys lead to the same table, or where a struct would contain itself.
 - A column with a type that no field has by itself gets `sql_type`. SQLite does not tell a `bool` or a date from a number or a text, unless the column was declared as `BOOLEAN` or `DATETIME`, so change these types by hand.
-- The next `migrations add` for PostgreSQL or MySQL would create all of these tables, as it does in Entity Framework. Add a first migration, empty its SQL and keep its comments, and they are taken for there. On SQLite, the SQL counts and not a comment: keep it, and record the migration in that database with `migrations script`, of which you run only the two statements about `__linqrs_migrations`.
+- The next `migrations add` for PostgreSQL, MySQL or SQL Server would create all of these tables, as it does in Entity Framework. Add a first migration, empty its SQL and keep its comments, and they are taken for there. On SQLite, the SQL counts and not a comment: keep it, and record the migration in that database with `migrations script`, of which you run only the two statements about `__linqrs_migrations`.
 - The types need the features `time`, `uuid`, `rust_decimal` and `json`, and `serde_json` in your `Cargo.toml` for a JSON column.
 
 ### New rows that refer to each other
@@ -1236,7 +1238,7 @@ let count: usize = User::query().count().execute_on_async(&mut *transaction).awa
 | A transaction | `&rusqlite::Transaction` | `&mut *transaction` |
 | A pool | | `&sqlx::SqlitePool` |
 
-With `db-postgres`, `&mut sqlx::PgConnection`, `&mut *transaction` and `&sqlx::PgPool` take their place, and with `db-mysql`, `&mut sqlx::MySqlConnection`, `&mut *transaction` and `&sqlx::MySqlPool`.
+With `db-postgres`, `&mut sqlx::PgConnection`, `&mut *transaction` and `&sqlx::PgPool` take their place, with `db-mysql`, `&mut sqlx::MySqlConnection`, `&mut *transaction` and `&sqlx::MySqlPool`, and with `db-sqlserver`, `&mut SqlServerConnection` and `&SqlServerPool`.
 
 ### PostgreSQL
 
@@ -1325,9 +1327,55 @@ What differs from SQLite:
 - `NULL` sorts first, as on SQLite. An index with a `filter` is an error, since MySQL has none.
 - `CompiledQuery::on(&MySql, ...)` translates for it, and [`cargo linqrs`](#generating-migrations) writes its migrations.
 
+### SQL Server
+
+The feature `db-sqlserver` does the same for SQL Server, as the provider `Microsoft.EntityFrameworkCore.SqlServer` does for Entity Framework. The driver is `tiberius`, since `sqlx` has none, and the connection string is that of ADO.NET:
+
+```rust
+use linqrs::query::{BlockingConnection, SharedConnection, SqlServerPool};
+
+// Async, like `UseSqlServer(...)`
+let db = AppDb::new(SharedConnection::connect_sqlserver("Server=localhost,1433;Database=shop;User Id=app;Password=secret;TrustServerCertificate=True").await?);
+// Blocking, on LocalDB
+let db = AppDb::new(BlockingConnection::open_sqlserver(r"Server=(localdb)\mssqllocaldb;Database=shop;Trusted_Connection=True")?);
+// A connection of a pool for each request
+let pool = SqlServerPool::new("Server=localhost;Database=shop;User Id=app;Password=secret");
+let db = AppDb::new(SharedConnection::acquire_sqlserver(&pool).await?);
+```
+
+| Rust | SQL Server |
+| --- | --- |
+| `bool` | `bit` |
+| `i8`, `u8`, `i16`; `u16`, `i32`; `u32`, `i64`, `u64` | `smallint`; `int`; `bigint` |
+| `f32`, `f64`, `Decimal` | `real`, `float`, `decimal(18,2)` |
+| `String`, `Vec<u8>` | `nvarchar(max)`, `varbinary(max)`; in a key, foreign key or index `nvarchar(450)`, `varbinary(900)` |
+| `Uuid` | `uniqueidentifier` |
+| `Date`, `Time`, `PlainDateTime` | `date`, `time`, `datetime2` |
+| `UtcDateTime`, `OffsetDateTime` | `datetimeoffset`, which keeps the offset |
+| `Duration` | `bigint`, in microseconds |
+| An enum, `#[db_enum(text)]`, `BitFlags` | `int`, `nvarchar(max)`, the type of its number |
+| `Json<T>` | `nvarchar(max)` |
+| A key that the database generates | `bigint IDENTITY` |
+
+What differs from SQLite:
+
+- A `decimal(18,2)` has two digits after the point, as in Entity Framework, and the server rounds the others away without a word. Say `#[entity(sql_type = "decimal(18,4)")]` where you need more.
+- A `TimeSpan` of Entity Framework is a `time`, which has no sign and less than a day. A `Duration` has both, so it is a number here. For a `time` column, use `Time`.
+- Texts are equal without regard to case, and to spaces at the end, with the default collation: `"ann" == "Ann "`. A `sql_type` with a `COLLATE` changes that for a column. `len` counts UTF-16 units.
+- A table cannot be reached by two foreign keys that delete, or by a circle of them: the server refuses to create the second one. Say `on_delete = NoAction` for one, as in Entity Framework.
+- A unique index leaves the rows out that have `NULL`, of which there could be only one otherwise. `Restrict` is `NoAction` there.
+- A key of your own in a column that the server numbers is written with `IDENTITY_INSERT`, which Entity Framework leaves to you. New rows that are saved together go in one `MERGE`, as there.
+- An error such as a deadlock or a text that is no number ends the whole transaction. Whatever the program does in it from then on is an error, until it is rolled back, so that nothing is written on its own.
+- `set_command_timeout` is how long the server may take to answer: 30 seconds at first. The connection goes on after it, and so does the transaction.
+- A cancelled operation ends on the server before the next one begins, and its result is not read.
+- In a script of `execute_sql`, `migrate` and the generated migrations, a line `GO` ends a part, as in the tools of SQL Server. Generated migrations drop and create what stands in the way of a change to a column, such as an index or a default. A column of a table that is there can only begin to count when the table is made anew, which they do, too.
+- JSON documents are texts, and need SQL Server 2016. A text in a document is `NULL` in a query when it has more than 4,000 characters, as with `JSON_VALUE` in Entity Framework. `min` and `max` of two values need 2022, and the rest 2017.
+- A `rowversion` has no counterpart: `scaffold` leaves the column out, and `#[entity(row_version)]` is a number that `save_changes` increases.
+- On Linux, `tiberius` encrypts with OpenSSL, whose headers have to be there to compile it. A login as a user of Windows works on Windows.
+
 ### Dates, times, GUIDs and decimals
 
-With the `time`, `uuid` and `rust_decimal` features, entities can have date, time, GUID and decimal fields. On [PostgreSQL](#postgresql) and [MySQL](#mysql), they have types of their own. On SQLite, they are stored as text in the formats Entity Framework Core and Microsoft.Data.Sqlite use there, so a database written by an ASP.NET Core application reads back the same, and the reverse.
+With the `time`, `uuid` and `rust_decimal` features, entities can have date, time, GUID and decimal fields. On [PostgreSQL](#postgresql), [MySQL](#mysql) and [SQL Server](#sql-server), they have types of their own. On SQLite, they are stored as text in the formats Entity Framework Core and Microsoft.Data.Sqlite use there, so a database written by an ASP.NET Core application reads back the same, and the reverse.
 
 | .NET | Rust | Stored as |
 | --- | --- | --- |
@@ -1405,7 +1453,7 @@ let due = query!(db.event.where_(|e| functions::add_months(e.at, 1) < now)).to_l
 - As in Rust, a `Date` moves by the whole days of a duration, a `Time` goes on after midnight, and the difference of two `Time` is negative when the first one is earlier.
 - A result before the year 1 or after 9999 is `NULL`, so a row whose time stands for "never", such as `9999-12-31`, does not fail the query, but is not found either.
 - No index is used for a calculated column. Calculate with the value where you can: `e.at > now - Duration::days(7)`.
-- On PostgreSQL, they are its own, such as `at + CAST($1 AS INTERVAL)`, exact to a microsecond. A result out of range is an error there. On MySQL, they are `DATE_ADD` and `TIMESTAMPDIFF`, with durations as numbers of microseconds.
+- On PostgreSQL, they are its own, such as `at + CAST($1 AS INTERVAL)`, exact to a microsecond. A result out of range is an error there. On MySQL, they are `DATE_ADD` and `TIMESTAMPDIFF`, and on SQL Server `DATEADD` and `DATEDIFF_BIG`, with durations as numbers of microseconds.
 - `SeaQuery` panics for these calculations, which it does not translate. `Dialect::date_math` adds them to a dialect of your own.
 
 A type of your own that wraps one of them, such as `struct Price(Decimal)`, sets `const KIND: ValueKind = ValueKind::Decimal` in its `FromValue`, and `const SQL_TYPE: &'static str = Decimal::SQL_TYPE` and `const STORE: StoreType = Decimal::STORE` for the tables that `ensure_created` creates on SQLite and on other databases. To calculate with it in a query, implement `Number` for it, with `const TYPE: NumberType = NumberType::Decimal`.
@@ -1557,7 +1605,7 @@ let moved = query!(db.order.where_(|o| o.id == 7).execute_update_async(|o| o.shi
 
 ### JSON documents
 
-With the feature `json`, a field `Json<T>` is a column that holds a document, like a complex type with `ToJson()` or a list of values in Entity Framework. `T` is what `serde` reads and writes: a struct, a `Vec`, a map or a `serde_json::Value`. The column is `jsonb` on PostgreSQL, `json` on MySQL and `TEXT` on SQLite.
+With the feature `json`, a field `Json<T>` is a column that holds a document, like a complex type with `ToJson()` or a list of values in Entity Framework. `T` is what `serde` reads and writes: a struct, a `Vec`, a map or a `serde_json::Value`. The column is `jsonb` on PostgreSQL, `json` on MySQL, `nvarchar(max)` on SQL Server and `TEXT` on SQLite.
 
 ```rust
 use linqrs::query::{Json, JsonType};
@@ -1595,7 +1643,7 @@ db.post.update(&post);
 - `JsonType` takes the names from `serde`: it knows `rename`, `rename_all` and `flatten`. A query cannot use a field that `serde` skips or writes with a function of yours. An enum without fields in its variants is compared as a value: `p.details.state == State::Public`. Dates in a document need `json_value`, since their form there is a matter of `serde`.
 - What is missing in a document is `NULL`, also below an `Option`: `p.details.author.name` of a post without an author is not `"Ann"`, and `p.details.author == None` finds that post.
 - `p.tags[9]` is `NULL` after the end of the list. The position is a value of the program and part of the SQL.
-- `set` leaves the rest of the document as it is, and does nothing where the struct or list around the value is missing. `p.tags[9].set(...)` after the end is left to the database: PostgreSQL and MySQL add the value to the list.
+- `set` leaves the rest of the document as it is, and does nothing where the struct or list around the value is missing. `p.tags[9].set(...)` after the end is left to the database: PostgreSQL, MySQL and SQL Server add the value to the list.
 - `update` writes only the values of a document that have changed, so that another writer may change others at the same time. A list that has changed is written as a whole, where Entity Framework writes a property of an element by its position, which may be that of another element by then. The document is written as a whole where the row lacks one of these values, such as a field that the struct has got since, where more than 16 have changed that no object holds together, and for a column with a `sql_type`.
 - Npgsql stores a `List<string>` as an array, `text[]`. Here it is `jsonb`, so a table that Entity Framework has made needs a type of your own.
 - The names of a map are written in their order, so that a `HashMap` with the same content is no change.
@@ -1627,10 +1675,10 @@ Against Entity Framework Core 10. The [comparison](docs/ef.md) has what is there
 
 | Not there | Until then |
 | --- | --- |
-| SQL Server, Oracle, Cosmos DB and other databases | `translate(&SeaQuery)`, or a `Dialect` and `Executor` of your own |
+| Oracle, Cosmos DB and other databases | `translate(&SeaQuery)`, or a `Dialect` and `Executor` of your own |
 | Inheritance over several tables: table per type (`UseTptMappingStrategy`), table per concrete type (`UseTpcMappingStrategy`) | One table with an [enum](#owned-types-and-inheritance), or an entity for each table with a navigation |
 | One entity in several tables (`SplitToTable`) | An entity for each table with a navigation |
-| Tables of several schemas in one context (`ToTable("orders", "sales")`) | The `search_path` of the connection on PostgreSQL, a connection for each database on MySQL |
+| Tables of several schemas in one context (`ToTable("orders", "sales")`) | The `search_path` of the connection on PostgreSQL, the default schema of the user on SQL Server, a connection for each database on MySQL |
 | Lazy loading | `include` and [`load`](#loading-related-rows-later) |
 | Shadow properties | A field of the entity |
 | `OwnsMany` in a table of its own | `Json<Vec<T>>`, or an entity with a foreign key |
@@ -1649,4 +1697,4 @@ There in part:
 - `SeaQuery` does not translate questions about JSON documents, nor calculations with dates.
 - `update` tells the copies of an entity apart by what is in them. When a program reads a row twice, changes the foreign key of one copy, saves, and puts the former entity back into its navigation, `update` keeps the foreign key. Change the foreign key too, or call `discard_changes` and read the row again.
 
-Not tried: the tests have only run on Windows so far, with SQLite, PostgreSQL 18 and MySQL 8.4. The workflow in `.github/workflows/ci.yml` runs them on Linux. MariaDB and older versions of PostgreSQL and MySQL are not tested.
+Not tried: the tests have only run on Windows so far, with SQLite, PostgreSQL 18, MySQL 8.4 and SQL Server 2022 as LocalDB. The workflow in `.github/workflows/ci.yml` runs them on Linux. MariaDB, Azure SQL and older versions of the databases are not tested.

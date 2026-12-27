@@ -3,7 +3,10 @@
 
 use linqrs::query::sqlx::MySqlConnection as Conn;
 
-const SCHEMA: &str = "DATABASE()";
+/// The columns of a table that are not computed.
+const COLUMNS: &str = "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = '{table}' AND generation_expression IN ('') IS NOT FALSE ORDER BY column_name";
+/// Adds a row with the key that is given.
+const INSERT: &str = "INSERT INTO {table} ({columns}) VALUES ({values})";
 const TEXT: &str = "CHAR";
 /// Whether a migration that fails leaves the tables as they were.
 const KEEPS_TABLES: bool = false;
@@ -30,3 +33,4 @@ async fn defaults(conn: &Shared) -> Vec<String> {
 }
 
 include!("server_common/migrations.rs");
+include!("server_common/computed.rs");

@@ -50,6 +50,26 @@ pub(crate) fn queries(database: Database) -> [&'static str; 3] {
             "SELECT table_name, index_name, MIN(non_unique) = 0, GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR '\u{1f}'), GROUP_CONCAT(IF(collation = 'D', column_name, NULL) ORDER BY seq_in_index SEPARATOR '\u{1f}'), NULL, \
                 COUNT(expression) = 0 AND COUNT(sub_part) = 0 AND MIN(index_type) = 'BTREE' FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name <> 'PRIMARY' GROUP BY table_name, index_name ORDER BY 1, 2",
         ],
+        Database::SqlServer => [
+            "SELECT o.name, c.name, \
+                CASE WHEN y.name IN (N'nvarchar', N'nchar') THEN y.name + CASE c.max_length WHEN -1 THEN N'(max)' ELSE CONCAT(N'(', c.max_length / 2, N')') END \
+                    WHEN y.name IN (N'varchar', N'char', N'varbinary', N'binary') THEN y.name + CASE c.max_length WHEN -1 THEN N'(max)' ELSE CONCAT(N'(', c.max_length, N')') END \
+                    WHEN y.name IN (N'decimal', N'numeric') THEN CONCAT(y.name, N'(', c.precision, N',', c.scale, N')') \
+                    WHEN y.name IN (N'datetime2', N'datetimeoffset', N'time') AND c.scale <> 7 THEN CONCAT(y.name, N'(', c.scale, N')') ELSE y.name END, \
+                IIF(c.is_nullable = 0, 1, 0), c.is_identity, d.definition, k.definition, k.is_persisted, IIF(o.type = 'V', 1, 0) \
+                FROM sys.objects o JOIN sys.columns c ON c.object_id = o.object_id JOIN sys.types y ON y.user_type_id = c.system_type_id LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id \
+                LEFT JOIN sys.computed_columns k ON k.object_id = c.object_id AND k.column_id = c.column_id WHERE o.schema_id = SCHEMA_ID() AND o.type IN ('U', 'V') AND o.is_ms_shipped = 0 ORDER BY o.name, c.column_id",
+            "SELECT OBJECT_NAME(k.parent_object_id), k.name, 'p', (SELECT STRING_AGG(COL_NAME(x.object_id, x.column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.key_ordinal) FROM sys.index_columns x WHERE x.object_id = k.parent_object_id AND x.index_id = k.unique_index_id AND x.key_ordinal > 0), NULL, NULL, NULL, NULL \
+                FROM sys.key_constraints k WHERE k.type = 'PK' AND k.schema_id = SCHEMA_ID() \
+             UNION ALL SELECT OBJECT_NAME(f.parent_object_id), f.name, 'f', (SELECT STRING_AGG(COL_NAME(x.parent_object_id, x.parent_column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.constraint_column_id) FROM sys.foreign_key_columns x WHERE x.constraint_object_id = f.object_id), \
+                OBJECT_NAME(f.referenced_object_id), (SELECT STRING_AGG(COL_NAME(x.referenced_object_id, x.referenced_column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.constraint_column_id) FROM sys.foreign_key_columns x WHERE x.constraint_object_id = f.object_id), \
+                CASE f.delete_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET NULL' WHEN 3 THEN 'SET DEFAULT' ELSE '' END, NULL FROM sys.foreign_keys f WHERE f.schema_id = SCHEMA_ID() \
+             UNION ALL SELECT OBJECT_NAME(c.parent_object_id), c.name, 'c', NULL, NULL, NULL, NULL, c.definition FROM sys.check_constraints c WHERE c.schema_id = SCHEMA_ID() ORDER BY 1, 3, 2",
+            "SELECT o.name, i.name, i.is_unique, (SELECT STRING_AGG(COL_NAME(x.object_id, x.column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.key_ordinal) FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0), \
+                (SELECT STRING_AGG(COL_NAME(x.object_id, x.column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.key_ordinal) FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0 AND x.is_descending_key = 1), \
+                i.filter_definition, IIF(i.type IN (1, 2) AND NOT EXISTS (SELECT 1 FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.is_included_column = 1), 1, 0) \
+                FROM sys.indexes i JOIN sys.objects o ON o.object_id = i.object_id WHERE o.schema_id = SCHEMA_ID() AND o.type = 'U' AND i.is_primary_key = 0 AND i.name IS NOT NULL ORDER BY 1, 2",
+        ],
         _ => [
             "SELECT c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity <> '' OR COALESCE(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%', \
                 CASE WHEN a.attgenerated = '' AND pg_get_expr(d.adbin, d.adrelid) NOT LIKE 'nextval(%' THEN pg_get_expr(d.adbin, d.adrelid) END, CASE WHEN a.attgenerated <> '' THEN pg_get_expr(d.adbin, d.adrelid) END, a.attgenerated = 's', c.relkind IN ('v', 'm') \
@@ -90,6 +110,10 @@ pub(crate) fn read(database: Database, rows: [Vec<Vec<Value>>; 3]) -> Vec<Found>
             found.push(Found { layout: Layout { name, ..Layout::default() }, is_view: is_set(row.get(8)), left_out: Vec::new() });
         }
         if let Some(table) = found.last_mut() {
+            if database == Database::SqlServer && text(row.get(2)) == "timestamp" {
+                table.left_out.push(format!("the column `{}`, a `rowversion` that only the database writes", text(row.get(1))));
+                continue;
+            }
             table.layout.columns.push(Column {
                 name: text(row.get(1)),
                 sql_type: text(row.get(2)),
@@ -117,8 +141,13 @@ pub(crate) fn read(database: Database, rows: [Vec<Vec<Value>>; 3]) -> Vec<Found>
         };
         let (name, descending) = (text(row.get(1)), list(row.get(4)));
         if is_set(row.get(6)) {
-            let columns = list(row.get(3)).into_iter().map(|column| (column.clone(), descending.contains(&column))).collect();
-            table.layout.indexes.push(Indexed { name, is_unique: is_set(row.get(2)), columns, filter: optional(row.get(5)) });
+            let columns: Vec<(String, bool)> = list(row.get(3)).into_iter().map(|column| (column.clone(), descending.contains(&column))).collect();
+            let is_unique = is_set(row.get(2));
+            // A unique index has such a condition without a word there.
+            let is_optional = |name: &str| table.layout.columns.iter().any(|column| column.name == name && !column.is_required);
+            let own: Vec<String> = columns.iter().filter(|(name, _)| is_optional(name)).map(|(name, _)| format!("{} IS NOT NULL", database.quote(name))).collect();
+            let is_own = |filter: &String| database == Database::SqlServer && is_unique && bare(filter) == own.join(" AND ");
+            table.layout.indexes.push(Indexed { name, is_unique, columns, filter: optional(row.get(5)).filter(|filter| !is_own(filter)) });
         } else {
             table.left_out.push(format!("the index `{name}`"));
         }
@@ -144,16 +173,23 @@ fn kind_of(database: Database, column: &Column, is_indexed: bool) -> Kind {
         (Database::MySql, "tinyint") if size == [1] => ("bool", StoreType::Bool),
         (Database::Postgres, "timestamp with time zone") | (Database::MySql, "timestamp without time zone") => ("UtcDateTime", StoreType::Instant),
         (Database::MySql, "char") if size == [36] => ("Uuid", StoreType::Uuid),
-        (_, "boolean") => ("bool", StoreType::Bool),
+        (_, "boolean") | (Database::SqlServer, "bit") => ("bool", StoreType::Bool),
+        (Database::SqlServer, "tinyint") => ("u8", StoreType::Int16),
         (_, "smallint" | "tinyint") => ("i16", StoreType::Int16),
-        (Database::Postgres | Database::MySql, "integer" | "mediumint") => ("i32", StoreType::Int32),
+        (Database::Postgres | Database::MySql | Database::SqlServer, "integer" | "mediumint") => ("i32", StoreType::Int32),
+        (Database::SqlServer, "datetimeoffset") => ("OffsetDateTime", StoreType::Instant),
+        (Database::SqlServer, "datetime2" | "smalldatetime") => ("PlainDateTime", StoreType::DateTime),
+        (Database::SqlServer, "money" | "smallmoney") => ("Decimal", StoreType::Decimal),
+        (Database::SqlServer, "uniqueidentifier") => ("Uuid", StoreType::Uuid),
+        (Database::SqlServer, "image") => ("Vec<u8>", StoreType::Blob),
         (_, "int unsigned") => ("u32", StoreType::Int64),
         (_, "bigint unsigned") => ("u64", StoreType::Int64),
         (_, "bigint") => ("i64", StoreType::Int64),
-        (Database::Postgres | Database::MySql, "real") => ("f32", StoreType::Float32),
-        (_, "double precision") => ("f64", StoreType::Float64),
+        (Database::MySql, "float") | (Database::Postgres | Database::SqlServer, "real") => ("f32", StoreType::Float32),
+        (Database::SqlServer, "float") if size.first().is_some_and(|size| *size <= 24) => ("f32", StoreType::Float32),
+        (_, "double precision" | "float") => ("f64", StoreType::Float64),
         (_, "numeric") => ("Decimal", StoreType::Decimal),
-        (_, "text" | "varchar" | "char" | "longtext") => ("String", StoreType::Text),
+        (_, "text" | "varchar" | "char" | "longtext" | "nvarchar" | "nchar" | "ntext" | "xml") => ("String", StoreType::Text),
         (_, "bytea" | "longblob" | "blob" | "varbinary" | "binary") => ("Vec<u8>", StoreType::Blob),
         (_, "date") => ("Date", StoreType::Date),
         (_, "time without time zone") => ("Time", StoreType::Time),
@@ -176,9 +212,11 @@ fn kind_of(database: Database, column: &Column, is_indexed: bool) -> Kind {
     let natural = match database.column_type(store, on_sqlite) {
         "longtext" if is_indexed => "varchar(255)",
         "longblob" if is_indexed => "varbinary(255)",
+        "nvarchar(max)" if is_indexed && store == StoreType::Text => "nvarchar(450)",
+        "varbinary(max)" if is_indexed => "varbinary(900)",
         natural => natural,
     };
-    let has_default = !matches!(rust, "Date" | "Time" | "PlainDateTime" | "UtcDateTime");
+    let has_default = !matches!(rust, "Date" | "Time" | "PlainDateTime" | "UtcDateTime" | "OffsetDateTime");
     Kind { name: rust, is_natural: natural.eq_ignore_ascii_case(&column.sql_type), has_default }
 }
 
@@ -270,7 +308,11 @@ fn default_option(database: Database, sql: &str, kind: &Kind, is_optional: bool)
         (Database::Postgres, Some((literal, name))) if !name.contains(['\'', '(']) => bare(literal),
         _ => sql,
     };
-    let literal = if database == Database::MySql { literal.trim_start_matches("_utf8mb4") } else { literal };
+    let literal = match database {
+        Database::MySql => literal.trim_start_matches("_utf8mb4"),
+        Database::SqlServer => literal.strip_prefix('N').filter(|text| text.starts_with('\'')).unwrap_or(literal),
+        _ => literal,
+    };
     let number = literal.trim_matches('\'');
     let value = match kind.name {
         "bool" => match number.to_lowercase().as_str() {
@@ -295,7 +337,7 @@ fn default_option(database: Database, sql: &str, kind: &Kind, is_optional: bool)
         Some(value) => Some(format!("default = {value}")),
         None if kind.has_default || is_optional => Some(format!("default_sql = {}", quoted(sql))),
         // Like `default(DateTime)` in Entity Framework, the first date stands for "not set".
-        None if kind.name != "Time" => Some(format!("default_sql = {}, sentinel = {}::MIN", quoted(sql), kind.name)),
+        None if !["Time", "OffsetDateTime"].contains(&kind.name) => Some(format!("default_sql = {}, sentinel = {}::MIN", quoted(sql), kind.name)),
         None => None,
     }
 }
@@ -363,7 +405,7 @@ pub(crate) fn program(found: &[Found], database: Database, context: &str, tables
     let json = if names.contains(&"Json<serde_json::Value>") { "Json, " } else { "" };
     let mut program = format!("use linqrs::query::{{DataSource, DbContext, Entity, {json}Table}};\n");
     program += &uses(&["Decimal"], "rust_decimal");
-    program += &uses(&["Date", "Duration", "PlainDateTime", "Time", "UtcDateTime"], "time");
+    program += &uses(&["Date", "Duration", "OffsetDateTime", "PlainDateTime", "Time", "UtcDateTime"], "time");
     program += &uses(&["Uuid"], "uuid");
     program += &format!("\n#[derive(DbContext)]\npub struct {context}<S: DataSource> {{\n{tables}}}\n");
     structs.iter().for_each(|entity| program += &format!("\n{entity}"));
