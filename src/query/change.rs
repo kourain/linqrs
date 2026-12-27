@@ -735,6 +735,52 @@ impl Change {
     }
 
     /// `"column" = ?` for each condition, or `"column" IS NULL` for a `NULL` token.
+    /// Whether one `INSERT` can add the rows of this change and of `other`.
+    #[cfg(feature = "_async")]
+    pub(crate) fn goes_with(&self, other: &Change) -> bool {
+        let returned = |change: &Change| change.returning.iter().flat_map(Returning::columns).collect::<Vec<_>>();
+        self.is_insert()
+            && other.is_insert()
+            && self.table == other.table
+            && !self.columns.is_empty()
+            && self.columns.iter().map(|(name, _)| name).eq(other.columns.iter().map(|(name, _)| name))
+            && returned(self) == returned(other)
+    }
+
+    /// The number of columns that it writes.
+    #[cfg(feature = "_async")]
+    pub(crate) fn width(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Whether the database has calculated more than the key.
+    #[cfg(feature = "_async")]
+    pub(crate) fn is_made(&self) -> bool {
+        self.made_slot().is_some()
+    }
+
+    /// One `INSERT` of the rows of several changes that [go together](Self::goes_with).
+    #[cfg(feature = "_async")]
+    pub(crate) fn insert_all<D: Dialect + ?Sized>(changes: &[&Change], dialect: &D) -> SqlQuery {
+        let mut query = changes[0].to_sql(dialect);
+        let (start, returning) = query.sql.split_at(query.sql.rfind(" RETURNING ").filter(|_| dialect.supports_returning() && changes[0].returns()).unwrap_or(query.sql.len()));
+        let mut sql = start.to_owned();
+        for change in &changes[1..] {
+            let row: Vec<String> = change
+                .columns
+                .iter()
+                .map(|(name, value)| {
+                    query.params.push(dialect.parameter(value.clone(), change.store_of(name)));
+                    dialect.placeholder(query.params.len())
+                })
+                .collect();
+            sql += &format!(", ({})", row.join(", "));
+        }
+        sql += returning;
+        query.sql = sql;
+        query
+    }
+
     /// What the column `name` holds.
     fn store_of(&self, name: &str) -> StoreType {
         let (names, stores) = self.stores;

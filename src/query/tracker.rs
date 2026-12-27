@@ -303,6 +303,23 @@ impl Save {
         Ok(())
     }
 
+    /// How many changes from `position` on one `INSERT` can write, at most `most`. Those that refer to a row of the
+    /// same statement wait for its key.
+    #[cfg(feature = "_async")]
+    pub(crate) fn insertable(&mut self, position: usize, most: usize) -> usize {
+        let mut count = 1;
+        while count < most && position + count < self.changes.len() && self.change(position + count).is_ok() && self.changes[position].goes_with(&self.changes[position + count]) {
+            count += 1;
+        }
+        count
+    }
+
+    /// One `INSERT` for `count` changes from `position` on.
+    #[cfg(feature = "_async")]
+    pub(crate) fn insert_all<D: super::Dialect + ?Sized>(&self, position: usize, count: usize, dialect: &D) -> super::SqlQuery {
+        Change::insert_all(&self.changes[position..position + count].iter().collect::<Vec<_>>(), dialect)
+    }
+
     /// The error of the change at `position`, which found no row.
     pub(crate) fn not_found(&self, position: usize) -> QueryError {
         QueryError::RowNotFound {

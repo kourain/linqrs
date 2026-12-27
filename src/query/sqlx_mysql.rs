@@ -196,6 +196,13 @@ mod shared {
         type Dialect = MySql;
 
         const ENDS_WHEN_DROPPED: bool = true;
+        const MOST_PARAMETERS: usize = 65_535;
+
+        async fn key_step(&mut self) -> Result<i64, QueryError> {
+            // It is more than 1 where several servers of a group take writes.
+            let rows: Vec<i64> = read_rows(self.fetch_rows(plain("SELECT @@auto_increment_increment")).await?)?;
+            Ok(rows.first().copied().unwrap_or(1))
+        }
         // The server ends a transaction by itself after a deadlock, and before a statement such as `CREATE TABLE`. The
         // savepoint is gone then, so that the commit is an error.
         const BEGIN: &'static str = "START TRANSACTION; SAVEPOINT linqrs_transaction";

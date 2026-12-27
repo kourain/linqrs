@@ -246,6 +246,7 @@ A context on a `SharedConnection` tracks the entities that its queries return.
 | `db.Users.Update(user)` for an entity that is not tracked | `db.user.update(&user)` | The same: all columns are written. |
 | `db.Users.Remove(user)` | `db.user.remove(&user)` | The same. |
 | `db.SaveChanges()` | `db.save_changes()`, `db.save_changes_async()` | All changes or none. Rows are written in the order that foreign keys and unique indexes need, as in Entity Framework. |
+| New rows are sent together | On PostgreSQL and MySQL, up to 512 rows of one table go in one `INSERT` | Updates and deletes are sent one by one, since the drivers cannot send several statements with values at once. SQLite runs in the process, so there is nothing to save. |
 | `db.Users.AsNoTracking()` | `db.user.as_no_tracking()` | The same. |
 | `db.Entry(user).Reload()` | `db.user.reload(&mut user)`, `db.user.reload_async(&mut user)` | It returns `false` when the row is gone. |
 | `db.Entry(user).State = EntityState.Detached` | `db.user.detach(&user)` | The same. |

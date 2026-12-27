@@ -940,6 +940,53 @@ async fn decimals_are_exact() {
     assert_eq!(query!(db.every.group_by(|e| e.price > some).order_by(|g| g.key()).select(|g| (g.key(), g.count()))).to_list_async().await.unwrap(), [(false, 2), (true, 4)]);
 }
 
+/// Many rows are added with few statements, and each gets its own key.
+#[tokio::test]
+async fn rows_are_added_together() {
+    use std::sync::{Arc, Mutex};
+
+    let db = open!("together");
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let to = Arc::clone(&lines);
+    db.source().log_to(move |line| to.lock().unwrap().push(line.to_owned()));
+    let mut authors: Vec<Author> = (0..600).map(|number| author(&format!("author {number}"))).collect();
+    let added: Vec<_> = authors.iter().map(|author| db.author.add(author)).collect();
+    assert_eq!(db.save_changes_async().await.unwrap(), 600);
+    // 512, 64, 8, 8 and 8 rows.
+    assert_eq!(lines.lock().unwrap().iter().filter(|line| line.contains("INSERT")).count(), 5);
+    added.iter().zip(&mut authors).for_each(|(added, author)| assert!(added.assign_key(author)));
+    db.source().discard_changes();
+    assert_eq!(query!(db.author.as_no_tracking().order_by(|a| a.id)).to_list_async().await.unwrap(), authors);
+
+    // Every type, and rows that refer to others which are new too.
+    let mut rows: Vec<Every> = (0..30).map(every).collect();
+    let added: Vec<_> = rows.iter().map(|row| db.every.add(row)).collect();
+    let mut nodes = Vec::new();
+    for number in 0..20 {
+        let parent = nodes.last().filter(|_| number % 10 != 0).copied();
+        nodes.push(db.node.add(&Node { id: 0, parent_id: parent, leaf_id: None }).temporary_key());
+    }
+    let mut own = blog("Rust", "Ann");
+    own.posts = (0..20).map(|number| Post { tags: vec![tag(&format!("{number}"))], ..post(&format!("{number}"), number) }).collect();
+    let graph = db.blog.add(&own);
+    db.save_changes_async().await.unwrap();
+    added.iter().zip(&mut rows).for_each(|(added, row)| assert!(added.assign_key(row)));
+    assert_eq!(query!(db.every.as_no_tracking().order_by(|e| e.id)).to_list_async().await.unwrap(), rows);
+    graph.assign_key(&mut own);
+    let read = query!(db.blog.include(|b| b.posts.order_by(|p| p.id)).then_include(|p| p.tags)).as_no_tracking().first_async().await.unwrap();
+    assert_eq!(read, own);
+    let parents = query!(db.node.as_no_tracking().order_by(|n| n.id).select(|n| (n.id, n.parent_id))).to_list_async().await.unwrap();
+    assert_eq!(parents.iter().filter(|(_, parent)| parent.is_none()).count(), 2);
+    assert!(parents.iter().all(|(id, parent)| parent.is_none_or(|parent| parent == id - 1)));
+
+    // One row that is refused keeps all of them out.
+    for number in 0..20 {
+        db.author.add(&author(if number == 15 { "Ann" } else { ["x", "y"][number % 2] }));
+    }
+    assert!(db.save_changes_async().await.is_err());
+    assert_eq!(db.author.as_no_tracking().count_async().await.unwrap(), 601);
+}
+
 /// Statements that read the table which they change.
 #[tokio::test]
 async fn a_change_reads_its_own_table() {

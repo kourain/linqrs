@@ -61,6 +61,14 @@ pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>>
     /// Runs a statement and returns the number of rows it changed.
     fn execute_query(&mut self, query: SqlQuery) -> impl Future<Output = Result<u64, QueryError>> + Send;
 
+    /// How many parameters a statement can have that adds several rows, or 0 for a database that gains nothing by it.
+    const MOST_PARAMETERS: usize = 0;
+
+    /// The difference between two keys that one statement has generated without `RETURNING`.
+    fn key_step(&mut self) -> impl Future<Output = Result<i64, QueryError>> + Send {
+        async { Ok(1) }
+    }
+
     /// Runs a change without `RETURNING`, and returns the number of rows and the last key that it generated.
     fn execute_insert(&mut self, query: SqlQuery) -> impl Future<Output = Result<(u64, i64), QueryError>> + Send {
         async { self.execute_query(query).await.map(|rows| (rows, 0)) }
@@ -419,7 +427,21 @@ impl<C: AsyncDriver> SharedConnection<C> {
         connection.run(scope.begin.into()).await?;
         let mut written = 0;
         let mut failure = None;
-        for position in 0..save.len() {
+        let mut next = 0;
+        while next < save.len() {
+            let position = next;
+            match self.write_inserts(connection, &mut save, position).await {
+                Ok(0) => next += 1,
+                Ok(count) => {
+                    written += count;
+                    next += count;
+                    continue;
+                }
+                Err(error) => {
+                    failure = Some((error, None));
+                    break;
+                }
+            }
             let change = match save.change(position) {
                 Ok(change) => change,
                 Err(error) => {
@@ -493,6 +515,51 @@ impl<C: AsyncDriver> SharedConnection<C> {
         self.tracker().start_commit(save);
         self.commit_save(connection, false).await?;
         Ok(written)
+    }
+
+    /// Writes the rows that are added from `position` on with one statement, as Entity Framework sends them together, and
+    /// returns how many, or 0 when the next change has to be written alone.
+    async fn write_inserts(&self, connection: &mut C, save: &mut Save, position: usize) -> Result<usize, QueryError> {
+        // Few sizes, so that the prepared statements are used again.
+        const SIZES: [usize; 3] = [512, 64, 8];
+        if C::MOST_PARAMETERS == 0 {
+            return Ok(0);
+        }
+        let Some((columns, is_made)) = save.change(position).ok().filter(|change| change.is_insert()).map(|change| (change.width(), change.is_made())) else {
+            return Ok(0);
+        };
+        let has_returning = C::dialect().supports_returning();
+        if columns == 0 || is_made && !has_returning {
+            return Ok(0);
+        }
+        let ready = save.insertable(position, SIZES[0].min(C::MOST_PARAMETERS / columns));
+        let Some(count) = SIZES.into_iter().find(|size| *size <= ready) else {
+            return Ok(0);
+        };
+        let returns = save.change(position)?.returns();
+        let query = save.insert_all(position, count, C::dialect());
+        let running = self.interceptors().start(&query)?;
+        let query = Running::command(&running, &query).clone();
+        if returns && has_returning {
+            let rows = Running::end(running, connection.fetch_rows(query).await)?;
+            if rows.len() != count {
+                return Err(QueryError::database(format!("{count} rows were added and {} were returned", rows.len())));
+            }
+            for (index, row) in rows.into_iter().enumerate() {
+                save.record(position + index, row)?;
+            }
+            return Ok(count);
+        }
+        let (_, first) = Running::end(running, connection.execute_insert(query).await)?;
+        if returns {
+            // The server gives the keys of one statement one after the other.
+            let step = connection.key_step().await?;
+            for index in 0..count {
+                let row = save.change(position + index)?.known_number(first + index as i64 * step).into_iter().collect();
+                save.record(position + index, row)?;
+            }
+        }
+        Ok(count)
     }
 
     /// Runs SQL written by hand and returns the number of rows it changed, like

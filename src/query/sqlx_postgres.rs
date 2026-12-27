@@ -219,6 +219,7 @@ mod shared {
         type Dialect = Postgres;
 
         const ENDS_WHEN_DROPPED: bool = true;
+        const MOST_PARAMETERS: usize = 65_535;
         const BEGIN: &'static str = TRANSACTION.begin;
         const BEGIN_DEFERRED: &'static str = "BEGIN ISOLATION LEVEL REPEATABLE READ";
         // After an error, the server answers `COMMIT` with a rollback and without an error of its own.
