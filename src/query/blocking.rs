@@ -314,7 +314,7 @@ impl<C: AsyncDriver> Executor for BlockingConnection<C> {
     }
 
     fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
-        let mut rows = Box::pin((&self.connection).fetch_stream(query.clone()));
+        let mut rows = std::pin::pin!((&self.connection).fetch_stream(query.clone()));
         while let Some(row) = self.wait(next_item(rows.as_mut())) {
             each(row?)?;
         }
