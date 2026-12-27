@@ -5,6 +5,8 @@
 mod sqlite {
     use linqrs::query::sqlx::SqliteConnection as Conn;
 
+    const DIALECT: &linqrs::query::Sqlite = &linqrs::query::Sqlite;
+
     async fn connect(_: &str) -> Option<Shared> {
         Some(SharedConnection::connect("sqlite::memory:").await.unwrap())
     }
@@ -15,6 +17,8 @@ mod sqlite {
 #[cfg(feature = "db-postgres")]
 mod postgres {
     use linqrs::query::sqlx::PgConnection as Conn;
+
+    const DIALECT: &linqrs::query::Postgres = &linqrs::query::Postgres;
 
     async fn connect(name: &str) -> Option<Shared> {
         let url = std::env::var("LINQRS_POSTGRES_URL").ok()?;
@@ -29,6 +33,8 @@ mod postgres {
 #[cfg(feature = "db-mysql")]
 mod mysql {
     use linqrs::query::sqlx::MySqlConnection as Conn;
+
+    const DIALECT: &linqrs::query::MySql = &linqrs::query::MySql;
 
     async fn connect(name: &str) -> Option<Shared> {
         let url = std::env::var("LINQRS_MYSQL_URL").ok()?;

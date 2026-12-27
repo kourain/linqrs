@@ -533,8 +533,12 @@ pub enum JsonFunction {
     Contains,
     /// The number of elements of a list, from `p.tags.len()`.
     Length,
-    /// The value at a path, from [`functions::json_value`](super::functions::json_value).
+    /// The value at a path, from `p.details.views` and [`functions::json_value`](super::functions::json_value).
     Value,
+    /// The value that an element of a list is, from the `tag` of `p.tags.where_(|tag| tag == "rust")`.
+    Element,
+    /// The document with another value at a path, from `p.details.views.set(1)`.
+    Set,
 }
 
 /// Why a query with a [`JsonFunction`] is no SQL for a database.
@@ -735,6 +739,11 @@ impl<T> Column<T> {
         Self { nullable: self.nullable || nullable, ..self }
     }
 
+    #[cfg(feature = "json")]
+    pub(crate) fn is_nullable(&self) -> bool {
+        self.nullable
+    }
+
     /// The column's name in SQL, unquoted.
     ///
     /// ```no_run
@@ -862,6 +871,11 @@ pub struct Assignment {
 }
 
 impl Assignment {
+    #[cfg(feature = "json")]
+    pub(crate) fn new(column: &'static str, store: StoreType, value: Node) -> Self {
+        Assignment { column, store, value }
+    }
+
     /// What the column holds.
     #[cfg(feature = "sql")]
     pub(crate) fn store(&self) -> StoreType {
@@ -899,6 +913,18 @@ impl Assignment {
             value: change(self.value),
             ..self
         }
+    }
+}
+
+/// What `set` changes: a column, or a value in the document of one.
+#[doc(hidden)]
+pub trait SetColumn<T> {
+    fn assign(self, value: Expr<T>) -> Assignment;
+}
+
+impl<T> SetColumn<T> for Column<T> {
+    fn assign(self, value: Expr<T>) -> Assignment {
+        self.set(value)
     }
 }
 
@@ -1002,8 +1028,8 @@ impl Setters {
     /// setters.set(age, age.into_expr()).set(name, name.into_expr());
     /// assert_eq!(setters.len(), 2);
     /// ```
-    pub fn set<T>(&mut self, column: Column<T>, value: Expr<T>) -> &mut Self {
-        self.assignments.push(column.set(value));
+    pub fn set<T>(&mut self, column: impl SetColumn<T>, value: Expr<T>) -> &mut Self {
+        self.assignments.push(column.assign(value));
         self
     }
 

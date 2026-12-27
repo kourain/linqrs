@@ -702,24 +702,35 @@ impl Translator {
     fn is_column(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Field(field) => self.is_param(&field.base) || self.is_column(&field.base),
+            // `p.tags[0]`, an element of a list in a document.
+            Expr::Index(index) => self.is_column(&index.expr) && !self.mentions(&index.index),
             Expr::Paren(paren) => self.is_column(&paren.expr),
             _ => false,
         }
     }
 
     /// Translates `expr`, a column such as `p.name`, `p.blog.name` or `row.0.blog.name`: every name
-    /// before the last one is a navigation. `last` is what to do with the last one.
+    /// before the last one is a navigation. `last` is what to do with the last one. A name may have
+    /// positions after it, as in `p.items[0].name`.
     fn path(&self, expr: &Expr, last: impl FnOnce(TokenStream) -> TokenStream) -> TokenStream {
         self.path_through("navigate", expr, last)
     }
 
     /// The same with the function `through` for each name before the last one.
     fn path_through(&self, through: &str, expr: &Expr, last: impl FnOnce(TokenStream) -> TokenStream) -> TokenStream {
-        fn fields<'e>(expr: &'e Expr, found: &mut Vec<&'e ExprField>) {
+        type Name<'e> = (&'e ExprField, Vec<&'e Expr>);
+
+        fn fields<'e>(expr: &'e Expr, found: &mut Vec<Name<'e>>) {
             match expr {
                 Expr::Field(field) => {
                     fields(&field.base, found);
-                    found.push(field);
+                    found.push((field, Vec::new()));
+                }
+                Expr::Index(index) => {
+                    fields(&index.expr, found);
+                    if let Some((_, positions)) = found.last_mut() {
+                        positions.push(&index.index);
+                    }
                 }
                 Expr::Paren(paren) => fields(&paren.expr, found),
                 Expr::Group(group) => fields(&group.expr, found),
@@ -730,20 +741,26 @@ impl Translator {
         let mut found = Vec::new();
         fields(expr, &mut found);
         // The columns of a table in a join have the number of the table before their name.
-        let is_named = |field: &&&ExprField| matches!(field.member, Member::Named(_));
-        let names: Vec<&ExprField> = found.iter().skip_while(|field| !is_named(field)).copied().collect();
-        let [first, rest @ ..] = names.as_slice() else {
+        let is_named = |(field, _): &&Name| matches!(field.member, Member::Named(_));
+        let names: Vec<&Name> = found.iter().skip_while(|name| !is_named(name)).collect();
+        let [(first, positions), rest @ ..] = names.as_slice() else {
             return last(expr.to_token_stream());
         };
         let related = Ident::new("related", Span::mixed_site());
-        let steps: Vec<TokenStream> = std::iter::once(first.to_token_stream())
-            .chain(rest.iter().map(|field| {
+        let element = |column: TokenStream, positions: &[&Expr]| {
+            positions.iter().fold(column, |column, position| {
+                let span = position.span();
+                support("element", span, &[quote_spanned!(span=> &#column), position.to_token_stream()])
+            })
+        };
+        let steps: Vec<TokenStream> = std::iter::once(element(first.to_token_stream(), positions))
+            .chain(rest.iter().map(|(field, positions)| {
                 let member = &field.member;
-                quote_spanned!(member.span()=> #related.#member)
+                element(quote_spanned!(member.span()=> #related.#member), positions)
             }))
             .collect();
         let (column, navigations) = steps.split_last().expect("there is a first one");
-        navigations.iter().zip(&names).rev().fold(last(column.clone()), |inner, (navigation, field)| {
+        navigations.iter().zip(&names).rev().fold(last(column.clone()), |inner, (navigation, (field, _))| {
             let (related, span) = (related.clone(), field.member.span());
             support(through, span, &[quote_spanned!(span=> &#navigation), quote!(|#related| #inner)])
         })
@@ -754,7 +771,7 @@ impl Translator {
         match expr {
             Expr::Paren(paren) => self.rows(&paren.expr),
             Expr::Group(group) => self.rows(&group.expr),
-            Expr::Field(_) if self.is_column(expr) => {
+            Expr::Field(_) | Expr::Index(_) if self.is_column(expr) => {
                 let keys = self.path(expr, |navigation| support("related", expr.span(), &[quote_spanned!(expr.span()=> &#navigation)]));
                 let depth = self.depth(expr);
                 Some(support("related_rows", expr.span(), &[keys, quote!(#depth)]))
@@ -892,6 +909,7 @@ impl Translator {
     fn depth(&self, expr: &Expr) -> usize {
         match expr {
             Expr::Field(field) => self.depth(&field.base),
+            Expr::Index(index) => self.depth(&index.expr),
             Expr::Paren(paren) => self.depth(&paren.expr),
             Expr::MethodCall(call) => self.depth(&call.receiver),
             Expr::Path(path) => self.scopes.iter().rev().position(|params| params.iter().any(|param| path.path.is_ident(param))).unwrap_or(0),
@@ -1014,7 +1032,7 @@ impl Translator {
                 }
                 Ok(self.in_scope(expr, self.builder(expr)?))
             }
-            Expr::Field(_) if self.is_column(expr) => {
+            Expr::Field(_) | Expr::Index(_) if self.is_column(expr) => {
                 let column = self.path(expr, |column| quote_spanned!(span=> ::linqrs::query::IntoExpr::into_expr(#column)));
                 Ok(self.in_scope(expr, column))
             }
@@ -1215,6 +1233,15 @@ mod tests {
             expanded(parse_quote!(db.tag.where_(|t| db.post.where_(|p| p.blog.id == t.post.id).any()))),
             "db.tag.where_(|t|value(&(db.post.where_(|p|eq(navigate(&p.blog,|related|column(related.id)),outer(navigate(&t.post,|related|column(related.id))))).any())))"
         );
+    }
+
+    #[test]
+    fn a_position_after_a_name_is_an_element_of_a_list() {
+        assert_eq!(expanded(parse_quote!(db.post.where_(|p| p.tags[0] == "a"))), "db.post.where_(|p|eq(column(element(&p.tags,0)),value(&(\"a\"))))");
+        let nested = expanded(parse_quote!(db.post.where_(|p| p.details.items[n].tags[n + 1].any())));
+        assert!(nested.contains("navigate(&p.details,|related|navigate(&element(&related.items,n),|related|related(&element(&related.tags,n+1))))"), "{nested}");
+        // A list of the program has the place that it says itself.
+        assert_eq!(expanded(parse_quote!(db.post.where_(|p| p.id == ids[0]))), "db.post.where_(|p|eq(column(p.id),value(&(ids[0]))))");
     }
 
     #[test]

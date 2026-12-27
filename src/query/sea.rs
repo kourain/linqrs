@@ -124,6 +124,7 @@ impl Builder {
             Source::Sql { sql, columns, named, alias } => {
                 query.from(written(sql, columns, *named, *alias, self.table_name(*alias)));
             }
+            Source::Elements { .. } => panic!("{NO_JSON}"),
         }
     }
 
@@ -153,6 +154,7 @@ impl Builder {
                 let table = written(sql, columns, *named, *alias, self.table_name(*alias));
                 query.join(join_type, table, condition(self));
             }
+            Source::Elements { .. } => panic!("{NO_JSON}"),
             Source::Join { .. } | Source::Compound { .. } => unreachable!("the right side of a join has an alias"),
         }
     }
@@ -178,7 +180,7 @@ impl Builder {
                 }
             }
             Source::Subquery { alias, .. } => self.all_of(query, *alias),
-            Source::Compound { .. } | Source::Join { .. } => self.all_of(query, None),
+            Source::Compound { .. } | Source::Join { .. } | Source::Elements { .. } => self.all_of(query, None),
         }
     }
 

@@ -284,7 +284,7 @@ pub(crate) fn and(left: Option<Node>, right: Option<Node>) -> Option<Node> {
 pub(crate) fn join_operand(mut state: QueryModel, position: u8) -> Source {
     let is_bare = state.is_bare();
     match &mut state.source {
-        Source::Table { alias, .. } | Source::Sql { alias, .. } if is_bare => {
+        Source::Table { alias, .. } | Source::Sql { alias, .. } | Source::Elements { alias, .. } if is_bare => {
             *alias = Some(position);
             state.source
         }

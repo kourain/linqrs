@@ -138,6 +138,25 @@ pub trait Dialect {
         None
     }
 
+    /// The rows of the elements of the JSON list `list` for `FROM`, without a name of its own, or `None` when the database
+    /// has none. Each element is a document in the only column `value`, which is quoted.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.json_elements("a", "\"value\"").unwrap(), "JSON_EACH(a)");
+    /// ```
+    fn json_elements(&self, list: &str, value: &str) -> Option<String> {
+        let _ = (list, value);
+        None
+    }
+
+    /// What comes after `SELECT` in a subquery that reads the elements of a list, also in one of its own, with a space at
+    /// its end. MySQL needs a hint there, and otherwise finds none.
+    fn hint_for_elements(&self) -> &'static str {
+        ""
+    }
+
     /// The SQL expression that asks a JSON document, the first of the `operands`, or `None` when the database cannot. The
     /// second one is an element as a document, or a path as a literal text. The answer is `of`.
     ///
@@ -440,6 +459,63 @@ fn quote_with(name: &str, quote: char) -> String {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Postgres;
 
+/// The value that a document is on PostgreSQL.
+fn value_of(document: &str, of: StoreType) -> String {
+    let text = format!("({document} #>> '{{}}')");
+    match (of, name_in_document(of)) {
+        // A `null` in the document is a value there.
+        (StoreType::Json, _) => format!("NULLIF({document}, 'null')"),
+        (_, Some(name)) => format!("CAST({text} AS {name})"),
+        (_, None) => text,
+    }
+}
+
+/// The type on PostgreSQL of a value in a document that is no text there.
+fn name_in_document(of: StoreType) -> Option<&'static str> {
+    Some(match of {
+        StoreType::Bool => "BOOLEAN",
+        StoreType::Int16 => "SMALLINT",
+        StoreType::Int32 => "INTEGER",
+        StoreType::Int64 => "BIGINT",
+        StoreType::Float32 => "REAL",
+        StoreType::Float64 => "DOUBLE PRECISION",
+        StoreType::Decimal => "NUMERIC",
+        StoreType::Date => "DATE",
+        StoreType::Time => "TIME",
+        StoreType::DateTime => "TIMESTAMP",
+        StoreType::Instant => "TIMESTAMP WITH TIME ZONE",
+        StoreType::Uuid => "UUID",
+        _ => return None,
+    })
+}
+
+/// Where the last step of the path `'$.a[0].b'` starts, when it is not the only one.
+fn last_step(path: &str) -> Option<usize> {
+    let (mut last, mut count, mut is_quoted) = (0, 0, false);
+    for (position, letter) in path.char_indices() {
+        match letter {
+            '"' => is_quoted = !is_quoted,
+            '.' | '[' if !is_quoted => (last, count) = (position, count + 1),
+            _ => {}
+        }
+    }
+    (count > 1).then_some(last)
+}
+
+/// The path `'$.a[0]."b c"'` as an array of texts, `'{"a","0","b c"}'`.
+fn path_array(path: &str) -> String {
+    let (mut parts, mut part, mut is_quoted) = (Vec::new(), String::new(), false);
+    for letter in path.trim_matches('\'').trim_start_matches('$').chars() {
+        match letter {
+            '"' => is_quoted = !is_quoted,
+            '.' | '[' | ']' if !is_quoted => parts.extend((!part.is_empty()).then(|| std::mem::take(&mut part))),
+            letter => part.push(letter),
+        }
+    }
+    parts.extend((!part.is_empty()).then_some(part));
+    format!("'{{{}}}'", parts.iter().map(|part| format!("\"{part}\"")).collect::<Vec<_>>().join(","))
+}
+
 impl Dialect for Postgres {
     fn quote_identifier(&self, name: &str) -> String {
         quote_with(name, '"')
@@ -453,29 +529,24 @@ impl Dialect for Postgres {
         "STRPOS"
     }
 
+    fn json_elements(&self, list: &str, value: &str) -> Option<String> {
+        Some(format!("(SELECT * FROM JSONB_ARRAY_ELEMENTS({list}) AS e({value}))"))
+    }
+
     fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
         Some(match (function, operands) {
             (JsonFunction::Contains, [list, element]) => format!("({list} @> CAST({element} AS JSONB))"),
             (JsonFunction::Length, [list]) => format!("JSONB_ARRAY_LENGTH({list})"),
-            (JsonFunction::Value, [document, path]) => {
-                let text = format!("(JSONB_PATH_QUERY_FIRST({document}, {path}) #>> '{{}}')");
-                let name = match of {
-                    StoreType::Bool => "BOOLEAN",
-                    StoreType::Int16 => "SMALLINT",
-                    StoreType::Int32 => "INTEGER",
-                    StoreType::Int64 => "BIGINT",
-                    StoreType::Float32 => "REAL",
-                    StoreType::Float64 => "DOUBLE PRECISION",
-                    StoreType::Decimal => "NUMERIC",
-                    StoreType::Date => "DATE",
-                    StoreType::Time => "TIME",
-                    StoreType::DateTime => "TIMESTAMP",
-                    StoreType::Instant => "TIMESTAMP WITH TIME ZONE",
-                    StoreType::Uuid => "UUID",
-                    StoreType::Json => return Some(format!("JSONB_PATH_QUERY_FIRST({document}, {path})")),
-                    _ => return Some(text),
+            (JsonFunction::Value, [document, path]) => value_of(&format!("JSONB_PATH_QUERY_FIRST({document}, {path})"), of),
+            (JsonFunction::Element, [element]) => value_of(element, of),
+            (JsonFunction::Set, [document, path, value]) => {
+                let value = match of {
+                    StoreType::Json => format!("CAST({value} AS JSONB)"),
+                    // `serde` writes these as texts.
+                    StoreType::Decimal | StoreType::Uuid => format!("TO_JSONB(CAST({value} AS TEXT))"),
+                    _ => format!("TO_JSONB(CAST({value} AS {}))", name_in_document(of).unwrap_or("TEXT")),
                 };
-                format!("CAST({text} AS {name})")
+                format!("JSONB_SET({document}, {}, COALESCE({value}, CAST('null' AS JSONB)))", path_array(path))
             }
             _ => return None,
         })
@@ -591,11 +662,37 @@ impl Dialect for Sqlite {
         format!("GROUP_CONCAT({text}, {separator})")
     }
 
-    fn json(&self, function: JsonFunction, operands: &[&str], _of: StoreType) -> Option<String> {
+    fn json_elements(&self, list: &str, _value: &str) -> Option<String> {
+        Some(format!("JSON_EACH({list})"))
+    }
+
+    fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
         Some(match (function, operands) {
+            // An element is a value of SQL there, unless it is a list or an object.
+            (JsonFunction::Element, [element]) if of == StoreType::Uuid => format!("UPPER({element})"),
+            (JsonFunction::Element, [element]) => (*element).to_owned(),
             (JsonFunction::Contains, [list, element]) => format!("EXISTS (SELECT 1 FROM JSON_EACH({list}) WHERE value = JSON_EXTRACT({element}, '$'))"),
             (JsonFunction::Length, [list]) => format!("JSON_ARRAY_LENGTH({list})"),
+            // `serde` writes lowercase letters, and a column has uppercase ones.
+            (JsonFunction::Value, [document, path]) if of == StoreType::Uuid => format!("UPPER(JSON_EXTRACT({document}, {path}))"),
             (JsonFunction::Value, [document, path]) => format!("JSON_EXTRACT({document}, {path})"),
+            (JsonFunction::Set, [document, path, value]) => {
+                let part = |value: &str| match of {
+                    StoreType::Json => format!("JSON({value})"),
+                    StoreType::Bool => format!("JSON(CASE {value} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END)"),
+                    StoreType::Uuid => format!("LOWER({value})"),
+                    _ => value.to_owned(),
+                };
+                match last_step(path) {
+                    // SQLite would make what is missing around the value, with nothing else in it.
+                    Some(last) => format!(
+                        "(SELECT CASE WHEN JSON_TYPE(d, {}') IN ('object', 'array') THEN JSON_SET(d, {path}, {}) ELSE d END FROM (SELECT {document} AS d, {value} AS v))",
+                        &path[..last],
+                        part("v")
+                    ),
+                    None => format!("JSON_SET({document}, {path}, {})", part(value)),
+                }
+            }
             _ => return None,
         })
     }
@@ -796,16 +893,29 @@ impl Dialect for MySql {
         format!("CAST({placeholder} AS {name})")
     }
 
+    fn json_elements(&self, list: &str, value: &str) -> Option<String> {
+        Some(format!("JSON_TABLE({list}, '$[*]' COLUMNS ({value} JSON PATH '$'))"))
+    }
+
+    /// MySQL 8.4 reads the function before the row whose list it is when it makes a semijoin of `EXISTS`.
+    fn hint_for_elements(&self) -> &'static str {
+        "/*+ NO_SEMIJOIN() */ "
+    }
+
     fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
         Some(match (function, operands) {
+            (JsonFunction::Element, [element]) => return self.json(JsonFunction::Value, &[element, "'$'"], of),
             (JsonFunction::Contains, [list, element]) => format!("JSON_CONTAINS({list}, {element})"),
             (JsonFunction::Length, [list]) => format!("JSON_LENGTH({list})"),
             (JsonFunction::Value, [document, path]) => {
+                if of == StoreType::Json {
+                    // What `NULLIF` returns is no document any more, but its bytes.
+                    let found = format!("JSON_EXTRACT({document}, {path})");
+                    return Some(format!("CASE WHEN JSON_TYPE({found}) <> 'NULL' THEN {found} END"));
+                }
                 // A `null` in the document is a value there.
                 let found = format!("NULLIF(JSON_EXTRACT({document}, {path}), CAST('null' AS JSON))");
                 match of {
-                    // What `NULLIF` returns is no document any more, but its bytes.
-                    StoreType::Json => format!("CONVERT({found} USING utf8mb4)"),
                     StoreType::Bool => format!("({found} = CAST('true' AS JSON))"),
                     StoreType::Int16 | StoreType::Int32 | StoreType::Int64 => format!("CAST({found} AS SIGNED)"),
                     StoreType::Float32 | StoreType::Float64 => format!("CAST({found} AS DOUBLE)"),
@@ -815,6 +925,15 @@ impl Dialect for MySql {
                     StoreType::DateTime | StoreType::Instant => format!("CAST(JSON_UNQUOTE({found}) AS DATETIME(6))"),
                     _ => format!("CONVERT(JSON_UNQUOTE({found}) USING utf8mb4)"),
                 }
+            }
+            (JsonFunction::Set, [document, path, value]) => {
+                let value = match of {
+                    StoreType::Json => format!("CAST({value} AS JSON)"),
+                    StoreType::Bool => format!("CAST(CASE {value} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END AS JSON)"),
+                    StoreType::Decimal | StoreType::Uuid => format!("CAST({value} AS CHAR)"),
+                    _ => (*value).to_owned(),
+                };
+                format!("JSON_SET({document}, {path}, {value})")
             }
             _ => return None,
         })

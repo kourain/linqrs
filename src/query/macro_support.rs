@@ -11,7 +11,9 @@ pub use super::many_to_many::{ManyToMany, links, links_mut};
 #[cfg(feature = "dbctx")]
 pub use super::many_to_many::table_between;
 pub use super::owned::{Columns, Is, IsSome, Own, OwnedColumns, OwnedField, Part, Reach, bytes, check_names, count, names, size, stores, types, unknown_variant, variant_column, variant_row, zeros};
-pub use super::navigation::{ManyRelated, Memory, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
+pub use super::navigation::{FoundRows, ManyRelated, Memory, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
+#[cfg(feature = "json")]
+pub use super::json::{Elements, JsonColumn, JsonPart, JsonPlace, variant_of_name};
 #[cfg(feature = "dbctx")]
 pub use super::filters::{ContextFilters, TableFilters};
 #[cfg(feature = "dbctx")]
@@ -313,6 +315,12 @@ pub fn navigate<N: Reach, R: Through>(place: &N, take: impl FnOnce(&N::Columns) 
     place.reach(take)
 }
 
+/// `p.tags[0]`, an element of a list in a document.
+#[cfg(feature = "json")]
+pub fn element<L: Elements>(list: &L, index: usize) -> JsonColumn<L::Element> {
+    list.element(index)
+}
+
 /// The same for the column that `set` changes, which is one of the entity itself.
 pub fn own<N: Own, R>(place: &N, take: impl FnOnce(&N::Columns) -> R) -> R {
     place.own(take)
@@ -329,13 +337,13 @@ pub fn is_some_of<V: ?Sized>(place: &impl IsSome<V>, value: &V) -> Expr<bool> {
 }
 
 /// How to find the entities of a navigation such as `b.posts`.
-pub fn related<N: ManyRelated>(navigation: &N) -> RelatedKeys<N::Entity> {
+pub fn related<N: ManyRelated>(navigation: &N) -> N::Rows {
     navigation.rows()
 }
 
 /// The query of these entities, `depth` closures inside of the one whose parameter has them.
-pub fn related_rows<T: Entity>(keys: RelatedKeys<T>, depth: usize) -> Queryable<T> {
-    keys.into_query(depth)
+pub fn related_rows<K: FoundRows>(rows: K, depth: usize) -> Queryable<K::Row> {
+    rows.into_query(depth)
 }
 
 pub fn null<T>() -> Expr<Option<T>> {

@@ -176,12 +176,13 @@ impl<T> fmt::Debug for OwnedColumns<T> {
 pub struct Part<C>(pub C);
 
 /// What a path in a query closure goes through before its last name: a navigation to one entity, as in
-/// `p.blog.name`, or an owned field, as in `o.address.city`.
+/// `p.blog.name`, an owned field, as in `o.address.city`, or a JSON document, as in `p.details.views`.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no columns for a query closure to use",
-    label = "this is no navigation to one entity, and no owned field",
-    note = "`p.blog.name` needs a field `blog` of type `Option<Blog>` or `Blog`; a `Vec<Post>` is a query of its rows, as in `b.posts.where_(|p| p.stars > 3).any()`"
+    label = "this is no navigation to one entity, no owned field, and no `Json<T>` of a `T` that derives `JsonType`",
+    note = "`p.blog.name` needs a field `blog` of type `Option<Blog>` or `Blog`; a `Vec<Post>` is a query of its rows, as in `b.posts.where_(|p| p.stars > 3).any()`",
+    note = "`p.details.views` needs a field `details` of type `Json<Details>`, and `#[derive(JsonType)]` on `Details`"
 )]
 pub trait Reach {
     type Columns;

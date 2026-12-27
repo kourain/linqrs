@@ -186,7 +186,9 @@ pub use queryable::{JoinOperand, Ordered, QueryOperand, Queryable, Scalar, Unord
 pub use raw::{RawSql, SqlPart, SqlRow, SqlRows};
 pub use required::Required;
 #[cfg(feature = "json")]
-pub use json::Json;
+pub use json::{Json, JsonType};
+#[cfg(feature = "json")]
+pub use linqrs_macros::JsonType;
 pub use row::{ColumnDefault, FromRow, FromValue, QueryError, RowReader, StoreType};
 #[cfg(feature = "sea-query")]
 pub use sea::SeaQuery;

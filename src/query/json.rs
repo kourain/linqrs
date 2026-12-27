@@ -1,13 +1,17 @@
 //! Columns that hold a JSON document, like a complex type with `ToJson()` or a list of values in Entity Framework.
 
+use std::fmt;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::expr::{Function, JsonFunction, Node};
-use super::macro_support::{self, Contains, Length, PartOf};
-use super::{Expr, FromValue, SqlValue, StoreType, Value};
+use super::expr::{Assignment, SetColumn};
+use super::joins::Hop;
+use super::macro_support::{self, Contains, FoundRows, Is, IsSome, Length, ManyRelated, Own, Parameter, PartOf, Reach, Through};
+use super::{Column, Expr, FromRow, FromValue, IntoExpr, QueryModel, QuerySource, Queryable, Source, SqlValue, StoreType, Value, ValueKind};
 
 /// A document in one column: a struct, a list or anything else that `serde` reads and writes. It is `jsonb` on PostgreSQL,
 /// `json` on MySQL and a text on SQLite.
@@ -124,4 +128,419 @@ pub fn json_value<T: FromValue, D>(document: Expr<Json<D>>, path: Expr<String>) 
         "the path of json_value is a literal such as \"$.author.name\", without `'` and `\\`"
     );
     macro_support::call(Function::Json(JsonFunction::Value, T::STORE), vec![document.into_node(), path])
+}
+
+/// A struct or enum inside of a document, so that a query closure goes into it: `p.details.author.name`, like the
+/// properties of a complex type with `ToJson()`. `#[derive(JsonType)]` implements it.
+///
+/// ```no_run
+/// use linqrs::query::{Entity, Json, JsonType, Queryable, Sqlite};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize, JsonType)]
+/// struct Details { views: i32, author: Author }
+///
+/// #[derive(Serialize, Deserialize, JsonType)]
+/// #[serde(rename_all = "camelCase")]
+/// struct Author { full_name: String }
+///
+/// #[derive(Entity)]
+/// #[entity(table = "posts")]
+/// struct Post { id: i64, details: Json<Details> }
+///
+/// let sql = linqrs::query!(Post::query().where_(|p| p.details.author.full_name == "Ann")).to_sql(&Sqlite);
+/// assert!(sql.sql.contains(r#"JSON_EXTRACT("details", '$.author.fullName') = ?"#));
+/// ```
+#[diagnostic::on_unimplemented(message = "a query closure does not know the fields of `{Self}`", note = "derive `JsonType` for a struct in a JSON document")]
+pub trait JsonType: Sized {
+    /// Its fields, as a query closure uses them.
+    type Fields;
+
+    #[doc(hidden)]
+    fn fields(place: &JsonPlace) -> Self::Fields;
+}
+
+impl<T: JsonType> JsonType for Option<T> {
+    type Fields = T::Fields;
+
+    fn fields(place: &JsonPlace) -> T::Fields {
+        T::fields(place)
+    }
+}
+
+impl<T: JsonType> JsonType for Box<T> {
+    type Fields = T::Fields;
+
+    fn fields(place: &JsonPlace) -> T::Fields {
+        T::fields(place)
+    }
+}
+
+/// What a document has for a field of this type, as a value in a query.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "a query cannot use a `{Self}` inside of a JSON document",
+    note = "derive `JsonType` for a struct or an enum of your own, or name the type yourself with `functions::json_value::<T, _>(p.details, \"$.path\")`"
+)]
+pub trait JsonPart {
+    type Type: FromRow;
+
+    /// What the closure of a query receives for an element of a list: the fields of a struct, or the value.
+    type Element;
+
+    fn element(place: &JsonPlace) -> Self::Element;
+}
+
+/// For what has no fields.
+macro_rules! element_is_a_value {
+    () => {
+        type Element = JsonColumn<Self>;
+
+        fn element(place: &JsonPlace) -> JsonColumn<Self> {
+            place.flattened()
+        }
+    };
+}
+
+macro_rules! impl_json_part {
+    ($($type:ty),+) => {
+        $(impl JsonPart for $type {
+            type Type = $type;
+
+            element_is_a_value!();
+        })+
+    };
+}
+
+impl_json_part!(bool, i8, i16, i32, i64, u8, u16, u32, f32, f64, String);
+#[cfg(feature = "uuid")]
+impl_json_part!(uuid::Uuid);
+#[cfg(feature = "rust_decimal")]
+impl_json_part!(rust_decimal::Decimal);
+
+impl<T: JsonPart> JsonPart for Option<T>
+where
+    Option<T::Type>: FromRow,
+{
+    type Type = Option<T::Type>;
+
+    element_is_a_value!();
+}
+
+impl<T: JsonPart> JsonPart for Box<T> {
+    type Type = T::Type;
+    type Element = T::Element;
+
+    fn element(place: &JsonPlace) -> T::Element {
+        T::element(place)
+    }
+}
+
+impl<T: DeserializeOwned> JsonPart for Vec<T> {
+    type Type = Json<Vec<T>>;
+
+    element_is_a_value!();
+}
+
+impl JsonPart for serde_json::Value {
+    type Type = Json<serde_json::Value>;
+
+    element_is_a_value!();
+}
+
+impl<K, V, S> JsonPart for std::collections::HashMap<K, V, S>
+where
+    std::collections::HashMap<K, V, S>: DeserializeOwned,
+{
+    type Type = Json<std::collections::HashMap<K, V, S>>;
+
+    element_is_a_value!();
+}
+
+impl<K, V> JsonPart for std::collections::BTreeMap<K, V>
+where
+    std::collections::BTreeMap<K, V>: DeserializeOwned,
+{
+    type Type = Json<std::collections::BTreeMap<K, V>>;
+
+    element_is_a_value!();
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Field(&'static str),
+    Element(usize),
+}
+
+/// How deep a path in a closure goes into a document.
+const DEEPEST: usize = 12;
+
+/// A place in the document of a column.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct JsonPlace {
+    name: &'static str,
+    table: Option<u8>,
+    nullable: bool,
+    steps: [Step; DEEPEST],
+    count: usize,
+    /// Whether the document is an element of a list, which may be a value of its own.
+    is_element: bool,
+}
+
+impl JsonPlace {
+    fn of<T>(column: &Column<T>) -> Self {
+        JsonPlace {
+            name: column.name(),
+            table: column.table(),
+            nullable: column.is_nullable(),
+            steps: [Step::Element(0); DEEPEST],
+            count: 0,
+            is_element: false,
+        }
+    }
+
+    /// The value there, which is a `T`.
+    fn value<T: JsonPart>(&self) -> Node {
+        if self.is_element && self.count == 0 {
+            return call(JsonFunction::Element, T::Type::STORE, vec![self.document()]);
+        }
+        call(JsonFunction::Value, T::Type::STORE, vec![self.document(), self.path()])
+    }
+
+    /// The field that has this name in the document.
+    pub fn field<T>(&self, name: &'static str) -> JsonColumn<T> {
+        self.step(Step::Field(name))
+    }
+
+    /// The fields of a flattened struct, which are beside those of the one around it.
+    pub fn flattened<T>(&self) -> JsonColumn<T> {
+        JsonColumn { place: *self, _type: PhantomData }
+    }
+
+    fn step<T>(&self, step: Step) -> JsonColumn<T> {
+        assert!(self.count < DEEPEST, "a path in a query closure goes at most {DEEPEST} steps into a JSON document");
+        let mut place = *self;
+        place.steps[place.count] = step;
+        place.count += 1;
+        JsonColumn { place, _type: PhantomData }
+    }
+
+    fn document(&self) -> Node {
+        Node::Column { table: self.table, name: self.name, kind: ValueKind::Plain, store: StoreType::Json, nullable: self.nullable }
+    }
+
+    fn path(&self) -> Node {
+        let mut path = "$".to_owned();
+        for step in &self.steps[..self.count] {
+            match step {
+                Step::Field(name) if name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_') && name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_') => {
+                    path.push('.');
+                    path.push_str(name);
+                }
+                Step::Field(name) => path.push_str(&format!(".\"{name}\"")),
+                Step::Element(index) => path.push_str(&format!("[{index}]")),
+            }
+        }
+        Node::Value(Value::Text(path))
+    }
+}
+
+/// A value inside of a document, as a query closure uses it: `p.details.views`.
+#[doc(hidden)]
+pub struct JsonColumn<T> {
+    place: JsonPlace,
+    _type: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for JsonColumn<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for JsonColumn<T> {}
+
+impl<T> fmt::Debug for JsonColumn<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonColumn").field("name", &self.place.name).field("path", &self.place.path()).finish()
+    }
+}
+
+impl<T: JsonPart> IntoExpr for JsonColumn<T> {
+    type Type = T::Type;
+
+    fn into_expr(self) -> Expr<T::Type> {
+        Expr::new(self.place.value::<T>())
+    }
+}
+
+/// The parameter of a closure that is an element of a list: `p.tags.where_(|tag| tag.starts_with("r"))`.
+impl<T: JsonPart> Parameter for JsonColumn<T> {
+    type Type = T::Type;
+
+    fn column(&self) -> Expr<T::Type> {
+        self.into_expr()
+    }
+}
+
+impl<T: JsonPart> JsonColumn<T> {
+    /// Sets the value in the document, and leaves the rest of that as it is, like `SetProperty` with a property of a
+    /// complex type.
+    pub fn set(self, value: Expr<T::Type>) -> Assignment {
+        let value = call(JsonFunction::Set, T::Type::STORE, vec![self.place.document(), self.place.path(), value.into_node()]);
+        Assignment::new(self.place.name, StoreType::Json, value)
+    }
+}
+
+impl<T: JsonPart<Type = V>, V> SetColumn<V> for JsonColumn<T> {
+    fn assign(self, value: Expr<V>) -> Assignment {
+        self.set(value)
+    }
+}
+
+impl<T: JsonPart, V: SqlValue<T::Type> + ?Sized> Is<V> for JsonColumn<T> {
+    fn is(&self, value: &V) -> Expr<bool> {
+        macro_support::eq((*self).into_expr(), Expr::new(Node::Value(value.to_value())))
+    }
+}
+
+impl<T: JsonPart, V: SqlValue<T::Type> + ?Sized> IsSome<V> for JsonColumn<Option<T>>
+where
+    Option<T>: JsonPart,
+{
+    fn is_some(&self, value: &V) -> Expr<bool> {
+        macro_support::eq((*self).into_expr(), Expr::new(Node::Value(value.to_value())))
+    }
+}
+
+/// What a closure goes into: a column with a document, or a part of one.
+macro_rules! impl_reach {
+    ($(<$name:ident> $column:ty: $place:expr;)+) => {
+        $(impl<$name: JsonType> Reach for $column {
+            type Columns = $name::Fields;
+
+            fn reach<R: Through>(&self, take: impl FnOnce(&Self::Columns) -> R) -> R {
+                take(&$name::fields(&$place(self)))
+            }
+        }
+
+        impl<$name: JsonType> Own for $column {
+            type Columns = $name::Fields;
+
+            fn own<R>(&self, take: impl FnOnce(&Self::Columns) -> R) -> R {
+                take(&$name::fields(&$place(self)))
+            }
+        })+
+    };
+}
+
+impl_reach! {
+    <T> Column<Json<T>>: JsonPlace::of;
+    <T> Column<Option<Json<T>>>: JsonPlace::of;
+    <T> JsonColumn<T>: |column: &JsonColumn<T>| column.place;
+}
+
+/// A list in a document, whose elements a closure takes by their position: `p.tags[0]`.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(message = "a query cannot take an element of `{Self}` by its position", note = "`p.tags[0]` needs a `Json<Vec<T>>`, or a `Vec<T>` in a document")]
+pub trait Elements {
+    type Element;
+
+    fn element(&self, index: usize) -> JsonColumn<Self::Element>;
+}
+
+macro_rules! impl_elements {
+    ($($column:ty: $place:expr;)+) => {
+        $(impl<T> Elements for $column {
+            type Element = T;
+
+            fn element(&self, index: usize) -> JsonColumn<T> {
+                $place(self).step(Step::Element(index))
+            }
+        })+
+    };
+}
+
+impl_elements! {
+    Column<Json<Vec<T>>>: JsonPlace::of;
+    Column<Option<Json<Vec<T>>>>: JsonPlace::of;
+    JsonColumn<Vec<T>>: |column: &JsonColumn<Vec<T>>| column.place;
+    JsonColumn<Option<Vec<T>>>: |column: &JsonColumn<Option<Vec<T>>>| column.place;
+}
+
+/// The elements of a list in a document as the rows of a query, whose closures receive the fields of a struct, or the value
+/// itself.
+#[doc(hidden)]
+pub struct Element<T>(PhantomData<fn() -> T>);
+
+impl<T: JsonPart> QuerySource for Element<T> {
+    type Columns = T::Element;
+
+    const TABLES: u8 = 1;
+
+    fn columns_at(first: Option<u8>) -> T::Element {
+        T::element(&JsonPlace {
+            name: "value",
+            table: first,
+            nullable: true,
+            steps: [Step::Element(0); DEEPEST],
+            count: 0,
+            is_element: true,
+        })
+    }
+}
+
+/// How a closure finds the elements of a list: `p.items.any()`.
+#[doc(hidden)]
+pub struct ElementRows<T> {
+    list: Node,
+    _type: PhantomData<fn() -> T>,
+}
+
+impl<T> Through for ElementRows<T> {
+    fn through(self, table: Option<u8>, hop: Hop) -> Self {
+        ElementRows { list: self.list.through(table, hop), ..self }
+    }
+}
+
+impl<T: JsonPart> FoundRows for ElementRows<T> {
+    type Row = Element<T>;
+
+    fn into_query(self, depth: usize) -> Queryable<Element<T>> {
+        let list = (0..=depth).fold(self.list, |list, _| Node::Outer(Box::new(list)));
+        Queryable::from_parts(QueryModel::new(Source::Elements { list: Box::new(list), alias: None }), ())
+    }
+}
+
+macro_rules! impl_elements_as_rows {
+    ($($column:ty: $list:expr;)+) => {
+        $(impl<T: JsonPart> ManyRelated for $column {
+            type Rows = ElementRows<T>;
+
+            fn rows(&self) -> ElementRows<T> {
+                ElementRows { list: $list(self), _type: PhantomData }
+            }
+        })+
+    };
+}
+
+impl_elements_as_rows! {
+    Column<Json<Vec<T>>>: |column: &Column<Json<Vec<T>>>| column.into_expr().into_node();
+    Column<Option<Json<Vec<T>>>>: |column: &Column<Option<Json<Vec<T>>>>| column.into_expr().into_node();
+    JsonColumn<Vec<T>>: |column: &JsonColumn<Vec<T>>| list_at(&column.place);
+    JsonColumn<Option<Vec<T>>>: |column: &JsonColumn<Option<Vec<T>>>| list_at(&column.place);
+}
+
+fn list_at(place: &JsonPlace) -> Node {
+    place.value::<serde_json::Value>()
+}
+
+/// The variant of an enum with these `names` in a document.
+#[doc(hidden)]
+pub fn variant_of_name(value: &Value, names: &[&str]) -> Option<usize> {
+    match value {
+        Value::Text(text) => names.iter().position(|name| name == text),
+        _ => None,
+    }
 }

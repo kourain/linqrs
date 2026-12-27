@@ -111,7 +111,7 @@ impl Source {
     fn has(&self, table: Option<u8>, name: &str) -> bool {
         match self {
             // An entity written by hand may use columns that it does not read.
-            Source::Table { alias, .. } | Source::Sql { alias, .. } => *alias == table,
+            Source::Table { alias, .. } | Source::Sql { alias, .. } | Source::Elements { alias, .. } => *alias == table,
             Source::Subquery { query, alias } => *alias == table && query.returns(name),
             Source::Join { left, right, .. } => left.has(table, name) || right.has(table, name),
             Source::Compound { left, .. } => table.is_none() && left.returns(name),
@@ -150,7 +150,7 @@ impl Nulls {
                     collect(left, is_optional || *kind == JoinKind::Right, tables);
                     collect(right, is_optional || *kind == JoinKind::Left, tables);
                 }
-                Source::Table { alias: Some(table), .. } | Source::Subquery { alias: Some(table), .. } | Source::Sql { alias: Some(table), .. } if is_optional => {
+                Source::Table { alias: Some(table), .. } | Source::Subquery { alias: Some(table), .. } | Source::Sql { alias: Some(table), .. } | Source::Elements { alias: Some(table), .. } if is_optional => {
                     tables.push(*table);
                 }
                 _ => {}
@@ -303,7 +303,7 @@ impl Nulls {
             Node::Function(function, args) => {
                 let (args, nulls): (Vec<_>, Vec<_>) = args.into_iter().map(|arg| self.value(arg)).unzip();
                 // A document may have nothing at a path.
-                let is_optional = matches!(function, Function::Json(super::JsonFunction::Value, _) | Function::Find);
+                let is_optional = matches!(function, Function::Json(super::JsonFunction::Value | super::JsonFunction::Element, _) | Function::Find);
                 (Node::Function(function, args), is_optional || nulls.contains(&true))
             }
             Node::Aggregate(function, Some(argument)) => {

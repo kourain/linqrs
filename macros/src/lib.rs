@@ -4,6 +4,7 @@ mod constraint;
 mod db_enum;
 mod dbctx;
 mod entity;
+mod json_type;
 mod migrations;
 mod navigation;
 mod owned;
@@ -230,6 +231,37 @@ pub fn derive_db_enum(input: TokenStream) -> TokenStream {
 pub fn derive_owned(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     owned::expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Lets a query closure go into a struct in a `Json<T>` column, as in `p.details.author.name`, and use an enum there, like
+/// a complex type with `ToJson()` in Entity Framework. It needs the feature `json`.
+///
+/// The names in the document are those of `serde`: it reads `#[serde(rename = "...")]`, `rename_all` and `flatten`. A
+/// field that `serde` skips, or writes with a function of yours, is none for a query. A struct has named fields, or one
+/// without a name. An enum has variants without fields, whose names are what the document has.
+///
+/// ```no_run
+/// use linqrs::query::{Entity, Json, JsonType, Queryable, Sqlite};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize, JsonType)]
+/// struct Details { state: State, tags: Vec<String> }
+///
+/// #[derive(Serialize, Deserialize, JsonType)]
+/// #[serde(rename_all = "lowercase")]
+/// enum State { Draft, Public }
+///
+/// #[derive(Entity)]
+/// #[entity(table = "posts")]
+/// struct Post { id: i64, details: Json<Details> }
+///
+/// let sql = linqrs::query!(Post::query().where_(|p| p.details.state == State::Public)).to_sql(&Sqlite);
+/// assert!(sql.sql.contains(r#"JSON_EXTRACT("details", '$.state') = ?"#));
+/// ```
+#[proc_macro_derive(JsonType)]
+pub fn derive_json_type(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    json_type::expand(&input).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Implements `DbContext` for a struct of `Table<E, S>` fields on one source `S`, like an

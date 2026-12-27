@@ -476,16 +476,25 @@ impl<T: EntityValues> IntoExpr for RequiredNavigation<T> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` holds no list of related entities, so it is no query in a closure",
     label = "this is no navigation to many entities",
-    note = "`b.posts.any()` needs a field `posts` of type `Vec<Post>`; the columns of a navigation to one entity are used as in `p.blog.name`"
+    note = "`b.posts.any()` needs a field `posts` of type `Vec<Post>` or `Json<Vec<Post>>`; the columns of a navigation to one entity are used as in `p.blog.name`"
 )]
 pub trait ManyRelated {
-    type Entity: Entity;
+    type Rows: FoundRows;
 
-    fn rows(&self) -> RelatedKeys<Self::Entity>;
+    fn rows(&self) -> Self::Rows;
+}
+
+/// How a closure finds the rows that belong to an entity.
+#[doc(hidden)]
+pub trait FoundRows: Through {
+    type Row;
+
+    /// The query of these rows, in a closure `depth` closures inside of the one whose parameter has them.
+    fn into_query(self, depth: usize) -> Queryable<Self::Row>;
 }
 
 impl<T: Entity> ManyRelated for Navigation<T, Vec<T>> {
-    type Entity = T;
+    type Rows = RelatedKeys<T>;
 
     fn rows(&self) -> RelatedKeys<T> {
         RelatedKeys {
@@ -518,10 +527,10 @@ impl<T> Through for RelatedKeys<T> {
     }
 }
 
-impl<T: Entity> RelatedKeys<T> {
-    /// The query of the related entities, in a closure `depth` closures inside of the one whose
-    /// parameter has the navigation.
-    pub(crate) fn into_query(self, depth: usize) -> Queryable<T> {
+impl<T: Entity> FoundRows for RelatedKeys<T> {
+    type Row = T;
+
+    fn into_query(self, depth: usize) -> Queryable<T> {
         let mut query = T::query();
         let model = query.model_mut();
         let equal = |name, key| Node::Binary(BinaryOp::Eq, Box::new(column(name, None)), Box::new(key));

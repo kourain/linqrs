@@ -37,7 +37,7 @@ pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
     assert!(!assignments.is_empty(), "execute_update needs at least one `set`");
     // Not every database can join a table to the one that it updates.
     let filters = context_of(model);
-    let assignments: Vec<Assignment> = assignments.into_iter().map(|assignment| assignment.map(|value| value.with_subqueries(&filters))).collect();
+    let assignments = in_one_document(assignments).into_iter().map(|assignment| assignment.map(|value| value.with_subqueries(&filters))).collect::<Vec<_>>();
     let mut writer = Writer::about(dialect, table);
     writer.sql.push_str("UPDATE ");
     writer.identifier(table);
@@ -57,6 +57,34 @@ pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
     });
     writer.rows_of(table, key, model);
     writer.finish()
+}
+
+/// Puts what is set in the same document into one assignment, since a statement sets a column once.
+fn in_one_document(assignments: Vec<Assignment>) -> Vec<Assignment> {
+    fn is_set(node: &Node) -> bool {
+        matches!(node, Node::Function(Function::Json(JsonFunction::Set, _), _))
+    }
+
+    /// Puts `document` in the place of the column around which the changes of `node` are.
+    fn onto(node: Node, document: Node) -> Node {
+        match node {
+            Node::Function(function, mut args) if matches!(function, Function::Json(JsonFunction::Set, _)) => {
+                let inner = std::mem::replace(&mut args[0], Node::Value(Value::Null));
+                args[0] = onto(inner, document);
+                Node::Function(function, args)
+            }
+            _ => document,
+        }
+    }
+
+    let mut all: Vec<Assignment> = Vec::with_capacity(assignments.len());
+    for assignment in assignments {
+        match all.iter_mut().find(|earlier| earlier.column() == assignment.column()) {
+            Some(earlier) if is_set(assignment.value()) => *earlier = earlier.clone().map(|document| onto(assignment.value().clone(), document)),
+            _ => all.push(assignment),
+        }
+    }
+    all
 }
 
 /// Whether the columns `key` have the values of one of the `keys`.
@@ -204,7 +232,7 @@ fn kind_of(node: &Node) -> ValueKind {
             DateMath::Between | DateMath::AddDurations | DateMath::SubtractDurations | DateMath::Of(_) => ValueKind::Duration,
             DateMath::Whole(_) | DateMath::Seconds => ValueKind::Plain,
         },
-        Node::Function(Function::Json(JsonFunction::Value, store), _) => match store {
+        Node::Function(Function::Json(JsonFunction::Value | JsonFunction::Element, store), _) => match store {
             StoreType::Decimal => ValueKind::Decimal,
             StoreType::Duration => ValueKind::Duration,
             _ => ValueKind::Plain,
@@ -252,6 +280,7 @@ fn type_of(node: &Node) -> StoreType {
             Function::DatePart(DatePart::Date) => StoreType::Date,
             Function::DatePart(DatePart::Time) => StoreType::Time,
             Function::DatePart(_) => StoreType::Int32,
+            Function::Json(JsonFunction::Set, _) => StoreType::Json,
             Function::Json(_, store) => *store,
             Function::DateMath(DateMath::After | DateMath::Before | DateMath::AddMonths, of) => *of,
             Function::DateMath(DateMath::Whole(_), _) => StoreType::Int64,
@@ -610,6 +639,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         let keys = keys.iter().chain(&state.group_by).filter(|key| is_numbered && has_value(key)).map(|key| (key.clone(), None)).collect();
         let repeated = std::mem::replace(&mut self.repeated, keys);
         self.sql.push_str("SELECT ");
+        self.hint(state, is_subquery);
         if state.distinct {
             self.sql.push_str("DISTINCT ");
         }
@@ -700,7 +730,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 writer.qualifier(*alias);
                 writer.identifier(column);
             }),
-            Source::Subquery { alias, .. } => {
+            Source::Subquery { alias, .. } | Source::Elements { alias, .. } => {
                 self.qualifier(*alias);
                 self.sql.push('*');
             }
@@ -746,6 +776,15 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 self.sql.push(')');
                 self.table_name(*alias);
             }
+            Source::Elements { list, alias } => {
+                let list = self.text(list);
+                let before = std::mem::take(&mut self.sql);
+                self.identifier("value");
+                let column = std::mem::replace(&mut self.sql, before);
+                self.sql.push_str(&self.dialect.json_elements(&list, &column).expect(NO_JSON));
+                // The names of the columns of a function come after its own on PostgreSQL.
+                self.table_name(*alias);
+            }
         }
     }
 
@@ -759,9 +798,19 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         }
     }
 
+    /// What the database is told about a subquery in an expression that reads the elements of a list, also in one of its own.
+    fn hint(&mut self, model: &QueryModel, is_subquery: bool) {
+        let hint = self.dialect.hint_for_elements();
+        if is_subquery && !hint.is_empty() && model.has_elements() {
+            self.sql.push_str(hint);
+        }
+    }
+
     /// All rows of `model` as a subquery of their own.
     fn derived(&mut self, model: &QueryModel, is_subquery: bool) {
-        self.sql.push_str("SELECT * FROM (");
+        self.sql.push_str("SELECT ");
+        self.hint(model, is_subquery);
+        self.sql.push_str("* FROM (");
         self.rows(model, is_subquery);
         self.sql.push(')');
         self.new_name();
@@ -1176,6 +1225,14 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Node::Function(Function::Json(function, store), args) => {
                 let document = self.text(&args[0]);
                 let answer = match (function, args.get(1)) {
+                    (JsonFunction::Set, Some(Node::Value(Value::Text(path)))) => {
+                        let before = std::mem::take(&mut self.sql);
+                        // A decimal is a text in a document, and need not become a number before.
+                        let of = if *store == StoreType::Decimal && matches!(args[2], Node::Value(_)) { StoreType::Text } else { *store };
+                        self.beside(of, true, |writer| writer.node(&args[2]));
+                        let value = std::mem::replace(&mut self.sql, before);
+                        self.dialect.json(*function, &[&document, &format!("'{path}'"), &value], *store)
+                    }
                     // The path is part of the statement, since not every database takes a parameter there.
                     (JsonFunction::Value, Some(Node::Value(Value::Text(path)))) => self.dialect.json(*function, &[&document, &format!("'{path}'")], *store),
                     (_, Some(part)) => {

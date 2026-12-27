@@ -1560,18 +1560,23 @@ let moved = query!(db.order.where_(|o| o.id == 7).execute_update_async(|o| o.shi
 With the feature `json`, a field `Json<T>` is a column that holds a document, like a complex type with `ToJson()` or a list of values in Entity Framework. `T` is what `serde` reads and writes: a struct, a `Vec`, a map or a `serde_json::Value`. The column is `jsonb` on PostgreSQL, `json` on MySQL and `TEXT` on SQLite.
 
 ```rust
-use linqrs::query::{Json, functions};
+use linqrs::query::{Json, JsonType};
+
+#[derive(Serialize, Deserialize, JsonType)]
+struct Details { views: i32, author: Author, items: Vec<Item> }     // Author and Item derive the same
 
 #[derive(Entity)]
 #[entity(table = "posts")]
 struct Post {
     id: i64,
     tags: Json<Vec<String>>,
-    details: Json<Details>,        // #[derive(Serialize, Deserialize)] struct Details { views: i32, author: Author }
+    details: Json<Details>,
 }
 
 let rust = query!(db.post.where_(|p| p.tags.contains("rust") && p.tags.len() > 1)).to_list()?;
-let popular = query!(db.post.where_(|p| functions::json_value::<i32, _>(p.details, "$.views") > Some(100))).to_list()?;
+let popular = query!(db.post.where_(|p| p.details.views > 100 && p.details.author.name == "Ann")).to_list()?;
+let costly = query!(db.post.where_(|p| p.details.items.where_(|i| i.price > 9.5).any())).to_list()?;
+query!(db.post.where_(|p| p.id == 1).execute_update(|p| p.details.views.set(p.details.views + 1)))?;
 
 post.tags.push("new".into());      // a `Json<T>` derefs to its `T`
 db.post.update(&post);
@@ -1581,11 +1586,17 @@ db.post.update(&post);
 | --- | --- |
 | `List<string> Tags { get; set; }` | `tags: Json<Vec<String>>` |
 | `p.Tags.Contains("rust")`, `p.Tags.Count > 1`, `!p.Tags.Any()` | `p.tags.contains("rust")`, `p.tags.len() > 1`, `p.tags.is_empty()` |
-| `ComplexProperty(p => p.Details, d => d.ToJson())` | `details: Json<Details>` |
-| `p.Details.Views > 100`, `EF.Functions.JsonValue(...)` | `functions::json_value::<i32, _>(p.details, "$.views") > Some(100)`, an `Option`, since a document may have nothing there |
+| `ComplexProperty(p => p.Details, d => d.ToJson())` | `details: Json<Details>`, and `#[derive(JsonType)]` on `Details` |
+| `p.Details.Author.Name == "Ann"`, `p.Tags[0]` | `p.details.author.name == "Ann"`, `p.tags[0]` |
+| `p.Details.Items.Any(i => i.Price > 9.5)`, `p.Details.Items.Count(...)` | `p.details.items.where_(\|i\| i.price > 9.5).any()`, `....count()`, and the other operators of a [navigation](#loading-related-rows) to many |
+| `SetProperty(p => p.Details.Views, 5)` | `p.details.views.set(5)` |
+| `EF.Functions.JsonValue(...)` | `functions::json_value::<i32, _>(p.details, "$.views") > Some(100)`, for a type without `JsonType` |
 
-- The path is a literal text in the closure. The compiler does not check it against `T`, where Entity Framework translates the properties.
-- `update` writes the whole document when something in it has changed, and so does `set` in `execute_update`. Entity Framework can write one property of it.
+- `JsonType` takes the names from `serde`: it knows `rename`, `rename_all` and `flatten`. A query cannot use a field that `serde` skips or writes with a function of yours. An enum without fields in its variants is compared as a value: `p.details.state == State::Public`. Dates in a document need `json_value`, since their form there is a matter of `serde`.
+- What is missing in a document is `NULL`, also below an `Option`: `p.details.author.name` of a post without an author is not `"Ann"`, and `p.details.author == None` finds that post.
+- `p.tags[9]` is `NULL` after the end of the list. The position is a value of the program and part of the SQL.
+- `set` leaves the rest of the document as it is, and does nothing where the struct or list around the value is missing. `p.tags[9].set(...)` after the end is left to the database: PostgreSQL and MySQL add the value to the list.
+- `update` writes the whole document when something in it has changed, where Entity Framework writes one property if only that has changed.
 - Npgsql stores a `List<string>` as an array, `text[]`. Here it is `jsonb`, so a table that Entity Framework has made needs a type of your own.
 - The names of a map are written in their order, so that a `HashMap` with the same content is no change.
 

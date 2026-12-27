@@ -176,3 +176,6 @@ required-features = ["dbctx", "db-sqlite", "db-sqlite-async"]
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+# How serde writes them into a JSON document.
+rust_decimal = { version = "1", default-features = false, features = ["serde"] }
+uuid = { version = "1", default-features = false, features = ["serde"] }
