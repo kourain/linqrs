@@ -95,6 +95,8 @@ mod row;
 mod scope;
 mod semantics;
 #[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
+mod reverse;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
 mod scaffold;
 #[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
 mod server_diff;

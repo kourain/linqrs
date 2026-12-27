@@ -84,6 +84,16 @@ impl<C: AsyncDriver> BlockingConnection<C> {
         self.wait(self.connection.execute_sql_async(sql))
     }
 
+    /// Writes the entities for the tables of the database, like `dotnet ef dbcontext scaffold`. See
+    /// [`scaffold_async`](SharedConnection::scaffold_async).
+    ///
+    /// ```ignore
+    /// std::fs::write("src/model.rs", conn.scaffold("ShopDb", &[])?)?;
+    /// ```
+    pub fn scaffold(&self, context: &str, tables: &[&str]) -> Result<String, QueryError> {
+        self.wait(self.connection.scaffold_async(context, tables))
+    }
+
     /// Runs several queries together and returns their results, in order. See
     /// [`batch_async`](SharedConnection::batch_async).
     ///

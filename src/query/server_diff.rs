@@ -732,7 +732,7 @@ impl Named for Reference {
 }
 
 /// The name of a type without what is in parentheses, and that.
-fn type_parts(sql_type: &str) -> (String, Vec<u64>) {
+pub(super) fn type_parts(sql_type: &str) -> (String, Vec<u64>) {
     let lower = sql_type.to_lowercase();
     let (name, size) = match (lower.find('('), lower.find(')')) {
         (Some(open), Some(close)) if open < close => (format!("{} {}", &lower[..open], &lower[close + 1..]), lower[open + 1..close].split(',').filter_map(|part| part.trim().parse().ok()).collect()),

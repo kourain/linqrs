@@ -15,6 +15,16 @@ pub(crate) struct Layout {
     pub(crate) checks: Vec<Check>,
 }
 
+/// A table or view of a database.
+#[cfg(any(feature = "db-sqlite", feature = "_async"))]
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub(crate) layout: Layout,
+    pub(crate) is_view: bool,
+    /// What an entity cannot declare, in words.
+    pub(crate) left_out: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Column {
     pub(crate) name: String,

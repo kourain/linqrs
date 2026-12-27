@@ -10,6 +10,7 @@ use rusqlite::Connection;
 
 use super::changes::{Plan, Problem, Wishes, is_constant, split};
 use super::entity::HISTORY_TABLE;
+use super::layout;
 use super::schema::{Piece, Token, names, pieces, quote};
 use super::scaffold::{Model, check, leak, refused};
 use super::{Migration, QueryError, TableSchema, Value};
@@ -247,6 +248,11 @@ struct Parts {
 
 impl Parts {
     fn of(sql: &str) -> Self {
+        Self::written(sql, plain)
+    }
+
+    /// The same, with each piece of SQL as `write` returns it.
+    fn written(sql: &str, write: fn(&str) -> String) -> Self {
         let pieces = pieces(sql);
         let is_word = |position: usize, word: &str| pieces.get(position).is_some_and(|piece: &Piece| !piece.is_quoted && piece.token == Token::Word(word.to_owned()));
         let is_symbol = |position: usize, symbol: char| pieces.get(position).is_some_and(|piece| piece.token == Token::Symbol(symbol));
@@ -276,7 +282,7 @@ impl Parts {
             let Some(end) = close(position) else {
                 break;
             };
-            let inside = plain(&sql[pieces[position].end..pieces[end].start]);
+            let inside = write(&sql[pieces[position].end..pieces[end].start]);
             if is_word(position - 1, "check") {
                 let is_named = position > 2 && is_word(position - 3, "constraint");
                 // The name as it is written, for messages.
@@ -784,4 +790,54 @@ pub(super) fn changes(model: &Model, migrations: &[Migration], wishes: &Wishes, 
         return Err(refused(format!("SQLite did not take these changes, so write the migration by hand: {}", left.join(", "))));
     }
     Ok((renamed.changes.into_iter().chain(changed.changes).collect(), script))
+}
+
+/// The tables and views of a database, for the entities that are written from it.
+pub(super) fn found(connection: &Connection) -> rusqlite::Result<Vec<layout::Found>> {
+    let schema = Schema::read(connection)?;
+    let mut found = Vec::new();
+    for table in schema.tables.iter().filter(|table| !table.is_virtual) {
+        let parts = Parts::written(&table.sql, |sql| sql.trim().to_owned());
+        let computed = |name: &str| parts.computed.iter().find(|(column, _)| *column == name.to_lowercase()).map(|(_, sql)| sql.clone());
+        let column = |column: &Column| layout::Column {
+            name: column.name.clone(),
+            sql_type: column.sql_type.clone(),
+            is_required: column.not_null,
+            is_generated: table.is_rowid(column),
+            default: column.default.clone(),
+            computed: column.computed.as_ref().map(|(sql, is_stored)| (computed(&column.name).unwrap_or_else(|| sql.clone()), *is_stored)),
+        };
+        let reference = |key: &Reference| layout::Reference {
+            // SQLite does not tell the name.
+            name: format!("FK_{}_{}_{}", table.name, key.table, key.columns.join("_")),
+            columns: key.columns.clone(),
+            table: key.table.clone(),
+            principal: key.principal.clone(),
+            on_delete: if key.on_delete == "NO ACTION" { String::new() } else { key.on_delete.clone() },
+        };
+        let index = |index: &Index| {
+            let columns: Vec<&str> = index.columns.iter().map(|(name, _)| name.as_str()).collect();
+            layout::Indexed { name: index.name.clone().unwrap_or_else(|| format!("IX_{}_{}", table.name, columns.join("_"))), is_unique: index.is_unique, columns: index.columns.clone(), filter: index.filter.clone() }
+        };
+        let left_out = table.indexes.iter().filter(|index| !index.is_expressible).map(|index| format!("the index `{}`", index.name.as_deref().unwrap_or_default()));
+        let unnamed = parts.checks.iter().filter(|check| check.name.is_none()).map(|check| format!("a check without a name, `{}`", check.condition));
+        found.push(layout::Found {
+            is_view: false,
+            left_out: left_out.chain(unnamed).collect(),
+            layout: layout::Layout {
+                name: table.name.clone(),
+                columns: table.columns.iter().map(column).collect(),
+                key: table.key(),
+                foreign_keys: table.foreign_keys.iter().map(reference).collect(),
+                indexes: table.indexes.iter().filter(|index| index.is_expressible).map(index).collect(),
+                checks: parts.checks.iter().filter_map(|check| Some(layout::Check { name: check.name.clone()?, condition: check.condition.clone() })).collect(),
+            },
+        });
+    }
+    for view in schema.objects.iter().filter(|object| object.is_view) {
+        let columns = columns(connection, &view.name, &Parts::default())?;
+        let column = |column: &Column| layout::Column { name: column.name.clone(), sql_type: column.sql_type.clone(), ..layout::Column::default() };
+        found.push(layout::Found { is_view: true, left_out: Vec::new(), layout: layout::Layout { name: view.name.clone(), columns: columns.iter().map(column).collect(), ..layout::Layout::default() } });
+    }
+    Ok(found)
 }

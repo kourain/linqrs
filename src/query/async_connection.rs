@@ -14,7 +14,9 @@ use super::dbctx::run_non_query;
 use super::execute::rows;
 use super::interceptor::{Interceptors, Running};
 use super::row::read_rows;
-use super::schema::SchemaChange;
+use super::layout::Found;
+use super::reverse;
+use super::schema::{SchemaChange, plain};
 use super::shared::{SavepointStatement, Scope, row_of};
 use super::tracker::{Save, TransactionEnd};
 use super::{
@@ -105,6 +107,17 @@ pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>>
 
     /// Finds the table or view `name`: a row, or none.
     fn find_table(name: &str) -> SqlQuery;
+
+    /// The tables and views of the database.
+    fn read_tables(&mut self) -> impl Future<Output = Result<Vec<Found>, QueryError>> + Send {
+        async {
+            let mut rows = [Vec::new(), Vec::new(), Vec::new()];
+            for (rows, sql) in rows.iter_mut().zip(reverse::queries(Self::DATABASE)) {
+                *rows = self.fetch_rows(plain(sql)).await?;
+            }
+            Ok(reverse::read(Self::DATABASE, rows))
+        }
+    }
 }
 
 /// A connection of its own, or one borrowed from a pool and given back when the last
@@ -560,6 +573,19 @@ impl<C: AsyncDriver> SharedConnection<C> {
             }
         }
         Ok(count)
+    }
+
+    /// Writes the entities for the tables and views of the database, or for some `tables` of it, with a context named
+    /// `context`, like `dotnet ef dbcontext scaffold`. The program that is returned has their keys, foreign keys,
+    /// navigations, indexes, defaults, computed columns and checks. Read it, change it where you know better, such as an
+    /// `i32` that is an enum, and keep it: from then on, migrations change the database.
+    ///
+    /// ```ignore
+    /// std::fs::write("src/model.rs", conn.scaffold_async("ShopDb", &[]).await?)?;
+    /// ```
+    pub async fn scaffold_async(&self, context: &str, tables: &[&str]) -> Result<String, QueryError> {
+        let found = self.lock().await?.read_tables().await?;
+        reverse::program(&found, C::DATABASE, context, tables)
     }
 
     /// Runs SQL written by hand and returns the number of rows it changed, like

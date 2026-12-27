@@ -496,6 +496,18 @@ mod shared {
     }
 
     impl SharedConnection<Connection> {
+        /// Writes the entities for the tables and views of the database, or for some `tables` of it, with a context named
+        /// `context`, like `dotnet ef dbcontext scaffold`. SQLite does not tell a `bool` or a date from a number or a text
+        /// unless the type of the column has such a name, so read the program and change the types that you know better.
+        ///
+        /// ```ignore
+        /// std::fs::write("src/model.rs", conn.scaffold("ShopDb", &[])?)?;
+        /// ```
+        pub fn scaffold(&self, context: &str, tables: &[&str]) -> Result<String, QueryError> {
+            let found = super::super::model_diff::found(&self.lock()).map_err(QueryError::database)?;
+            super::super::reverse::program(&found, super::super::Database::Sqlite, context, tables)
+        }
+
         /// The ids of the migrations `migrate` applied, in the order it applied them, like
         /// `GetAppliedMigrations()`.
         ///

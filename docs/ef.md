@@ -389,6 +389,7 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `db.Database.Migrate()` | `db.migrate(MIGRATIONS)`, `db.migrate_async(MIGRATIONS)` | A migration is SQL, in a file or in the program. |
 | `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list`, `script` and `has-pending-model-changes`. |
 | `dotnet ef database update` | `cargo linqrs database update` | Also `database update add_stars`, which stops there. There is no `Down`, so add another migration to take one back. |
+| `dotnet ef dbcontext scaffold "..." Npgsql...` | `cargo linqrs dbcontext scaffold postgres://...` | It writes one file, with attributes on the structs. The URL tells the database. |
 | `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For PostgreSQL and MySQL, comments in the migrations are the snapshot. |
 | A renamed property | `--rename blogs.title=name` | Entity Framework guesses that it is a rename. Here you say so, since a wrong guess puts the values into another column. |
 | A migration that loses data has a warning | It needs `--allow-data-loss` | So that no table is dropped by accident. |
@@ -466,7 +467,6 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
 | `Down` of a migration | Another migration that takes the change back. |
 | `migrations bundle`, `migrations script --idempotent` | The program itself, which calls `migrate`, or `cargo linqrs database update`. |
-| `dotnet ef dbcontext scaffold` | Write the entities by hand. |
 | `HasData(...)`, `UseSeeding(...)` | `INSERT` in a migration, or `add` and `save_changes` after `ensure_created`. |
 | `OwnsMany(...)` | `Json<Vec<Item>>`, or an entity with a foreign key. |
 | `HasAlternateKey(...)`, a foreign key to other columns than the primary key | A foreign key to the primary key, and `#[entity(unique)]`. |

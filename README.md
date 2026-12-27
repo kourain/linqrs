@@ -1051,6 +1051,37 @@ added.assign_key(&mut product);             // the id, stars: 3, created_at and 
 - A key, a foreign key, a row version and a concurrency token cannot have a default or be computed, since the context has to know them. Entity Framework allows it for a key.
 - A row that a check refuses fails the save with the error of the database, which names the check. Correct the entity and save again.
 
+### Entities from a database
+
+`cargo linqrs dbcontext scaffold` writes the entities and the context for a database that is there already, like `dotnet ef dbcontext scaffold`:
+
+```sh
+cargo linqrs dbcontext scaffold postgres://localhost/shop --context ShopDb --output src/model.rs
+cargo linqrs dbcontext scaffold app.db --table users --table orders
+```
+
+`scaffold("ShopDb", &[])` and `scaffold_async` on a `SharedConnection` or `BlockingConnection` return the same text. Read it and keep it: it is a program like one that you have written.
+
+```rust
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "orders")]
+pub struct Order {
+    pub id: i32,
+    #[entity(foreign_key = Customer)]
+    pub customer_id: i64,
+    #[entity(default = 7)]
+    pub number: i32,
+    pub customer: Option<Customer>,
+    pub order_notes: Vec<OrderNote>,
+}
+```
+
+- It writes keys, foreign keys with their navigations, indexes, defaults, computed columns, checks and views. What an entity cannot say, such as an index on an expression or a foreign key to another column than the key, is left out with a comment.
+- A navigation is left out where two foreign keys lead to the same table, or where a struct would contain itself.
+- A column with a type that no field has by itself gets `sql_type`. SQLite does not tell a `bool` or a date from a number or a text, unless the column was declared as `BOOLEAN` or `DATETIME`, so change these types by hand.
+- The next `migrations add` for PostgreSQL or MySQL would create all of these tables, as it does in Entity Framework. Add a first migration, empty its SQL and keep its comments, and they are taken for there. On SQLite, the SQL counts and not a comment: keep it, and record the migration in that database with `migrations script`, of which you run only the two statements about `__linqrs_migrations`.
+- The types need the features `time`, `uuid`, `rust_decimal` and `json`, and `serde_json` in your `Cargo.toml` for a JSON column.
+
 ### New rows that refer to each other
 
 `add` saves an entity with the new ones in its [navigations](#loading-related-rows), and with those in theirs, as `Add` of Entity Framework does. One `save_changes` writes them all, each after those it refers to, with the keys that the database generates:

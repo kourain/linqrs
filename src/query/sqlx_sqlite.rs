@@ -148,6 +148,7 @@ mod shared {
 
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::async_connection::{AsyncDriver, Cleanup, DriverCell, Group, end_scope};
+    use crate::query::layout::Found;
     use crate::query::row::read_rows;
     use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, find_table, plain};
     use crate::query::shared::{COMMAND_TIMEOUT, Scope, Sealed};
@@ -233,6 +234,14 @@ mod shared {
 
         fn find_table(name: &str) -> SqlQuery {
             find_table(name)
+        }
+
+        async fn read_tables(&mut self) -> Result<Vec<Found>, QueryError> {
+            // The same tables in memory, where the blocking driver reads them.
+            let rows: Vec<String> = read_rows(self.fetch_rows(plain("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('table', 'view', 'index') AND name NOT GLOB 'sqlite_*' ORDER BY rowid")).await?)?;
+            let connection = rusqlite::Connection::open_in_memory().map_err(QueryError::database)?;
+            rows.iter().try_for_each(|sql| connection.execute_batch(sql)).map_err(QueryError::database)?;
+            crate::query::model_diff::found(&connection).map_err(QueryError::database)
         }
     }
 
