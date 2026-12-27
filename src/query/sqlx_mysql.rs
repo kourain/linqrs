@@ -364,7 +364,8 @@ mod shared {
         /// ```
         pub async fn connect_mysql(url: &str) -> Result<Self, QueryError> {
             let mut connection = MySqlConnection::connect(url).await.map_err(QueryError::database)?;
-            connection.run(MySqlConnection::timeout_sql(COMMAND_TIMEOUT).into()).await?;
+            // The server cuts what `join_text` returns after 1,024 bytes by itself.
+            connection.run((MySqlConnection::timeout_sql(COMMAND_TIMEOUT) + ", SESSION group_concat_max_len = 4294967295").into()).await?;
             Ok(Self::new(connection))
         }
     }

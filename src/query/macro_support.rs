@@ -650,6 +650,63 @@ pub fn sqrt<T: Arithmetic>(operand: Expr<T>) -> Expr<T> {
     call(Function::Sqrt, vec![operand.into_node()])
 }
 
+/// What `exp`, `ln` and the trigonometric functions take.
+#[diagnostic::on_unimplemented(message = "this function is one of an `f64`, not of `{Self}`", note = "convert the number first, as in `(u.age as f64).ln()`")]
+pub trait Floating {}
+
+impl Floating for f64 {}
+impl Floating for Option<f64> {}
+
+/// What `signum` takes: the numbers whose sign is 0 for a 0, as in SQL. That of an `f64` is 1 or -1 in Rust.
+#[diagnostic::on_unimplemented(message = "a query has no `signum` for `{Self}`", note = "it is for integers with a sign and for decimals: compare an `f64` with 0")]
+pub trait Signed {}
+
+macro_rules! impl_signed {
+    ($($ty:ty),+) => { $(impl Signed for $ty {} impl Signed for Option<$ty> {})+ };
+}
+
+impl_signed!(i8, i16, i32, i64);
+#[cfg(feature = "rust_decimal")]
+impl_signed!(rust_decimal::Decimal);
+
+/// What `min` and `max` compare: a missing value would be the smallest one in Rust, and make the result missing in SQL.
+#[diagnostic::on_unimplemented(message = "a query has no `min` and `max` of two `{Self}`", note = "they are for numbers, dates and times that are no `Option`")]
+pub trait Ranked {}
+
+impl<T: Number> Ranked for T {}
+
+macro_rules! functions {
+    ($($name:ident($($more:ident),*) of $bound:ident = $function:ident;)+) => {
+        $(
+            pub fn $name<T: $bound>(operand: Expr<T> $(, $more: Expr<T>)*) -> Expr<T> {
+                call(Function::$function, vec![operand.into_node() $(, $more.into_node())*])
+            }
+        )+
+    };
+}
+
+functions! {
+    trunc() of Arithmetic = Truncate;
+    signum() of Signed = Sign;
+    exp() of Floating = Exp;
+    ln() of Floating = Ln;
+    log10() of Floating = Log10;
+    sin() of Floating = Sin;
+    cos() of Floating = Cos;
+    tan() of Floating = Tan;
+    asin() of Floating = Asin;
+    acos() of Floating = Acos;
+    atan() of Floating = Atan;
+    atan2(other) of Floating = Atan2;
+    least(other) of Ranked = Least;
+    greatest(other) of Ranked = Greatest;
+}
+
+/// `text.find(part)`, counted in characters.
+pub fn find(operand: Expr<String>, part: Expr<String>) -> Expr<Option<usize>> {
+    call(Function::Find, vec![operand.into_node(), part.into_node()])
+}
+
 pub fn powi<T: Arithmetic>(base: Expr<T>, exponent: Expr<i32>) -> Expr<T> {
     call(Function::Power, vec![base.into_node(), exponent.into_node()])
 }
@@ -666,7 +723,7 @@ pub use dates::*;
 mod dates {
     use time::{Date, Duration, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, Weekday};
 
-    use super::{AsNumber, MinusWith, Plus, PlusWith, call};
+    use super::{AsNumber, MinusWith, Plus, PlusWith, Ranked, call};
     use crate::query::expr::{DateMath, DatePart, DurationUnit, Function, Node};
     use crate::query::{Expr, FromValue, NumberType, StoreType};
 
@@ -698,6 +755,7 @@ mod dates {
         ($has:ident: $($ty:ty),+) => { $(impl $has for $ty {})+ };
     }
 
+    impl_parts!(Ranked: Date, Time, PlainDateTime, UtcDateTime, OffsetDateTime, Duration);
     impl_parts!(HasDate: Date, PlainDateTime, UtcDateTime, OffsetDateTime);
     impl_parts!(HasTime: Time, PlainDateTime, UtcDateTime, OffsetDateTime);
     impl_parts!(HasBoth: PlainDateTime, UtcDateTime, OffsetDateTime);

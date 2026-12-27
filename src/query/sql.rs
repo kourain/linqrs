@@ -198,7 +198,7 @@ fn kind_of(node: &Node) -> ValueKind {
         Node::Neg(operand) | Node::Outer(operand) => kind_of(operand),
         Node::Subquery(query) => kind_of_rows(query),
         Node::Cast { to: NumberType::Decimal, .. } => ValueKind::Decimal,
-        Node::Function(function, args) if decimal_function(*function).is_some() => first(&mut args.iter()),
+        Node::Function(function, args) if decimal_function(*function).is_some() || matches!(function, Function::Least | Function::Greatest) => first(&mut args.iter()),
         Node::Function(Function::DateMath(math, _), args) => match math {
             DateMath::After | DateMath::Before | DateMath::AddMonths => kind_of(&args[0]),
             DateMath::Between | DateMath::AddDurations | DateMath::SubtractDurations | DateMath::Of(_) => ValueKind::Duration,
@@ -248,7 +248,7 @@ fn type_of(node: &Node) -> StoreType {
         },
         Node::Function(function, args) => match function {
             Function::Lower | Function::Upper | Function::Trim | Function::TrimStart | Function::TrimEnd | Function::Replace | Function::Concat | Function::Substring => StoreType::Text,
-            Function::Length => StoreType::Int32,
+            Function::Length | Function::Find => StoreType::Int32,
             Function::DatePart(DatePart::Date) => StoreType::Date,
             Function::DatePart(DatePart::Time) => StoreType::Time,
             Function::DatePart(_) => StoreType::Int32,
@@ -261,6 +261,7 @@ fn type_of(node: &Node) -> StoreType {
         },
         Node::Aggregate(AggregateFunction::Count, _) => StoreType::Int64,
         Node::Aggregate(AggregateFunction::Average, _) => StoreType::Float64,
+        Node::Aggregate(AggregateFunction::Join, _) => StoreType::Text,
         Node::Aggregate(function, Some(argument)) => match (function, type_of(argument)) {
             (AggregateFunction::Sum, StoreType::Int16 | StoreType::Int32) => StoreType::Int64,
             (_, store) => store,
@@ -290,6 +291,14 @@ fn is_stored(node: &Node) -> bool {
 
 fn is_integer(store: StoreType) -> bool {
     matches!(store, StoreType::Int16 | StoreType::Int32 | StoreType::Int64)
+}
+
+fn separator_hex(separator: &Value) -> String {
+    // An empty text has no hexadecimal form.
+    let Value::Text(text) = separator else {
+        return "00".to_owned();
+    };
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Whether `pattern` is a text that is there already, for a `LIKE`.
@@ -322,6 +331,8 @@ fn decimal_function(function: Function) -> Option<&'static str> {
         Function::Floor => Some("linqrs_floor"),
         Function::Ceiling => Some("linqrs_ceiling"),
         Function::Sqrt => Some("linqrs_sqrt"),
+        Function::Truncate => Some("linqrs_trunc"),
+        Function::Sign => Some("linqrs_sign"),
         Function::Power => Some("linqrs_power"),
         _ => None,
     }
@@ -354,6 +365,7 @@ fn aggregate_name(function: AggregateFunction) -> &'static str {
         AggregateFunction::Min => "MIN",
         AggregateFunction::Max => "MAX",
         AggregateFunction::Average => "AVG",
+        AggregateFunction::Join => unreachable!("the dialect writes it"),
     }
 }
 
@@ -944,6 +956,21 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             Function::Floor => "FLOOR",
             Function::Ceiling => "CEILING",
             Function::Sqrt => "SQRT",
+            Function::Truncate => "TRUNC",
+            Function::Sign => "SIGN",
+            Function::Exp => "EXP",
+            Function::Ln => "LN",
+            Function::Log10 => "LOG10",
+            Function::Sin => "SIN",
+            Function::Cos => "COS",
+            Function::Tan => "TAN",
+            Function::Asin => "ASIN",
+            Function::Acos => "ACOS",
+            Function::Atan => "ATAN",
+            Function::Atan2 => "ATAN2",
+            Function::Least => "LEAST",
+            Function::Greatest => "GREATEST",
+            Function::Find | Function::Separated => unreachable!("written on their own"),
             Function::Power => "POWER",
             Function::DatePart(_) | Function::DateMath(..) | Function::Json(..) => unreachable!("the dialect writes these"),
             Function::Random => self.dialect.random_function(),
@@ -1163,6 +1190,33 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 let [text, start, length] = [0, 1, 2].map(|index| self.text(&args[index]));
                 self.sql.push_str(&self.dialect.substring(&text, &start, &length));
             }
+            Node::Function(Function::Find, args) => {
+                self.sql.push_str("(NULLIF(");
+                self.call(self.dialect.position_function(), &args.iter().collect::<Vec<_>>());
+                self.sql.push_str(", 0) - 1)");
+            }
+            Node::Function(function @ (Function::Least | Function::Greatest), args) => {
+                let of = type_of(node);
+                let counts = self.counts(&args.iter().collect::<Vec<_>>());
+                let kind = self.kind(node);
+                let operands: Vec<String> = args
+                    .iter()
+                    .map(|arg| {
+                        let before = std::mem::take(&mut self.sql);
+                        if counts { self.count(arg) } else { self.beside(of, true, |writer| writer.node(arg)) }
+                        self.collation(kind);
+                        std::mem::replace(&mut self.sql, before)
+                    })
+                    .collect();
+                let operands: Vec<&str> = operands.iter().map(String::as_str).collect();
+                let name = self.function_name(*function);
+                self.sql.push_str(&self.dialect.function(*function, &operands, of).unwrap_or_else(|| format!("{name}({})", operands.join(", "))));
+            }
+            Node::Function(function @ (Function::Truncate | Function::Sign | Function::Log10), args) if self.kind(node) != ValueKind::Decimal => {
+                let operand = self.text(&args[0]);
+                let name = self.function_name(*function);
+                self.sql.push_str(&self.dialect.function(*function, &[&operand], type_of(node)).unwrap_or_else(|| format!("{name}({operand})")));
+            }
             Node::Function(function, args) => {
                 let decimal = if self.kind(node) == ValueKind::Decimal { decimal_function(*function) } else { None };
                 self.sql.push_str(decimal.unwrap_or_else(|| self.function_name(*function)));
@@ -1176,6 +1230,20 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 if type_of(argument) == StoreType::Duration && self.dialect.microseconds("").is_some() { self.count(argument) } else { self.node(argument) }
                 let text = std::mem::replace(&mut self.sql, before);
                 self.sql.push_str(&self.dialect.sum(&text, type_of(argument)));
+            }
+            Node::Aggregate(AggregateFunction::Join, Some(argument)) => {
+                let Node::Function(Function::Separated, parts) = &**argument else {
+                    unreachable!("`join_text` has a text and a separator");
+                };
+                let text = self.text(&parts[0]);
+                let before = std::mem::take(&mut self.sql);
+                match &parts[1] {
+                    // Not every database takes a parameter there.
+                    Node::Value(separator) if self.dialect.literal(separator).is_some() => self.sql = format!("0x{}", separator_hex(separator)),
+                    separator => self.node(separator),
+                }
+                let separator = std::mem::replace(&mut self.sql, before);
+                self.sql.push_str(&self.dialect.join_text(&text, &separator));
             }
             Node::Aggregate(AggregateFunction::Average, Some(argument)) => {
                 let text = self.text(argument);

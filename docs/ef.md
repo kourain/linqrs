@@ -137,7 +137,10 @@ A query also runs without a context: `User::query()` starts it, and `to_list_on(
 | `p.CreatedAt.AddMonths(1)`, `AddYears(1)` | `functions::add_months(p.created_at, 1)`, `functions::add_years(p.created_at, 1)` | The crate `time` has no such method. January 31 becomes February 29, as in .NET, and March 2 in Entity Framework on SQLite. |
 | `p.Ended - p.Started > TimeSpan.FromHours(2)` | `p.ended - p.started > Duration::hours(2)` | Entity Framework cannot translate it on SQLite. |
 | `p.SentAt.Value.Year` | `p.sent_at.unwrap().year()` | `NULL` without a value, and no panic. |
-| `(double)u.Age`, `Math.Abs(u.Age)` | `u.age as f64`, `u.age.abs()` | Also `round`, `floor`, `ceil`, `sqrt`, `powi` and `powf`. |
+| `(double)u.Age`, `Math.Abs(u.Age)` | `u.age as f64`, `u.age.abs()` | Also `round`, `floor`, `ceil`, `trunc`, `sqrt`, `powi`, `powf`, `exp`, `ln`, `log10`, `signum` and the trigonometric functions. |
+| `Math.Max(u.Age, 18)`, `EF.Functions.Greatest(...)` | `u.age.max(18)`, `min` | Methods of the value, as in Rust, also for dates and durations. |
+| `u.Name.IndexOf("a")` | `u.name.find("a")` | An `Option` instead of -1, counted in characters. |
+| `string.Join(", ", g.Select(u => u.Name))` | `g.join_text(\|u\| u.name, ", ")` | A method of the group. |
 
 ### Subqueries
 

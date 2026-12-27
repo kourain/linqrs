@@ -23,8 +23,9 @@ struct Group {
 
 const GROUPS: &[Group] = &[
     Group {
-        marks: &["floor(", "ceiling(", "sqrt(", "power("],
-        probe: "SELECT power(floor(1), ceiling(sqrt(1)))",
+        // `tan(`, `sin(` and `cos(` are in `atan(`, `asin(` and `acos(`.
+        marks: &["floor(", "ceiling(", "sqrt(", "power(", "trunc(", "exp(", "ln(", "log10(", "sin(", "cos(", "tan(", "atan2("],
+        probe: "SELECT power(floor(1), ceiling(sqrt(1))), trunc(1), exp(1), ln(1), log10(1), sin(1), cos(1), tan(1), asin(1), acos(1), atan(1), atan2(1, 1)",
         define: define_math,
     },
     #[cfg(feature = "rust_decimal")]
@@ -77,7 +78,15 @@ const PURE: FunctionFlags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLI
 fn define_math(connection: &Connection) -> rusqlite::Result<()> {
     connection.create_scalar_function("floor", 1, PURE, |context| rounded(context, f64::floor))?;
     connection.create_scalar_function("ceiling", 1, PURE, |context| rounded(context, f64::ceil))?;
-    connection.create_scalar_function("sqrt", 1, PURE, |context| Ok(number(context, 0).map(f64::sqrt)))?;
+    connection.create_scalar_function("trunc", 1, PURE, |context| rounded(context, f64::trunc))?;
+    type Calculated = (&'static str, fn(f64) -> f64);
+    let functions: [Calculated; 10] =
+        [("sqrt", f64::sqrt), ("exp", f64::exp), ("ln", f64::ln), ("log10", f64::log10), ("sin", f64::sin), ("cos", f64::cos), ("tan", f64::tan), ("asin", f64::asin), ("acos", f64::acos), ("atan", f64::atan)];
+    for (name, calculate) in functions {
+        // No number is `NULL`, as in SQLite's own functions.
+        connection.create_scalar_function(name, 1, PURE, move |context| Ok(number(context, 0).map(calculate)))?;
+    }
+    connection.create_scalar_function("atan2", 2, PURE, |context| Ok(number(context, 0).zip(number(context, 1)).map(|(y, x)| y.atan2(x))))?;
     connection.create_scalar_function("power", 2, PURE, |context| Ok(number(context, 0).zip(number(context, 1)).map(|(base, exponent)| base.powf(exponent))))
 }
 
@@ -185,6 +194,8 @@ mod decimals {
         unary(connection, "linqrs_round", |number| Some(number.round()))?;
         unary(connection, "linqrs_floor", |number| Some(number.floor()))?;
         unary(connection, "linqrs_ceiling", |number| Some(number.ceil()))?;
+        unary(connection, "linqrs_trunc", |number| Some(number.trunc()))?;
+        unary(connection, "linqrs_sign", |number| Some(Decimal::from(i32::from(number > Decimal::ZERO) - i32::from(number < Decimal::ZERO))))?;
         unary(connection, "linqrs_sqrt", |number| decimal_from_f64(number.to_f64()?.sqrt()))?;
         connection.create_aggregate_function("linqrs_sum", 1, PURE, Sum)
     }

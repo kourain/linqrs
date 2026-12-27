@@ -487,11 +487,16 @@ fn is_operator(method: &Ident) -> bool {
     [QUERY_OPERATORS, SCALAR_OPERATORS].iter().any(|names| names.iter().any(|name| method == name))
 }
 
+/// Whether `call` is the smaller or larger one of two values, such as `u.age.max(18)`, and not `posts.max(|p| p.likes)`.
+fn is_of_two(call: &ExprMethodCall) -> bool {
+    (call.method == "min" || call.method == "max") && call.args.len() == 1 && !matches!(call.args[0], Expr::Closure(_))
+}
+
 /// What a chain of query operators is called on: the table, a variable that holds a query, or a
 /// navigation such as `b.posts`.
 fn start_of(expr: &Expr) -> &Expr {
     match expr {
-        Expr::MethodCall(call) if is_operator(&call.method) => start_of(&call.receiver),
+        Expr::MethodCall(call) if is_operator(&call.method) && !is_of_two(call) => start_of(&call.receiver),
         Expr::Paren(paren) => start_of(&paren.expr),
         Expr::Group(group) => start_of(&group.expr),
         _ => expr,
@@ -609,6 +614,8 @@ fn mentions(tokens: TokenStream, ident: &Ident) -> bool {
 fn arguments(method: &str) -> Option<usize> {
     match method {
         "to_lowercase" | "to_uppercase" | "len" | "is_empty" | "is_none" | "is_some" | "trim" | "trim_start" | "trim_end" | "abs" | "round" | "floor" | "ceil" | "sqrt" | "unwrap" => Some(0),
+        "trunc" | "signum" | "exp" | "ln" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => Some(0),
+        "find" | "atan2" => Some(1),
         // Those of the crate `time`.
         "year" | "month" | "day" | "ordinal" | "weekday" | "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond" | "date" | "time" => Some(0),
         "whole_weeks" | "whole_days" | "whole_hours" | "whole_minutes" | "whole_seconds" | "as_seconds_f64" => Some(0),
@@ -901,7 +908,7 @@ impl Translator {
     /// with one of `operators`.
     fn is_chain(&self, expr: &Expr, operators: &[&str]) -> bool {
         match expr {
-            Expr::MethodCall(call) => operators.iter().any(|name| call.method == name) && !is_iterator(expr) && self.starts_query(start_of(expr)),
+            Expr::MethodCall(call) => operators.iter().any(|name| call.method == name) && !is_of_two(call) && !is_iterator(expr) && self.starts_query(start_of(expr)),
             Expr::Paren(paren) => self.is_chain(&paren.expr, operators),
             Expr::Group(group) => self.is_chain(&group.expr, operators),
             _ => false,
@@ -1126,6 +1133,11 @@ impl Translator {
                 call.method.span(),
                 "a query in a closure must return one value: end it with `any()`, `count()`, `sum(...)`, `first_or_default()` or `contains(&column)`",
             ));
+        }
+        // `u.age.max(18)`, not `g.max(|u| u.age)` of a group.
+        if is_of_two(call) && (self.mentions(&call.receiver) || self.mentions(&call.args[0])) {
+            let name = if name == "min" { "least" } else { "greatest" };
+            return Ok(support(name, span, &[self.expr(&call.receiver)?, self.expr(&call.args[0])?]));
         }
         if self.mentions(&call.receiver) || has_query(&call.receiver) {
             let mut args = vec![self.expr(&call.receiver)?];

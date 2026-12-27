@@ -1,5 +1,5 @@
 use super::stored_times::{DAY, date_time_text, parse_date_time, parse_interval};
-use super::{DateMath, DatePart, DurationUnit, JsonFunction, NumberType, StoreType, Value, ValueKind};
+use super::{DateMath, DatePart, DurationUnit, Function, JsonFunction, NumberType, StoreType, Value, ValueKind};
 
 /// SQL syntax that differs between databases.
 pub trait Dialect {
@@ -165,6 +165,33 @@ pub trait Dialect {
     fn sum(&self, argument: &str, of: StoreType) -> String {
         let _ = of;
         format!("SUM({argument})")
+    }
+
+    /// The SQL of a function whose name or result differs from that of most databases, or `None`. The result is `of`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Function, MySql, Postgres, Sqlite, StoreType};
+    ///
+    /// assert_eq!(Sqlite.function(Function::Least, &["a", "b"], StoreType::Int32).unwrap(), "MIN(a, b)");
+    /// assert_eq!(MySql.function(Function::Truncate, &["a"], StoreType::Float64).unwrap(), "TRUNCATE(a, 0)");
+    /// assert_eq!(Postgres.function(Function::Least, &["a", "b"], StoreType::Int32), None);
+    /// ```
+    fn function(&self, function: Function, operands: &[&str], of: StoreType) -> Option<String> {
+        let _ = (function, operands, of);
+        None
+    }
+
+    /// The texts of a group in one, with `separator` between them.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.join_text("a", "?"), "GROUP_CONCAT(a, ?)");
+    /// assert_eq!(Postgres.join_text("a", "$1"), "STRING_AGG(a, $1)");
+    /// assert_eq!(MySql.join_text("a", "0x2c"), "GROUP_CONCAT(a SEPARATOR 0x2c)");
+    /// ```
+    fn join_text(&self, text: &str, separator: &str) -> String {
+        format!("STRING_AGG({text}, {separator})")
     }
 
     /// The average of `argument` as a `double`.
@@ -468,6 +495,21 @@ impl Dialect for Postgres {
         format!("CAST(AVG({argument}) AS DOUBLE PRECISION)")
     }
 
+    fn function(&self, function: Function, operands: &[&str], of: StoreType) -> Option<String> {
+        let name = match of {
+            StoreType::Int16 => "SMALLINT",
+            StoreType::Int32 => "INTEGER",
+            _ => "BIGINT",
+        };
+        match (function, operands) {
+            // It is the one to the base 10.
+            (Function::Log10, [number]) => Some(format!("LOG({number})")),
+            // The sign of an integer is a floating-point number.
+            (Function::Sign, [number]) if matches!(of, StoreType::Int16 | StoreType::Int32 | StoreType::Int64) => Some(format!("CAST(SIGN({number}) AS {name})")),
+            _ => None,
+        }
+    }
+
     fn substring(&self, text: &str, start: &str, length: &str) -> String {
         format!("SUBSTR({text}, CAST({start} AS INTEGER), CAST({length} AS INTEGER))")
     }
@@ -535,6 +577,18 @@ impl Dialect for Sqlite {
 
     fn like_ignores_case(&self) -> bool {
         true
+    }
+
+    fn function(&self, function: Function, operands: &[&str], _of: StoreType) -> Option<String> {
+        match function {
+            Function::Least => Some(format!("MIN({})", operands.join(", "))),
+            Function::Greatest => Some(format!("MAX({})", operands.join(", "))),
+            _ => None,
+        }
+    }
+
+    fn join_text(&self, text: &str, separator: &str) -> String {
+        format!("GROUP_CONCAT({text}, {separator})")
     }
 
     fn json(&self, function: JsonFunction, operands: &[&str], _of: StoreType) -> Option<String> {
@@ -666,6 +720,18 @@ impl Dialect for MySql {
             StoreType::Int16 | StoreType::Int32 | StoreType::Int64 | StoreType::Duration => format!("CAST(SUM({argument}) AS SIGNED)"),
             _ => format!("SUM({argument})"),
         }
+    }
+
+    fn function(&self, function: Function, operands: &[&str], _of: StoreType) -> Option<String> {
+        match (function, operands) {
+            (Function::Truncate, [number]) => Some(format!("TRUNCATE({number}, 0)")),
+            _ => None,
+        }
+    }
+
+    fn join_text(&self, text: &str, separator: &str) -> String {
+        let separator = if separator == "0x" { "''" } else { separator };
+        format!("GROUP_CONCAT({text} SEPARATOR {separator})")
     }
 
     fn average(&self, argument: &str) -> String {

@@ -260,6 +260,26 @@ impl Builder {
             Function::Random => return Func::random().into(),
             Function::DateMath(..) => panic!("{NO_DATE_MATH}"),
             Function::Json(..) => panic!("{NO_JSON}"),
+            Function::Find => {
+                let (text, part) = (args.next().expect("a text"), args.next().expect("another one"));
+                let found = Func::cust(Alias::new("INSTR")).args([text, part]);
+                return SeaExpr::from(Func::cust(Alias::new("NULLIF")).args([SeaExpr::from(found), SeaExpr::val(0)])).sub(1);
+            }
+            Function::Truncate => "TRUNC",
+            Function::Sign => "SIGN",
+            Function::Exp => "EXP",
+            Function::Ln => "LN",
+            Function::Log10 => "LOG10",
+            Function::Sin => "SIN",
+            Function::Cos => "COS",
+            Function::Tan => "TAN",
+            Function::Asin => "ASIN",
+            Function::Acos => "ACOS",
+            Function::Atan => "ATAN",
+            Function::Atan2 => "ATAN2",
+            Function::Least => "LEAST",
+            Function::Greatest => "GREATEST",
+            Function::Separated => unreachable!("only `join_text` has it"),
             Function::DatePart(part) => return date_part(part, args.next().expect("one argument")),
             Function::Trim => "TRIM",
             Function::TrimStart => "LTRIM",
@@ -285,6 +305,7 @@ impl Builder {
             AggregateFunction::Min => Func::min(argument),
             AggregateFunction::Max => Func::max(argument),
             AggregateFunction::Average => Func::avg(argument),
+            AggregateFunction::Join => panic!("join_text is not translated for sea-query, which has no function for all databases"),
         }
         .into()
     }

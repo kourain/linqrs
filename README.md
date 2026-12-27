@@ -131,6 +131,10 @@ let sql = users.to_sql(&Postgres);
 | `if c { a } else if d { b } else { e }` | `CASE WHEN c THEN a WHEN d THEN b ELSE e END` |
 | `trim()`, `trim_start()`, `trim_end()`, `replace(a, b)`, `is_empty()` | `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `= ''` |
 | `abs()`, `round()`, `floor()`, `ceil()`, `sqrt()`, `powi(n)`, `powf(n)` | `ABS`, `ROUND`, `FLOOR`, `CEILING`, `SQRT`, `POWER` |
+| `trunc()`, `signum()`, `exp()`, `ln()`, `log10()`, `sin()` to `atan()`, `y.atan2(x)` | `TRUNC`, `SIGN`, `EXP`, `LN`, `LOG10`, `SIN` and so on. `signum` is for integers and decimals, those after it for `f64` |
+| `u.age.max(18)`, `u.price.min(limit)`, also for dates, times and durations | `GREATEST`, `LEAST`, or `MAX`, `MIN` on SQLite |
+| `u.name.find("a")` | `NULLIF(INSTR("name", ?), 0) - 1`, an `Option` in characters, not bytes |
+| `g.join_text(\|u\| u.name, ", ")` on a group | `STRING_AGG`, or `GROUP_CONCAT` on SQLite and MySQL, in no certain order |
 | `u.age as f64`, `f64::from(u.age)`, `Decimal::from(u.age)` | `CAST(... AS ...)`, which cuts a fraction off as `as` does in Rust |
 | `functions::like(u.name, "A_%")` | `LIKE` with the pattern as written, like `EF.Functions.Like` |
 | `functions::substring(u.name, start, length)` | `SUBSTR`, with `start` counted from 0 as in .NET |

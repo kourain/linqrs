@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use super::expr::{AggregateFunction, BinaryOp, Node};
 #[cfg(feature = "sql")]
 use super::{Dialect, SqlQuery};
-use super::{Direction, Expr, Ordered, Projection, QueryModel, QuerySource, Queryable, Scalar, Statement, Translator, Unordered, semantics};
+use super::{Direction, Expr, Function, Ordered, Projection, QueryModel, QuerySource, Queryable, Scalar, Statement, Translator, Unordered, Value, semantics};
 
 /// A query grouped with [`Queryable::group_by`], like `IQueryable<IGrouping<K, E>>`.
 ///
@@ -471,6 +471,27 @@ impl<E: QuerySource, P: Clone> Group<E, P> {
         F: FnOnce(&E::Columns) -> Expr<T>,
     {
         Self::aggregate(AggregateFunction::Average, selector)
+    }
+
+    /// The texts of `selector` over the group in one, with `separator` between them, like
+    /// `string.Join(", ", g.Select(u => u.Name))`. The database chooses their order.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// let sql = query!(User::query().group_by(|u| u.age).select(|g| (g.key(), g.join_text(|u| u.name, ", ")))).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, r#"SELECT "age", STRING_AGG("name", $1) FROM "users" GROUP BY "age""#);
+    /// ```
+    pub fn join_text<F>(&self, selector: F, separator: &str) -> Expr<String>
+    where
+        F: FnOnce(&E::Columns) -> Expr<String>,
+    {
+        let text = selector(&E::columns_at(None)).into_node();
+        let parts = Node::Function(Function::Separated, vec![text, Node::Value(Value::Text(separator.to_owned()))]);
+        Expr::new(Node::Aggregate(AggregateFunction::Join, Some(Box::new(parts))))
     }
 }
 

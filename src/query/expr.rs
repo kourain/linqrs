@@ -385,6 +385,38 @@ pub enum Function {
     Sqrt,
     /// `POWER(base, exponent)`, from `powi(exponent)` or `powf(exponent)`.
     Power,
+    /// `TRUNC(number)`, from `trunc()`.
+    Truncate,
+    /// `SIGN(number)`, from `signum()`.
+    Sign,
+    /// `EXP(number)`, from `exp()`.
+    Exp,
+    /// The natural logarithm, from `ln()`.
+    Ln,
+    /// The logarithm to the base 10, from `log10()`.
+    Log10,
+    /// `SIN(number)`, from `sin()`.
+    Sin,
+    /// `COS(number)`, from `cos()`.
+    Cos,
+    /// `TAN(number)`, from `tan()`.
+    Tan,
+    /// `ASIN(number)`, from `asin()`.
+    Asin,
+    /// `ACOS(number)`, from `acos()`.
+    Acos,
+    /// `ATAN(number)`, from `atan()`.
+    Atan,
+    /// `ATAN2(y, x)`, from `atan2(x)`.
+    Atan2,
+    /// The smaller one of two values, from `min(other)`.
+    Least,
+    /// The larger one of two values, from `max(other)`.
+    Greatest,
+    /// Where a text is in another one, counted from 0, or `NULL`, from `find(text)`.
+    Find,
+    /// The text and the separator of an [`AggregateFunction::Join`].
+    Separated,
     /// A part of a date or time, from `year()`, `date()` and so on.
     DatePart(DatePart),
     /// A calculation with dates, times and durations, from `+`, `-` and so on.
@@ -522,6 +554,8 @@ pub enum AggregateFunction {
     Max,
     /// `AVG`, from `average(selector)`.
     Average,
+    /// The texts of a group in one, from `join_text(selector, separator)`. Its argument is a [`Function::Separated`].
+    Join,
 }
 
 /// An expression of SQL type `T`, built by the [`expr!`](macro@crate::expr) and
