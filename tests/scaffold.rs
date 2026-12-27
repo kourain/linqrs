@@ -21,8 +21,9 @@ mod sqlite {
     use linqrs::query::DbContext;
 
     #[allow(dead_code)]
-    #[path = "../scaffolded/sqlite.rs"]
-    mod generated;
+    mod generated {
+        include!("scaffolded/sqlite.rs");
+    }
 
     const TABLES: &str = r#"
         CREATE TABLE "Authors" ("Id" INTEGER NOT NULL CONSTRAINT "PK_Authors" PRIMARY KEY AUTOINCREMENT, "FullName" TEXT NOT NULL, "Balance" DECIMAL(10,2) NOT NULL DEFAULT 0, "IsActive" BOOLEAN NOT NULL DEFAULT 1, "Joined" DATETIME);
@@ -87,8 +88,9 @@ mod postgres {
     use linqrs::query::DbContext;
 
     #[allow(dead_code)]
-    #[path = "../scaffolded/postgres.rs"]
-    mod generated;
+    mod generated {
+        include!("scaffolded/postgres.rs");
+    }
 
     const TABLES: &str = r#"
         CREATE TYPE mood AS ENUM ('good', 'bad');
@@ -140,8 +142,9 @@ mod sqlserver {
     use linqrs::query::DbContext;
 
     #[allow(dead_code)]
-    #[path = "../scaffolded/sqlserver.rs"]
-    mod generated;
+    mod generated {
+        include!("scaffolded/sqlserver.rs");
+    }
 
     const TABLES: &str = r#"
         CREATE TABLE [Customers] ([Id] bigint IDENTITY CONSTRAINT [PK_Customers] PRIMARY KEY, [FullName] nvarchar(100) NOT NULL, [Code] nvarchar(450) NULL, [CreatedAt] datetime2 NOT NULL DEFAULT (getutcdate()), [IsActive] bit NOT NULL DEFAULT 1, [Mood] nchar(10) NOT NULL DEFAULT N'good', [Version] rowversion);
@@ -191,8 +194,9 @@ mod mysql {
     use linqrs::query::DbContext;
 
     #[allow(dead_code)]
-    #[path = "../scaffolded/mysql.rs"]
-    mod generated;
+    mod generated {
+        include!("scaffolded/mysql.rs");
+    }
 
     const TABLES: &str = r#"
         CREATE TABLE customers (id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY, full_name varchar(100) NOT NULL, code char(36) NOT NULL, created_at datetime(6) NOT NULL DEFAULT (now(6)), is_active tinyint(1) NOT NULL DEFAULT 1, mood enum('good','bad') NOT NULL DEFAULT 'good', UNIQUE INDEX IX_customers_full_name (full_name));

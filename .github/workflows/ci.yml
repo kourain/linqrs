@@ -73,7 +73,7 @@ jobs:
       # What has failed is on the page of the run too, where everyone can read it.
       - if: failure()
         run: |
-          failed=$(grep -E "^test .* FAILED|panicked at" -A 6 test.log | cut -c1-300 | head -n 120 | sed 's/%/%25/g')
+          failed=$({ grep -E "^test .* FAILED|panicked at|^error" -A 9 test.log || true; } | cut -c1-300 | head -n 150 | sed 's/%/%25/g')
           echo "::error title=Failed tests::${failed//$'\n'/%0A}"
         shell: bash
       - run: cargo test --manifest-path macros/Cargo.toml
