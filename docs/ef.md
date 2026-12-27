@@ -388,7 +388,8 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `db.Database.EnsureDeleted()` | `db.ensure_deleted()`, `db.ensure_deleted_async()` | It drops all tables and views. Entity Framework deletes the file, which an open connection does not allow here. |
 | `db.Database.Migrate()` | `db.migrate(MIGRATIONS)`, `db.migrate_async(MIGRATIONS)` | A migration is SQL, in a file or in the program. |
 | `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list`, `script` and `has-pending-model-changes`. |
-| `dotnet ef database update` | `cargo linqrs database update` | Also `database update add_stars`, which stops there. There is no `Down`, so add another migration to take one back. |
+| `dotnet ef database update` | `cargo linqrs database update` | Also `database update add_stars` and `database update 0`, forward or back. The way back is a file `....down.sql` beside the migration. |
+| `Migrator.Migrate("AddStars")` | `db.migrate_to(MIGRATIONS, "add_stars")`, `migrate_to_async` | On the context. |
 | `dotnet ef dbcontext scaffold "..." Npgsql...` | `cargo linqrs dbcontext scaffold postgres://...` | It writes one file, with attributes on the structs. The URL tells the database. |
 | `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For PostgreSQL and MySQL, comments in the migrations are the snapshot. |
 | A renamed property | `--rename blogs.title=name` | Entity Framework guesses that it is a rename. Here you say so, since a wrong guess puts the values into another column. |
@@ -465,7 +466,6 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | --- | --- |
 | Queries on SQL Server and other databases | `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Dialect` and `Executor` or `AsyncExecutor`. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
-| `Down` of a migration | Another migration that takes the change back. |
 | `migrations bundle`, `migrations script --idempotent` | The program itself, which calls `migrate`, or `cargo linqrs database update`. |
 | `HasData(...)`, `UseSeeding(...)` | `INSERT` in a migration, or `add` and `save_changes` after `ensure_created`. |
 | `OwnsMany(...)` | `Json<Vec<Item>>`, or an entity with a foreign key. |

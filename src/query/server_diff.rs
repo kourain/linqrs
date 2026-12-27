@@ -5,7 +5,7 @@
 //! together tell which tables there are, as the model snapshot of Entity Framework does. Two branches that change
 //! different things have no conflict.
 
-use super::changes::{Plan, Problem, Wishes, is_constant, split};
+use super::changes::{Plan, Problem, Wishes, Written, is_constant, split};
 use super::layout::{Check, Column, Indexed, Layout, Reference};
 use super::schema::Database;
 use super::scaffold::{Model, check, leak, refused};
@@ -341,6 +341,7 @@ fn renames(tables: &mut [Layout], model: &[Layout], wishes: &Wishes, database: D
         }
         renamed.push((from, to));
         plan.changes.push(format!("rename table `{from}` to `{to}`"));
+        plan.renamed.push((to.clone(), from.clone()));
         plan.script.extend(database.rename_table(from, to));
         plan.notes += &format!("{MARK}rename table | {}\n", joined([from.as_str(), to.as_str()], " | "));
         rename_table(tables, from, to);
@@ -359,6 +360,7 @@ fn renames(tables: &mut [Layout], model: &[Layout], wishes: &Wishes, database: D
             plan.problems.push(Problem::Wish(format!("the model has no column `{table}.{to}`, to which `{from}` is to be renamed.")));
         }
         plan.changes.push(format!("rename column `{table}.{column}` to `{to}`"));
+        plan.renamed.push((format!("{table}.{to}"), column.clone()));
         plan.script.push(format!("ALTER TABLE {} RENAME COLUMN {} TO {}", database.quote(&table), database.quote(&column), database.quote(to)));
         plan.notes += &format!("{MARK}rename column | {}\n", joined([table.as_str(), column.as_str(), to.as_str()], " | "));
         rename_column(tables, &table, &column, to);
@@ -391,17 +393,47 @@ struct Comparison<'a> {
     suspended: Vec<(String, String)>,
 }
 
-/// What takes `old` to the model, whose tables are `definitions`, without those that are `excluded`.
-fn plan(old: &[Layout], definitions: &[TableSchema], excluded: &[&str], wishes: &Wishes, database: Database) -> Plan {
+/// The tables of a model, each with the values for rows that exist in a new column.
+type Target = (Layout, Vec<Option<String>>);
+
+fn target_of(definition: &TableSchema) -> Target {
+    let zeros = (0..definition.layout.columns.len()).map(|position| definition.zero(position).map(str::to_owned)).collect();
+    (definition.layout.clone(), zeros)
+}
+
+/// The same for tables that are only known by their layout.
+fn way_back(tables: &[Layout], database: Database) -> Vec<Target> {
+    tables.iter().map(|table| (table.clone(), table.columns.iter().map(|column| Some(zero_of(database, &column.sql_type).to_owned())).collect())).collect()
+}
+
+/// A value of `sql_type` that stands for nothing, like the default of a type in .NET.
+fn zero_of(database: Database, sql_type: &str) -> &'static str {
+    let (name, size) = type_parts(sql_type);
+    match name.trim_end_matches(" unsigned") {
+        "tinyint" | "smallint" | "mediumint" | "integer" | "int" | "bigint" | "real" | "double precision" | "numeric" | "year" => "0",
+        "boolean" => "FALSE",
+        "uuid" => "'00000000-0000-0000-0000-000000000000'",
+        "char" if database == Database::MySql && size == [36] => "'00000000-0000-0000-0000-000000000000'",
+        "date" => "'0001-01-01'",
+        "timestamp without time zone" if database == Database::MySql => "'1970-01-01 00:00:01'",
+        "timestamp without time zone" | "datetime" => "'0001-01-01 00:00:00'",
+        "timestamp with time zone" => "'0001-01-01 00:00:00+00'",
+        "time without time zone" | "interval" => "'00:00:00'",
+        "json" | "jsonb" => "'{}'",
+        _ => "''",
+    }
+}
+
+/// What takes `old` to the tables of `targets`, without those that are `excluded`.
+fn plan(old: &[Layout], targets: &[Target], excluded: &[&str], wishes: &Wishes, database: Database) -> Plan {
     let is_excluded = |name: &str| excluded.iter().any(|other| same(other, name));
-    let definitions: Vec<&TableSchema> = definitions.iter().filter(|table| !is_excluded(table.name())).collect();
-    let model: Vec<Layout> = definitions.iter().map(|definition| definition.layout.clone()).collect();
+    let (model, zeros): (Vec<Layout>, Vec<&Vec<Option<String>>>) = targets.iter().filter(|(table, _)| !is_excluded(&table.name)).map(|(table, zeros)| (table.clone(), zeros)).unzip();
     // One that is not managed any more stays as it is.
     let old: Vec<Layout> = old.iter().filter(|table| !is_excluded(&table.name)).cloned().collect();
     let mut comparison = Comparison { database, old: &old, model: &model, wishes, used: vec![false; wishes.defaults.len()], plan: Plan::default(), script: Script::default(), suspended: Vec::new() };
-    for (table, definition) in model.iter().zip(&definitions) {
+    for (table, zeros) in model.iter().zip(&zeros) {
         match find(&old, &table.name) {
-            Some(before) => comparison.compare(before, table, definition),
+            Some(before) => comparison.compare(before, table, zeros),
             None => {
                 comparison.plan.changes.push(format!("create table `{}`", table.name));
                 comparison.script.create.push(format!("CREATE TABLE {} (\n    {}\n)", database.quote(&table.name), table.parts(database).join(",\n    ")));
@@ -425,21 +457,22 @@ fn plan(old: &[Layout], definitions: &[TableSchema], excluded: &[&str], wishes: 
 /// What `migrations` lack to make the tables of the model, in words.
 pub(super) fn pending(model: &Model, migrations: &[Migration], database: Database) -> Result<Vec<String>, QueryError> {
     let old = replay(migrations).map_err(refused)?;
-    Ok(plan(&old, &model.on(database), model.excluded, &Wishes::default(), database).changes)
+    Ok(plan(&old, &model.targets(database), model.excluded, &Wishes::default(), database).changes)
 }
 
-/// The changes since `migrations`, and the script for them.
-pub(super) fn changes(model: &Model, migrations: &[Migration], wishes: &Wishes, for_command: bool, database: Database) -> Result<(Vec<String>, String), QueryError> {
-    let definitions = model.on(database);
-    let layouts: Vec<Layout> = definitions.iter().map(|definition| definition.layout.clone()).collect();
-    let mut tables = replay(migrations).map_err(refused)?;
+/// The changes since `migrations`, and the scripts for them.
+pub(super) fn changes(model: &Model, migrations: &[Migration], wishes: &Wishes, for_command: bool, database: Database) -> Result<Written, QueryError> {
+    let targets = model.targets(database);
+    let layouts: Vec<Layout> = targets.iter().map(|(table, _)| table.clone()).collect();
+    let old = replay(migrations).map_err(refused)?;
+    let mut tables = old.clone();
     let renamed = renames(&mut tables, &layouts, wishes, database);
     check(&renamed, for_command)?;
-    let changed = plan(&tables, &definitions, model.excluded, wishes, database);
+    let changed = plan(&tables, &targets, model.excluded, wishes, database);
     check(&changed, for_command)?;
 
-    let mut script: String = renamed.script.iter().chain(&changed.script).map(|sql| format!("{sql};\n")).collect();
-    let notes = renamed.notes + &changed.notes;
+    let mut script = text_of(&[&renamed, &changed]);
+    let notes = renamed.notes.clone() + &changed.notes;
     if !notes.is_empty() {
         script += &format!("\n{NOTE}{notes}");
     }
@@ -450,12 +483,27 @@ pub(super) fn changes(model: &Model, migrations: &[Migration], wishes: &Wishes, 
     if !left.is_empty() {
         return Err(refused(format!("the migration would not make these changes, so write it by hand: {}", left.join(", "))));
     }
-    Ok((renamed.changes.into_iter().chain(changed.changes).collect(), script))
+
+    // The way back first undoes the changes, and then the renames.
+    let back = Wishes::way_back(&renamed.renamed);
+    let made = replay(&all).map_err(refused)?;
+    let undone = plan(&made, &way_back(&tables, database), model.excluded, &Wishes::way_back(&[]), database);
+    let mut restored = tables.clone();
+    let unnamed = renames(&mut restored, &old, &back, database);
+    let left = plan(&restored, &way_back(&old, database), model.excluded, &Wishes::default(), database).changes;
+    let problems: Vec<String> = undone.problems.iter().chain(&unnamed.problems).map(|problem| problem.describe(for_command)).chain(left).collect();
+    let down = if problems.is_empty() { Ok(text_of(&[&undone, &unnamed])) } else { Err(problems.join("\n")) };
+    Ok(Written { changes: renamed.changes.into_iter().chain(changed.changes).collect(), script, down })
+}
+
+/// The statements of several plans.
+fn text_of(plans: &[&Plan]) -> String {
+    plans.iter().flat_map(|plan| &plan.script).map(|sql| format!("{sql};\n")).collect()
 }
 
 impl Model {
-    fn on(&self, database: Database) -> Vec<TableSchema> {
-        self.tables.iter().map(|table| table.for_database(database)).collect()
+    fn targets(&self, database: Database) -> Vec<Target> {
+        self.tables.iter().map(|table| target_of(&table.for_database(database))).collect()
     }
 }
 
@@ -499,7 +547,7 @@ impl<'a> Comparison<'a> {
         }
     }
 
-    fn compare(&mut self, old: &'a Layout, model: &'a Layout, definition: &TableSchema) {
+    fn compare(&mut self, old: &'a Layout, model: &'a Layout, zeros: &[Option<String>]) {
         let (database, name) = (self.database, &model.name);
         let table = database.quote(name);
         let is_foreign = |column: &Column| model.foreign_keys.iter().any(|key| contains(&key.columns, &column.name));
@@ -530,7 +578,10 @@ impl<'a> Comparison<'a> {
                     continue;
                 }
                 let given = self.given(name, &column.name);
-                let natural = definition.zero(position).filter(|_| !is_foreign(column) && column.default.is_none() && column.is_required && !column.is_generated);
+                let is_way_back = self.wishes.is_way_back;
+                let natural = zeros.get(position).cloned().flatten().filter(|_| (is_way_back || !is_foreign(column)) && column.default.is_none() && column.is_required && !column.is_generated);
+                // MySQL takes the default of a long text only as an expression.
+                let as_default = |value: &str| if database == Database::MySql { format!("({value})") } else { value.to_owned() };
                 if column.is_required && given.is_none() && natural.is_none() && column.default.is_none() && !column.is_generated {
                     let reason = if is_foreign(column) { "a new required foreign key needs a row to refer to" } else { "a new required column has no value that fits every row" };
                     self.plan.problems.push(Problem::Value { table: name.clone(), column: column.name.clone(), reason });
@@ -542,10 +593,10 @@ impl<'a> Comparison<'a> {
                         self.script.alter.push(format!("UPDATE {table} SET {quoted} = {value}"));
                         self.script.alter.extend(database.alter_column(name, &Column { is_required: false, default: None, ..column.clone() }, column));
                     }
-                    (Some(value), _) => self.script.alter.push(add(&Column { default: Some(value.trim().to_owned()), ..column.clone() })),
+                    (Some(value), _) => self.script.alter.push(add(&Column { default: Some(as_default(value.trim())), ..column.clone() })),
                     (None, Some(value)) => {
                         let comment = format!("-- The rows that exist get {value} in {quoted}.\n");
-                        self.script.alter.push(comment + &add(&Column { default: Some(value.to_owned()), ..column.clone() }));
+                        self.script.alter.push(comment + &add(&Column { default: Some(as_default(&value)), ..column.clone() }));
                     }
                     (None, None) => self.script.alter.push(add(column)),
                 }
@@ -610,7 +661,8 @@ impl<'a> Comparison<'a> {
                 is_altered = true;
                 self.plan.changes.push(format!("make `{full_name}` {}", if column.is_required { "required" } else { "optional" }));
                 if column.is_required {
-                    match self.given(name, &column.name).or(column.default.as_deref()) {
+                    let zero = zeros.get(position).and_then(Option::as_deref).filter(|_| self.wishes.is_way_back);
+                    match self.given(name, &column.name).or(column.default.as_deref()).or(zero) {
                         Some(value) => filled = Some(format!("UPDATE {table} SET {quoted} = {value} WHERE {quoted} IS NULL")),
                         None => self.plan.problems.push(Problem::Value { table: name.clone(), column: column.name.clone(), reason: "a column that is NULL in some rows becomes required" }),
                     }

@@ -917,11 +917,11 @@ A blocking context calls `AppDb::cargo_linqrs("migrations", open)`. Install the 
 | `dotnet ef` | `cargo linqrs` |
 | --- | --- |
 | `migrations add AddStars` | `migrations add add_stars`, or `AppDb::add_migration("migrations", "add_stars")` |
-| `migrations remove`, `--force` | the same: it deletes the last file, unless it was applied to the database |
+| `migrations remove`, `--force` | the same: it deletes the last migration, unless it was applied to the database |
 | `migrations list` | the same, with `(Pending)` for those that the database does not have |
 | `migrations has-pending-model-changes` | the same, or `AppDb::has_pending_model_changes(MIGRATIONS)` in a test |
-| `migrations script`, `migrations script From To` | the same: it prints the SQL of all migrations, or of those after `From` up to `To`, with the history. `AppDb::migrations_script(MIGRATIONS, from)` returns it |
-| `database update`, `database update AddStars` | the same, to the last migration or to one that is not applied yet |
+| `migrations script`, `migrations script From To` | the same: it prints the SQL of all migrations, or of those after `From` up to `To`, with the history. `AppDb::migrations_script(MIGRATIONS, from, to)` returns it |
+| `database update`, `database update AddStars`, `database update 0` | the same, forward to the last migration or to one, or [back](#taking-migrations-back) to one. `db.migrate_to(MIGRATIONS, "add_stars")` does it in the program |
 | `--context`, `--project` | `--context`, and the options of `cargo run`: `--package`, `--bin`, `--features` and so on |
 
 The migration is an SQL file such as `20260301120000_add_stars.sql`. Read it, change it where you know better, and commit it:
@@ -964,8 +964,26 @@ ALTER TABLE "blogs" ADD "stars" integer NOT NULL DEFAULT 0;
 - A table with a new name keeps its rows, and its keys and indexes get the names that belong to it.
 - A view that reads a changed column stands in the way of the change: drop it in the migration and create it again.
 - The file has run on empty tables when it is written, but not on your rows: two rows with one value fail a new unique index when the database is updated, and the migration is rolled back.
-- There is no `Down`. To take a migration back that was applied, change the entities back and add another one.
+
 - `migrate` in a database that `ensure_created` has made fails, as in Entity Framework, since the tables are there already. Use one of the two for a database.
+
+### Taking migrations back
+
+Beside each migration, `migrations add` writes the script that takes it back, like the method `Down` in Entity Framework: `20260301120000_add_stars.down.sql`.
+
+```sh
+cargo linqrs database update create       # back to the migration `create`, or forward to it
+cargo linqrs database update 0            # takes all of them back
+```
+
+```rust
+let ran = db.migrate_to_async(MIGRATIONS, "create").await?;    // the ids of those that it ran
+```
+
+- The migrations after the target are taken back one by one, the last one first, each like a migration in a transaction with its record. `linqrs::migrations!` reads both files, and for a migration in the program there is `Migration::new(id, sql).with_down(sql)`.
+- Nothing happens when one of them has no such script. `migrations add` says so when it cannot write one. For SQL of your own, write the file too. An empty one is right where there is nothing to undo.
+- What a migration has deleted is gone. A column that comes back and is required has `0`, an empty text or another such value in the rows that exist, as in Entity Framework. A required foreign key finds no row with that key, so the way back is refused while there are such rows.
+- On SQLite the script was run before it is written, and the tables were compared with those before the migration.
 
 ### Indexes and foreign keys
 

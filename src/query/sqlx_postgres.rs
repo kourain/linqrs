@@ -175,9 +175,9 @@ mod shared {
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::async_connection::{AsyncDriver, Cleanup, DriverCell, Group, end_scope};
     use crate::query::row::read_rows;
-    use crate::query::schema::{SchemaChange, plain, quote};
+    use crate::query::schema::{SchemaChange, Step, plain, quote};
     use crate::query::shared::{COMMAND_TIMEOUT, Scope, Sealed};
-    use crate::query::{BlockingConnection, Database, Migration, Postgres, QueryError, SharedConnection, SharedDriver, SqlQuery, TableSchema, Value};
+    use crate::query::{BlockingConnection, Database, Postgres, QueryError, SharedConnection, SharedDriver, SqlQuery, TableSchema, Value};
 
     const TRANSACTION: Scope = Scope {
         begin: "BEGIN",
@@ -294,7 +294,7 @@ mod shared {
         connection.run(LOCK.into()).await?;
         match change {
             SchemaChange::Create(tables) => create_missing(connection, tables).await,
-            SchemaChange::Migrate(migration) => run_migration(connection, migration).await,
+            SchemaChange::Migrate(step) => run_migration(connection, *step).await,
             SchemaChange::DropAll => drop_all(connection).await,
         }
     }
@@ -313,14 +313,13 @@ mod shared {
         Ok(!missing.is_empty())
     }
 
-    async fn run_migration(connection: &mut PgConnection, migration: &Migration) -> Result<bool, QueryError> {
+    async fn run_migration(connection: &mut PgConnection, step: Step<'_>) -> Result<bool, QueryError> {
         connection.run(Database::Postgres.create_history().into()).await?;
-        let id = || vec![Value::Text(migration.id().to_owned())];
-        if !connection.fetch_rows(SqlQuery { sql: r#"SELECT 1 FROM "__linqrs_migrations" WHERE "id" = $1"#.to_owned(), params: id() }).await?.is_empty() {
+        if connection.fetch_rows(step.find_record(Database::Postgres)).await?.is_empty() == step.is_back {
             return Ok(false);
         }
-        connection.run(migration.sql().into()).await?;
-        connection.execute_query(SqlQuery { sql: r#"INSERT INTO "__linqrs_migrations" ("id") VALUES ($1)"#.to_owned(), params: id() }).await?;
+        connection.run(step.sql().into()).await?;
+        connection.execute_query(step.record(Database::Postgres)).await?;
         Ok(true)
     }
 

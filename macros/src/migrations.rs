@@ -32,7 +32,7 @@ pub fn expand(folder: &LitStr, package: &Package) -> syn::Result<TokenStream> {
         return Err(error(format!("cargo has to watch the folder for new migrations: put `println!(\"cargo::rerun-if-changed={name}\");` into `fn main()` of a `build.rs` beside Cargo.toml")));
     }
 
-    let mut migrations = Vec::new();
+    let (mut migrations, mut downs) = (Vec::new(), Vec::new());
     for file in files {
         let file = file.map_err(|cause| error(format!("cannot read the folder `{}`: {cause}", path.display())))?.path();
         if file.extension().is_none_or(|extension| extension != "sql") {
@@ -41,11 +41,20 @@ pub fn expand(folder: &LitStr, package: &Package) -> syn::Result<TokenStream> {
         let (Some(id), Some(file)) = (file.file_stem().and_then(|id| id.to_str()), file.to_str()) else {
             return Err(error(format!("the name of `{}` is no Unicode", file.display())));
         };
-        migrations.push((id.to_owned(), file.to_owned()));
+        match id.strip_suffix(".down") {
+            Some(id) => downs.push((id.to_owned(), file.to_owned())),
+            None => migrations.push((id.to_owned(), file.to_owned())),
+        }
     }
     migrations.sort();
-    let (ids, files): (Vec<String>, Vec<String>) = migrations.into_iter().unzip();
-    Ok(quote!(&[#(::linqrs::query::Migration::new(#ids, ::core::include_str!(#files))),*]))
+    if let Some((id, _)) = downs.iter().find(|(id, _)| !migrations.iter().any(|(other, _)| other == id)) {
+        return Err(error(format!("`{id}.down.sql` takes back a migration that is not there: `{id}.sql`")));
+    }
+    let migrations = migrations.iter().map(|(id, file)| {
+        let down = downs.iter().filter(|(other, _)| other == id).map(|(_, file)| quote!(.with_down(::core::include_str!(#file))));
+        quote!(::linqrs::query::Migration::new(#id, ::core::include_str!(#file)) #(#down)*)
+    });
+    Ok(quote!(&[#(#migrations),*]))
 }
 
 /// Whether the build script, if it is `build.rs`, tells cargo to watch the folder, as one that names
@@ -64,7 +73,7 @@ mod tests {
     fn the_files_of_the_folder_come_in_the_order_of_their_names() {
         let root = std::env::temp_dir().join(format!("linqrs-migrations-{}", std::process::id()));
         std::fs::create_dir_all(root.join("migrations")).unwrap();
-        for name in ["2_b.sql", "1_a.sql", "readme.md"] {
+        for name in ["2_b.sql", "1_a.sql", "1_a.down.sql", "readme.md"] {
             std::fs::write(root.join("migrations").join(name), "SELECT 1").unwrap();
         }
         let run = |folder: &str, has_build_script| {
@@ -74,6 +83,10 @@ mod tests {
         let found = run("migrations", true).unwrap();
         let (a, b) = (found.find("\"1_a\"").unwrap(), found.find("\"2_b\"").unwrap());
         assert!(a < b && !found.contains("readme"), "{found}");
+        assert!(found[a..b].contains("with_down") && !found[b..].contains("with_down") && !found.contains("\"1_a.down\""), "{found}");
+        std::fs::write(root.join("migrations/3_c.down.sql"), "SELECT 1").unwrap();
+        assert!(run("migrations", true).unwrap_err().contains("`3_c.down.sql` takes back a migration that is not there"));
+        std::fs::remove_file(root.join("migrations/3_c.down.sql")).unwrap();
         assert!(run("migrations", false).unwrap_err().contains("cargo::rerun-if-changed=migrations"));
         assert!(run("missing", true).unwrap_err().contains("cannot read the folder"));
 

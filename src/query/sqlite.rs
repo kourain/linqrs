@@ -159,14 +159,14 @@ mod shared {
     use rusqlite::{Connection, ErrorCode, Transaction};
 
     use super::{each_row, execute, fetch};
-    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, find_table, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, Step, USE_WAL, WAL_TRIES, find_table, plain, steps};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::change::next_number;
     use crate::query::interceptor::Running;
     use crate::query::shared::{COMMAND_TIMEOUT, SavepointStatement, Scope, Sealed, row_of};
     use crate::query::tracker::TransactionEnd;
-    use crate::query::{Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, TableSchema, Value};
+    use crate::query::{Database, Batch, BlockingContext, BlockingDatabase, EntityValues, Executor, FromRow, Migration, QueryError, RawSql, SharedConnection, SharedDriver, SharedTransaction, SqlQuery, Sqlite, TableSchema, Value};
 
     impl Sealed for Connection {}
 
@@ -419,7 +419,7 @@ mod shared {
         }
         let changed = scoped(connection, if nested { &Scope::SCHEMA } else { &Scope::TRANSACTION }, || match change {
             SchemaChange::Create(tables) => create_missing(connection, tables),
-            SchemaChange::Migrate(migration) => run_migration(connection, migration, unchecked),
+            SchemaChange::Migrate(step) => run_migration(connection, *step, unchecked),
             SchemaChange::DropAll => drop_all(connection),
         });
         if unchecked {
@@ -454,18 +454,18 @@ mod shared {
 
     /// Runs `migration` in the transaction that is open, and returns whether it did: another
     /// process may have applied it since the history was read.
-    fn run_migration(connection: &Connection, migration: &Migration, unchecked: bool) -> Result<bool, QueryError> {
+    fn run_migration(connection: &Connection, step: Step<'_>, unchecked: bool) -> Result<bool, QueryError> {
         execute(connection, &schema::create_history())?;
-        if !fetch(connection, &migration.find_record())?.is_empty() {
+        if fetch(connection, &step.find_record(Database::Sqlite))?.is_empty() == step.is_back {
             return Ok(false);
         }
         // The check fails for a foreign key that refers to no key, which the script may correct.
         let broken = if unchecked { fetch(connection, &plain(FOREIGN_KEY_CHECK)).unwrap_or_default() } else { Vec::new() };
-        run(connection, migration.sql())?;
+        run(connection, step.sql())?;
         if unchecked {
             schema::check_references(broken, &fetch(connection, &plain(FOREIGN_KEY_CHECK))?)?;
         }
-        execute(connection, &migration.record())?;
+        execute(connection, &step.record(Database::Sqlite))?;
         Ok(true)
     }
 
@@ -534,8 +534,27 @@ mod shared {
             let applied = applied(&connection)?;
             let mut ran = Vec::new();
             for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
-                if change_schema(&connection, &SchemaChange::Migrate(migration)).map_err(|source| migration.failed(source))? {
+                if change_schema(&connection, &SchemaChange::Migrate(Step::apply(migration))).map_err(|source| migration.failed(source))? {
                     ran.push(migration.id());
+                }
+            }
+            Ok(ran)
+        }
+
+        /// Takes the database to the migration named `target`, like `Migrator.Migrate("AddStars")`, and returns the ids of
+        /// those that it ran, in this order: the applied ones after it are taken back, the last one first, and then those up
+        /// to it are applied. `"0"` takes all of them back. Each needs its script [`down`](Migration::down), or nothing
+        /// happens. What a migration has deleted does not come back.
+        ///
+        /// ```ignore
+        /// conn.migrate_to(MIGRATIONS, "20240301_create_users")?;
+        /// ```
+        pub fn migrate_to(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
+            let connection = self.lock();
+            let mut ran = Vec::new();
+            for step in steps(migrations, &applied(&connection)?, target)? {
+                if change_schema(&connection, &SchemaChange::Migrate(step)).map_err(|source| step.migration.failed(source))? {
+                    ran.push(step.migration.id());
                 }
             }
             Ok(ran)
@@ -563,6 +582,10 @@ mod shared {
 
         fn migrate_blocking(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
             self.migrate(migrations)
+        }
+
+        fn migrate_to_blocking(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
+            self.migrate_to(migrations, target)
         }
 
         fn applied_blocking(&self) -> Result<Vec<String>, QueryError> {

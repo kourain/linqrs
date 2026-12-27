@@ -45,7 +45,13 @@ fn read(folder: &Path) -> Vec<Migration> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()).collect();
     files.sort();
     let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-    files.iter().map(|file| Migration::new(leak(file.file_stem().unwrap().to_str().unwrap().to_owned()), leak(std::fs::read_to_string(file).unwrap()))).collect()
+    let text = |file: &Path| leak(std::fs::read_to_string(file).unwrap());
+    let migration = |file: &PathBuf| {
+        let (id, down) = (file.file_stem().unwrap().to_str().unwrap().to_owned(), file.with_extension("down.sql"));
+        let migration = Migration::new(leak(id), text(file));
+        if down.is_file() { migration.with_down(text(&down)) } else { migration }
+    };
+    files.iter().filter(|file| !file.to_str().unwrap().ends_with(".down.sql")).map(migration).collect()
 }
 
 fn refusal<T: std::fmt::Debug>(result: Result<T, QueryError>) -> String {
@@ -185,6 +191,13 @@ async fn content(conn: &Shared, tables: &[(String, Vec<String>)]) -> Vec<Vec<Str
     found
 }
 
+/// Deletes every row.
+async fn clear(conn: &Shared) {
+    for table in ["tags", "posts", "blogs", "authors"] {
+        let _ = conn.execute_sql_async(RawSql::trusted(format!("DELETE FROM {table}"))).await;
+    }
+}
+
 /// Goes from the model `A` to `B` in a database with rows.
 async fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(source: &Shared, target: &Shared, create: fn(Shared) -> A, name: &str) {
     let folder = Folder::new();
@@ -221,6 +234,7 @@ async fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(so
     let shared: Vec<(String, Vec<String>)> =
         before.iter().zip(&after).map(|((table, old), (_, new))| (table.clone(), old.iter().filter(|column| new.contains(column)).cloned().collect())).filter(|(_, columns): &(_, Vec<String>)| !columns.is_empty()).collect();
     let expected = content(source, &shared).await;
+    let start = catalog(source).await;
     context.migrate_async(&folder.migrations()).await.unwrap_or_else(|error| panic!("{name}: {error}\n{}", folder.last()));
     assert_eq!(content(source, &shared).await, expected, "{name}\n{}", folder.last());
     assert_eq!(catalog(source).await, catalog(target).await, "{name}\n{}", folder.last());
@@ -233,6 +247,31 @@ async fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(so
     B::ensure_on(target).await;
     let without_history = |all: Vec<String>| all.into_iter().filter(|line| !line.contains("__linqrs_migrations")).collect::<Vec<_>>();
     assert_eq!(without_history(catalog(target).await), without_history(catalog(source).await), "{name}");
+
+    // The way back, and forward again.
+    let all = folder.migrations();
+    let first = all[0].id();
+    let mut back = context.migrate_to_async(&all, first).await;
+    if let Err(error) = &back {
+        // A required foreign key that comes back finds no row to refer to.
+        assert!(error.to_string().to_lowercase().contains("foreign key"), "{name}: {error}\n{}", all[1].down().unwrap());
+        if !KEEPS_TABLES {
+            // The statements before the error have changed the tables.
+            context.ensure_deleted_async().await.unwrap();
+            context.migrate_async(&all).await.unwrap();
+        }
+        clear(source).await;
+        back = context.migrate_to_async(&all, first).await;
+    } else {
+        assert_eq!(content(source, &shared).await, expected, "{name}\n{}", all[1].down().unwrap());
+    }
+    assert_eq!(back.unwrap_or_else(|error| panic!("{name}: {error}\n{}", all[1].down().unwrap())), [all[1].id()], "{name}");
+    assert_eq!(catalog(source).await, start, "{name}\n{}", all[1].down().unwrap());
+    clear(source).await;
+    assert_eq!(context.migrate_to_async(&all, all[1].id()).await.unwrap(), [all[1].id()], "{name}");
+    assert_eq!(without_history(catalog(source).await), without_history(catalog(target).await), "{name}");
+    assert_eq!(context.migrate_to_async(&all, "0").await.unwrap(), [all[1].id(), first], "{name}");
+    assert!(catalog(source).await.iter().all(|line| line.contains("__linqrs_migrations")), "{name}");
 }
 
 /// Creates the tables of a context that is only known by its type.
@@ -322,6 +361,17 @@ async fn names_and_types_change_with_what_is_there() {
     let without_history = |all: Vec<String>| all.into_iter().filter(|line| !line.contains("__linqrs_migrations")).collect::<Vec<_>>();
     assert_eq!(without_history(catalog(&source).await), without_history(catalog(&target).await), "{}", folder.last());
 
+    // Names, types and values come back too.
+    let all = folder.migrations();
+    // A text that is no number would not become one.
+    source.execute_sql_async(RawSql::trusted("UPDATE pages SET note = '7'")).await.unwrap();
+    context.migrate_to_async(&all, "CREATE").await.unwrap_or_else(|error| panic!("{error}\n{}", all[1].down().unwrap()));
+    let old = before::Db::new(source.clone());
+    assert_eq!(texts(&source, "SELECT title FROM sites ORDER BY id".into()).await, ["one", "two"]);
+    assert_eq!(texts(&source, "SELECT CONCAT(id, text, next) FROM pages ORDER BY id".into()).await, ["1x6", "2y6"]);
+    assert!(old.ensure_created_async().await.is_ok_and(|created| !created));
+    context.migrate_async(&all).await.unwrap();
+
     // Nothing is left, and an empty migration is for SQL by hand.
     assert!(!after::Db::has_pending_model_changes(&folder.migrations()).unwrap());
     after::Db::add_migration(&folder.0, "data").unwrap();
@@ -342,14 +392,24 @@ async fn a_script_applies_and_records_the_migrations() {
     let all = folder.migrations();
     let context = first::Db::new(conn.clone());
     context.ensure_deleted_async().await.unwrap();
-    conn.execute_sql_async(RawSql::trusted(first::Db::migrations_script(&all[..2], None).unwrap())).await.unwrap();
+    conn.execute_sql_async(RawSql::trusted(first::Db::migrations_script(&all[..2], None, None).unwrap())).await.unwrap();
     assert_eq!(context.applied_migrations_async().await.unwrap(), [all[0].id(), all[1].id()]);
-    let last = first::Db::migrations_script(&all, Some("MORE")).unwrap();
+    // One without a script of its own keeps all of them where they are.
+    let error = context.migrate_to_async(&all, "0").await.unwrap_err();
+    assert!(error.to_string().contains("30000101000000_more.down.sql"), "{error}");
+    assert_eq!(context.applied_migrations_async().await.unwrap().len(), 2);
+    folder.write("30000101000000_more.down", "DELETE FROM authors -- nor here");
+    let all = folder.migrations();
+    let back = first::Db::migrations_script(&all[..2], Some("more"), Some("0")).unwrap();
+    conn.execute_sql_async(RawSql::trusted(back)).await.unwrap();
+    assert!(context.applied_migrations_async().await.unwrap().is_empty());
+    context.migrate_async(&all[..2]).await.unwrap();
+    let last = first::Db::migrations_script(&all, Some("MORE"), None).unwrap();
     assert!(!last.contains("ok"), "{last}");
     conn.execute_sql_async(RawSql::trusted(last)).await.unwrap();
     assert!(context.migrate_async(&all).await.unwrap().is_empty());
     assert_eq!(texts(&conn, "SELECT name FROM authors".into()).await, ["last"]);
-    assert!(refusal(first::Db::migrations_script(&all, Some("nothing"))).contains("no migration `nothing`"));
+    assert!(first::Db::migrations_script(&all, Some("nothing"), None).unwrap_err().to_string().contains("no migration `nothing`"));
 }
 
 /// Two branches that each add a column make the model of both.

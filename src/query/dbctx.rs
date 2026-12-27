@@ -964,7 +964,7 @@ pub trait DbContext {
         Self: Sized,
         Self::Source: BlockingContext,
     {
-        use super::scaffold::{Command, between, finish, read_migrations, updated};
+        use super::scaffold::{Command, finish, read_migrations, updated};
         let folder = folder.as_ref();
         let Some(command) = Command::requested(std::any::type_name::<Self>()) else {
             return;
@@ -973,8 +973,9 @@ pub trait DbContext {
         finish(command.and_then(|command| match command {
             Command::Update(target) => {
                 let migrations = read_migrations(folder).map_err(text)?;
-                let migrations = between(&migrations, None, target.as_deref()).map_err(text)?;
-                updated(&open().map_err(|error| error.to_string())?.migrate(migrations).map_err(text)?)
+                let context = open().map_err(|error| error.to_string())?;
+                let ran = target.as_ref().map_or_else(|| context.migrate(&migrations), |target| context.migrate_to(&migrations, target)).map_err(text)?;
+                updated(&migrations, &ran, target.as_deref())
             }
             command => {
                 let applied = command.reads_history().then(|| open().map_err(|error| error.to_string()).and_then(|context| context.applied_migrations().map_err(text)));
@@ -985,17 +986,18 @@ pub trait DbContext {
 
     /// The SQL that applies `migrations` and records them in the history, for a database that the program does not reach,
     /// like `IMigrator.GenerateScript()` and `dotnet ef migrations script`. It begins after the migration `from`, or at the
-    /// first one without it. Those before it have to be there, and those in it must not be.
+    /// first one without it, and ends with the migration `to`, or with the last one. When `to` comes before `from`, it takes
+    /// the migrations between them back. The database has to be at `from`.
     ///
     /// ```ignore
-    /// std::fs::write("release.sql", AppDb::migrations_script(MIGRATIONS, Some("20260301120000_add_stars"))?)?;
+    /// std::fs::write("release.sql", AppDb::migrations_script(MIGRATIONS, Some("20260301120000_add_stars"), None)?)?;
     /// ```
     #[cfg(any(feature = "db-sqlite", feature = "_async"))]
-    fn migrations_script(migrations: &[Migration], from: Option<&str>) -> Result<String, QueryError>
+    fn migrations_script(migrations: &[Migration], from: Option<&str>, to: Option<&str>) -> Result<String, QueryError>
     where
         Self: Sized,
     {
-        Ok(super::scaffold::script(super::scaffold::between(migrations, from, None)?, <Self::Source as DataSource>::DATABASE))
+        Ok(super::scaffold::script(&super::scaffold::between(migrations, from, to)?, <Self::Source as DataSource>::DATABASE))
     }
 
     /// Answers `cargo linqrs` like [`cargo_linqrs`](Self::cargo_linqrs), for an async context.
@@ -1015,7 +1017,7 @@ pub trait DbContext {
         Self: Sized,
         Self::Source: AsyncContext,
     {
-        use super::scaffold::{Command, between, finish, read_migrations, updated};
+        use super::scaffold::{Command, finish, read_migrations, updated};
         async move {
             let folder = folder.as_ref();
             let Some(command) = Command::requested(std::any::type_name::<Self>()) else {
@@ -1026,9 +1028,12 @@ pub trait DbContext {
                 match command? {
                     Command::Update(target) => {
                         let migrations = read_migrations(folder).map_err(text)?;
-                        let migrations = between(&migrations, None, target.as_deref()).map_err(text)?;
                         let context = open().await.map_err(|error| error.to_string())?;
-                        updated(&context.migrate_async(migrations).await.map_err(text)?)
+                        let ran = match &target {
+                            Some(target) => context.migrate_to_async(&migrations, target).await,
+                            None => context.migrate_async(&migrations).await,
+                        };
+                        updated(&migrations, &ran.map_err(text)?, target.as_deref())
                     }
                     command => {
                         let applied = if command.reads_history() {
@@ -1131,6 +1136,19 @@ pub trait DbContext {
         self.source().migrate_blocking(migrations)
     }
 
+    /// Takes the database forward or back to the migration named `target`, like `Migrator.Migrate("AddStars")`. See
+    /// `SharedConnection::migrate_to`.
+    ///
+    /// ```ignore
+    /// db.migrate_to(MIGRATIONS, "add_stars")?;
+    /// ```
+    fn migrate_to(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError>
+    where
+        Self::Source: BlockingContext,
+    {
+        self.source().migrate_to_blocking(migrations, target)
+    }
+
     /// The ids of the applied migrations, like `GetAppliedMigrations()`.
     ///
     /// ```ignore
@@ -1154,6 +1172,19 @@ pub trait DbContext {
         Self::Source: AsyncContext,
     {
         self.source().migrate_async(migrations)
+    }
+
+    /// Takes the database forward or back to the migration named `target`, like `Migrator.MigrateAsync("AddStars")`. See
+    /// `SharedConnection::migrate_to_async`.
+    ///
+    /// ```ignore
+    /// db.migrate_to_async(MIGRATIONS, "add_stars").await?;
+    /// ```
+    fn migrate_to_async(&self, migrations: &[Migration], target: &str) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>
+    where
+        Self::Source: AsyncContext,
+    {
+        self.source().migrate_to_async(migrations, target)
     }
 
     /// The ids of the applied migrations, like `GetAppliedMigrationsAsync()`.
@@ -1301,6 +1332,8 @@ pub trait BlockingContext {
 
     fn migrate_blocking(&self, migrations: &[super::Migration]) -> Result<Vec<&'static str>, QueryError>;
 
+    fn migrate_to_blocking(&self, migrations: &[super::Migration], target: &str) -> Result<Vec<&'static str>, QueryError>;
+
     fn applied_blocking(&self) -> Result<Vec<String>, QueryError>;
 }
 
@@ -1317,6 +1350,8 @@ pub trait AsyncContext {
     fn reload_async<E: EntityValues + FromRow>(&self, entity: &mut E) -> impl Future<Output = Result<bool, QueryError>>;
 
     fn migrate_async(&self, migrations: &[super::Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
+
+    fn migrate_to_async(&self, migrations: &[super::Migration], target: &str) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
 
     fn applied_async(&self) -> impl Future<Output = Result<Vec<String>, QueryError>>;
 }

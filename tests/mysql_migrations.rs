@@ -5,6 +5,8 @@ use linqrs::query::sqlx::MySqlConnection as Conn;
 
 const SCHEMA: &str = "DATABASE()";
 const TEXT: &str = "CHAR";
+/// Whether a migration that fails leaves the tables as they were.
+const KEEPS_TABLES: bool = false;
 
 async fn connect(name: &str) -> Option<Shared> {
     let url = std::env::var("LINQRS_MYSQL_URL").ok()?;

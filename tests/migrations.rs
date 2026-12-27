@@ -43,7 +43,13 @@ fn read(folder: &Path) -> Vec<Migration> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()).collect();
     files.sort();
     let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-    files.iter().map(|file| Migration::new(leak(file.file_stem().unwrap().to_str().unwrap().to_owned()), leak(std::fs::read_to_string(file).unwrap()))).collect()
+    let text = |file: &Path| leak(std::fs::read_to_string(file).unwrap());
+    let migration = |file: &PathBuf| {
+        let (id, down) = (file.file_stem().unwrap().to_str().unwrap().to_owned(), file.with_extension("down.sql"));
+        let migration = Migration::new(leak(id), text(file));
+        if down.is_file() { migration.with_down(text(&down)) } else { migration }
+    };
+    files.iter().filter(|file| !file.to_str().unwrap().ends_with(".down.sql")).map(migration).collect()
 }
 
 fn empty() -> Shared {
@@ -173,6 +179,20 @@ fn add_all<C: DbContext>(folder: &Folder) {
     }
 }
 
+/// The columns, keys, indexes and checks of all tables, without the defaults, of which one may stay.
+fn schema_of(source: &Shared) -> Vec<String> {
+    let connection = source.lock();
+    let mut found = Vec::new();
+    for table in names(&connection, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%' AND name <> '__linqrs_migrations' ORDER BY name") {
+        let list = |sql: &str| names(&connection, &sql.replace('?', &format!("'{table}'"))).into_iter().map(|line| format!("{table} {line}")).collect::<Vec<_>>();
+        found.extend(list("SELECT concat_ws(' ', name, type, \"notnull\", pk, hidden) FROM pragma_table_xinfo(?) ORDER BY name"));
+        found.extend(list("SELECT concat_ws(' ', \"from\", \"table\", \"to\", on_delete) FROM pragma_foreign_key_list(?) ORDER BY 1"));
+        found.extend(list("SELECT concat_ws(' ', name, \"unique\", (SELECT group_concat(name || desc) FROM pragma_index_xinfo(l.name) WHERE key)) FROM pragma_index_list(?) l ORDER BY 1"));
+        found.extend(list("SELECT (instr(lower(sql), 'autoincrement') > 0) || ' ' || (length(sql) - length(replace(sql, 'CHECK', ''))) FROM sqlite_master WHERE type = 'table' AND name = ?"));
+    }
+    found
+}
+
 /// Goes from the model `A` to `B` in a database with rows.
 fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(create: fn(Shared) -> A, name: &str) {
     let folder = Folder::new();
@@ -206,6 +226,7 @@ fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(create: 
         TABLES.iter().map(|table| (table.to_string(), names(connection, &format!("SELECT name FROM pragma_table_info('{table}') ORDER BY name")))).collect()
     };
     let before = common(&source.lock());
+    let start = schema_of(&source);
 
     add_all::<B>(&folder);
     assert!(!B::has_pending_model_changes(&folder.migrations()).unwrap(), "{name}");
@@ -228,7 +249,30 @@ fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(create: 
     assert!(rows(&connection, "PRAGMA foreign_key_check").is_empty(), "{name}");
     assert_eq!(rows(&connection, "PRAGMA foreign_keys"), [[rusqlite::types::Value::Integer(1)]]);
     assert_eq!(rows(&connection, "SELECT name FROM sqlite_master WHERE name LIKE 'linqrs_new%'").len(), 0);
+    drop(connection);
+
+    // The way back, and forward again.
+    let all = folder.migrations();
+    let first = all[0].id();
+    let clear = || TABLES.iter().rev().for_each(|table| drop(source.lock().execute(&format!("DELETE FROM {table}"), [])));
+    let mut back = context.migrate_to(&all, first);
+    if let Err(error) = &back {
+        // A required foreign key that comes back finds no row to refer to.
+        assert!(error.to_string().to_lowercase().contains("refer"), "{name}: {error}\n{}", all[1].down().unwrap());
+        clear();
+        back = context.migrate_to(&all, first);
+    } else {
+        assert_eq!(content(&shared), expected, "{name}\n{}", all[1].down().unwrap());
+    }
+    assert_eq!(back.unwrap_or_else(|error| panic!("{name}: {error}\n{}", all[1].down().unwrap())), [all[1].id()], "{name}");
+    assert_eq!(schema_of(&source), start, "{name}\n{}", all[1].down().unwrap());
+    clear();
+    assert_eq!(context.migrate_to(&all, all[1].id()).unwrap(), [all[1].id()], "{name}");
+    assert!(!B::has_pending_model_changes(&all).unwrap());
+    assert_eq!(context.migrate_to(&all, "0").unwrap(), [all[1].id(), first], "{name}");
+    assert!(schema_of(&source).is_empty(), "{name}");
 }
+
 
 /// From every version to every other one, with the rows of the columns that both have.
 #[test]
@@ -589,10 +633,10 @@ fn a_script_applies_and_records_the_migrations() {
     source.migrate(&all[..1]).unwrap();
     let rows = "INSERT INTO blogs (title) VALUES ('one'); INSERT INTO posts (body, blog_id) VALUES ('x', 1); INSERT INTO authors (name) VALUES ('Ann')";
     source.lock().execute_batch(rows).unwrap();
-    source.lock().execute_batch(&third::Db::migrations_script(&all, Some(all[0].id())).unwrap()).unwrap();
+    source.lock().execute_batch(&third::Db::migrations_script(&all, Some(all[0].id()), None).unwrap()).unwrap();
     assert_eq!(source.applied_migrations().unwrap(), [all[0].id(), all[1].id()]);
     assert_eq!(names(&source.lock(), "SELECT body FROM posts"), ["x"]);
-    other.lock().execute_batch(&third::Db::migrations_script(&all, None).unwrap()).unwrap();
+    other.lock().execute_batch(&third::Db::migrations_script(&all, None, None).unwrap()).unwrap();
     assert!(other.migrate(&all).unwrap().is_empty());
     let schema = |shared: &Shared| names(&shared.lock(), "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name <> '__linqrs_migrations' ORDER BY name");
     assert_eq!(schema(&source), schema(&other));

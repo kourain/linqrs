@@ -147,6 +147,16 @@ impl<C: AsyncDriver> BlockingConnection<C> {
         self.wait(self.connection.migrate_async(migrations))
     }
 
+    /// Takes the database to the migration named `target`, like `Migrator.Migrate("AddStars")`. See
+    /// [`migrate_to_async`](SharedConnection::migrate_to_async).
+    ///
+    /// ```ignore
+    /// conn.migrate_to(MIGRATIONS, "20240301_create_users")?;
+    /// ```
+    pub fn migrate_to(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
+        self.wait(self.connection.migrate_to_async(migrations, target))
+    }
+
     /// How long a statement may take, like `SetCommandTimeout`. See
     /// [`set_command_timeout_async`](SharedConnection::set_command_timeout_async).
     ///
@@ -339,6 +349,10 @@ impl<C: AsyncDriver> BlockingContext for BlockingConnection<C> {
 
     fn migrate_blocking(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
         self.migrate(migrations)
+    }
+
+    fn migrate_to_blocking(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
+        self.migrate_to(migrations, target)
     }
 
     fn applied_blocking(&self) -> Result<Vec<String>, QueryError> {

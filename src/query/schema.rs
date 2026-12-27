@@ -327,21 +327,13 @@ impl TableSchema {
         &self.indexes
     }
 
-    /// The statement that creates the table as `name`, one line for each column and key, where
-    /// `default` tells the SQL of the default of the column at a position.
-    pub(crate) fn script(&self, name: &str, default: impl Fn(usize) -> Option<String>) -> String {
-        let columns = self.column_count;
-        let part = |(position, part): (usize, &String)| match (position < columns).then(|| default(position)).flatten() {
-            Some(default) => format!("    {part} DEFAULT ({default})"),
-            None => format!("    {part}"),
-        };
-        let parts: Vec<String> = self.parts.iter().enumerate().map(part).collect();
-        format!("CREATE TABLE {} (\n{}\n);", quote(name), parts.join(",\n"))
+    /// What the statement says of the columns, and then of the key, the checks and the foreign keys.
+    pub(crate) fn parts(&self) -> &[String] {
+        &self.parts
     }
 
-    /// What the statement says of the column at `position`.
-    pub(crate) fn column_sql(&self, position: usize) -> &str {
-        &self.parts[position]
+    pub(crate) fn column_count(&self) -> usize {
+        self.column_count
     }
 
     /// The default of the column at `position`.
@@ -542,6 +534,7 @@ pub fn context_tables(own: Vec<TableSchema>) -> Vec<TableSchema> {
 pub struct Migration {
     id: &'static str,
     sql: &'static str,
+    down: Option<&'static str>,
 }
 
 impl Migration {
@@ -554,7 +547,19 @@ impl Migration {
     /// assert_eq!(CREATE_USERS.id(), "20240301_create_users");
     /// ```
     pub const fn new(id: &'static str, sql: &'static str) -> Self {
-        Migration { id, sql }
+        Migration { id, sql, down: None }
+    }
+
+    /// The same migration with the SQL that takes it back, like the method `Down` in Entity Framework. `migrate_to` runs it.
+    ///
+    /// ```no_run
+    /// use linqrs::query::Migration;
+    ///
+    /// const ADD_EMAIL: Migration = Migration::new("20240302_add_email", "ALTER TABLE users ADD email TEXT").with_down("ALTER TABLE users DROP COLUMN email");
+    /// assert_eq!(ADD_EMAIL.down(), Some("ALTER TABLE users DROP COLUMN email"));
+    /// ```
+    pub const fn with_down(self, sql: &'static str) -> Self {
+        Migration { down: Some(sql), ..self }
     }
 
     /// The name of the migration in the history.
@@ -567,6 +572,16 @@ impl Migration {
         self.sql
     }
 
+    /// The SQL that takes the migration back.
+    pub fn down(&self) -> Option<&'static str> {
+        self.down
+    }
+
+    /// Whether `name` is the id, or what stands in it after the time.
+    pub(crate) fn is_named(&self, name: &str) -> bool {
+        self.id == name || self.id.split_once('_').is_some_and(|(_, own)| own.eq_ignore_ascii_case(name))
+    }
+
     /// The error of the migration when it fails because of `source`.
     pub(crate) fn failed(&self, source: QueryError) -> QueryError {
         QueryError::Migration {
@@ -575,26 +590,11 @@ impl Migration {
         }
     }
 
-    /// Finds the record of the migration in the history.
-    pub(crate) fn find_record(&self) -> SqlQuery {
-        self.query(format!(r#"SELECT 1 FROM "{HISTORY_TABLE}" WHERE "id" = ?"#))
-    }
+}
 
-    /// Records the migration as applied.
-    pub(crate) fn record(&self) -> SqlQuery {
-        self.query(format!(r#"INSERT INTO "{HISTORY_TABLE}" ("id", "applied_at") VALUES (?, datetime('now'))"#))
-    }
-
-    fn query(&self, sql: String) -> SqlQuery {
-        SqlQuery {
-            sql,
-            params: vec![Value::Text(self.id.to_owned())],
-        }
-    }
-
-    /// Whether the script has a statement such as `PRAGMA foreign_keys = OFF`.
-    pub(crate) fn turns_foreign_keys_off(&self) -> bool {
-        tokens(self.sql).split(|token| *token == Token::Symbol(';')).any(|statement| {
+/// Whether `script` has a statement such as `PRAGMA foreign_keys = OFF`.
+fn turns_foreign_keys_off(script: &str) -> bool {
+    tokens(script).split(|token| *token == Token::Symbol(';')).any(|statement| {
             let [Token::Word(pragma), rest @ ..] = statement else {
                 return false;
             };
@@ -606,6 +606,77 @@ impl Migration {
             matches!(rest, [Token::Word(name), Token::Symbol('=' | '('), Token::Word(value), ..]
                 if pragma == "pragma" && name == "foreign_keys" && ["off", "no", "false", "0"].contains(&value.as_str()))
         })
+}
+
+/// A migration that is applied, or taken back.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct Step<'m> {
+    pub(crate) migration: &'m Migration,
+    pub(crate) is_back: bool,
+}
+
+impl<'m> Step<'m> {
+    pub(crate) fn apply(migration: &'m Migration) -> Self {
+        Step { migration, is_back: false }
+    }
+
+    /// The script to run.
+    pub(crate) fn sql(&self) -> &'static str {
+        if self.is_back { self.migration.down.unwrap_or_default() } else { self.migration.sql }
+    }
+
+    pub(crate) fn turns_foreign_keys_off(&self) -> bool {
+        turns_foreign_keys_off(self.sql())
+    }
+
+    /// Finds the record of the migration in the history. One that is applied has none before, and one that is taken back has it.
+    pub(crate) fn find_record(&self, database: Database) -> SqlQuery {
+        self.query(format!("SELECT 1 FROM {} WHERE {} = {}", database.quote(HISTORY_TABLE), database.quote("id"), if database == Database::Postgres { "$1" } else { "?" }))
+    }
+
+    /// Records the migration as applied, or forgets it.
+    pub(crate) fn record(&self, database: Database) -> SqlQuery {
+        self.query(self.record_sql(database, if database == Database::Postgres { "$1" } else { "?" }))
+    }
+
+    /// The same, with `id` for the id.
+    pub(crate) fn record_sql(&self, database: Database, id: &str) -> String {
+        let (history, column) = (database.quote(HISTORY_TABLE), database.quote("id"));
+        match database {
+            _ if self.is_back => format!("DELETE FROM {history} WHERE {column} = {id}"),
+            Database::Sqlite => format!("INSERT INTO {history} ({column}, \"applied_at\") VALUES ({id}, datetime('now'))"),
+            _ => format!("INSERT INTO {history} ({column}) VALUES ({id})"),
+        }
+    }
+
+    fn query(&self, sql: String) -> SqlQuery {
+        SqlQuery { sql, params: vec![Value::Text(self.migration.id.to_owned())] }
+    }
+}
+
+/// The number of the migrations up to the one named `name`, where `0` is before the first one.
+pub(crate) fn place_of(migrations: &[Migration], name: &str) -> Result<usize, QueryError> {
+    let place = migrations.iter().position(|migration| migration.is_named(name)).map(|position| position + 1);
+    place.or((name == "0").then_some(0)).ok_or_else(|| QueryError::database(format!("there is no migration `{name}`")))
+}
+
+/// What leads from the `applied` migrations to the one named `target`: those after it are taken back, the last one first,
+/// and then the others are applied.
+pub(crate) fn steps<'m>(migrations: &'m [Migration], applied: &[String], target: &str) -> Result<Vec<Step<'m>>, QueryError> {
+    let (before, after) = migrations.split_at(place_of(migrations, target)?);
+    let is_applied = |migration: &&Migration| applied.iter().any(|id| id == migration.id);
+    let back = after.iter().rev().filter(is_applied).map(|migration| Step { migration, is_back: true });
+    let steps: Vec<Step<'m>> = back.chain(before.iter().filter(|migration| !is_applied(migration)).map(Step::apply)).collect();
+    check_way_back(&steps)?;
+    Ok(steps)
+}
+
+/// Nothing is taken back when one of the migrations cannot be.
+pub(crate) fn check_way_back(steps: &[Step<'_>]) -> Result<(), QueryError> {
+    match steps.iter().find(|step| step.is_back && step.migration.down.is_none()) {
+        Some(step) => Err(step.migration.failed(QueryError::database(format!("it has no script that takes it back, which is `{}.down.sql` beside it", step.migration.id)))),
+        None => Ok(()),
     }
 }
 
@@ -706,8 +777,8 @@ pub(crate) fn find_table(name: &str) -> SqlQuery {
 pub enum SchemaChange<'a> {
     /// Creates those of the tables that do not exist, with their indexes.
     Create(&'a [TableSchema]),
-    /// Applies a migration that the history does not have.
-    Migrate(&'a Migration),
+    /// Applies a migration that the history does not have, or takes one back that it has.
+    Migrate(Step<'a>),
     /// Drops every table and view.
     DropAll,
 }
@@ -718,7 +789,7 @@ impl SchemaChange<'_> {
     pub(crate) fn turns_foreign_keys_off(&self, nested: bool) -> bool {
         match self {
             SchemaChange::Create(_) => false,
-            SchemaChange::Migrate(migration) => migration.turns_foreign_keys_off(),
+            SchemaChange::Migrate(step) => step.turns_foreign_keys_off(),
             SchemaChange::DropAll => !nested,
         }
     }

@@ -5,6 +5,8 @@ use linqrs::query::sqlx::PgConnection as Conn;
 
 const SCHEMA: &str = "current_schema()";
 const TEXT: &str = "text";
+/// Whether a migration that fails leaves the tables as they were.
+const KEEPS_TABLES: bool = true;
 
 async fn connect(name: &str) -> Option<Shared> {
     let url = std::env::var("LINQRS_POSTGRES_URL").ok()?;

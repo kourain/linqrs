@@ -16,7 +16,7 @@ use super::interceptor::{Interceptors, Running};
 use super::row::read_rows;
 use super::layout::Found;
 use super::reverse;
-use super::schema::{SchemaChange, plain};
+use super::schema::{SchemaChange, Step, plain, steps};
 use super::shared::{SavepointStatement, Scope, row_of};
 use super::tracker::{Save, TransactionEnd};
 use super::{
@@ -692,8 +692,28 @@ impl<C: AsyncDriver> SharedConnection<C> {
         let applied = applied(&mut *connection).await?;
         let mut ran = Vec::new();
         for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
-            if C::change_schema(self, &mut connection, &SchemaChange::Migrate(migration)).await.map_err(|source| migration.failed(source))? {
+            if C::change_schema(self, &mut connection, &SchemaChange::Migrate(Step::apply(migration))).await.map_err(|source| migration.failed(source))? {
                 ran.push(migration.id());
+            }
+        }
+        Ok(ran)
+    }
+
+    /// Takes the database to the migration named `target`, like `Migrator.MigrateAsync("AddStars")`, and returns the ids of
+    /// those that it ran, in this order: the applied ones after it are taken back, the last one first, and then those up to
+    /// it are applied. `"0"` takes all of them back. Each needs its script [`down`](Migration::down), or nothing happens.
+    /// What a migration has deleted does not come back.
+    ///
+    /// ```ignore
+    /// conn.migrate_to_async(MIGRATIONS, "20240301_create_users").await?;
+    /// ```
+    pub async fn migrate_to_async(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
+        let mut connection = self.lock().await?;
+        let applied = applied(&mut *connection).await?;
+        let mut ran = Vec::new();
+        for step in steps(migrations, &applied, target)? {
+            if C::change_schema(self, &mut connection, &SchemaChange::Migrate(step)).await.map_err(|source| step.migration.failed(source))? {
+                ran.push(step.migration.id());
             }
         }
         Ok(ran)
@@ -721,6 +741,10 @@ impl<C: AsyncDriver> AsyncContext for SharedConnection<C> {
 
     async fn migrate_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
         SharedConnection::migrate_async(self, migrations).await
+    }
+
+    async fn migrate_to_async(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
+        SharedConnection::migrate_to_async(self, migrations, target).await
     }
 
     async fn applied_async(&self) -> Result<Vec<String>, QueryError> {

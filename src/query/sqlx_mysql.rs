@@ -155,9 +155,9 @@ mod shared {
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::async_connection::{AsyncDriver, Cleanup, DriverCell, Group};
     use crate::query::row::read_rows;
-    use crate::query::schema::{SchemaChange, plain};
+    use crate::query::schema::{SchemaChange, Step, plain};
     use crate::query::shared::{COMMAND_TIMEOUT, Scope, Sealed};
-    use crate::query::{BlockingConnection, Database, Migration, MySql, QueryError, SharedConnection, SharedDriver, SqlQuery, TableSchema, Value};
+    use crate::query::{BlockingConnection, Database, MySql, QueryError, SharedConnection, SharedDriver, SqlQuery, TableSchema, Value};
 
     const TRANSACTION: Scope = Scope {
         begin: "START TRANSACTION",
@@ -294,7 +294,7 @@ mod shared {
     async fn apply(connection: &mut MySqlConnection, change: &SchemaChange<'_>) -> Result<bool, QueryError> {
         match change {
             SchemaChange::Create(tables) => create_missing(connection, tables).await,
-            SchemaChange::Migrate(migration) => run_migration(connection, migration).await,
+            SchemaChange::Migrate(step) => run_migration(connection, *step).await,
             SchemaChange::DropAll => drop_all(connection).await,
         }
     }
@@ -313,17 +313,16 @@ mod shared {
         Ok(!missing.is_empty())
     }
 
-    async fn run_migration(connection: &mut MySqlConnection, migration: &Migration) -> Result<bool, QueryError> {
+    async fn run_migration(connection: &mut MySqlConnection, step: Step<'_>) -> Result<bool, QueryError> {
         connection.run(Database::MySql.create_history().into()).await?;
-        let id = || vec![Value::Text(migration.id().to_owned())];
-        if !connection.fetch_rows(SqlQuery { sql: "SELECT 1 FROM `__linqrs_migrations` WHERE `id` = ?".to_owned(), params: id() }).await?.is_empty() {
+        if connection.fetch_rows(step.find_record(Database::MySql)).await?.is_empty() == step.is_back {
             return Ok(false);
         }
         // One that only changes rows is taken back when it fails.
         connection.run(TRANSACTION.begin.into()).await?;
-        let mut ran = connection.run(migration.sql().into()).await;
+        let mut ran = connection.run(step.sql().into()).await;
         if ran.is_ok() {
-            ran = connection.execute_query(SqlQuery { sql: "INSERT INTO `__linqrs_migrations` (`id`) VALUES (?)".to_owned(), params: id() }).await.map(drop);
+            ran = connection.execute_query(step.record(Database::MySql)).await.map(drop);
         }
         let end = if ran.is_ok() { TRANSACTION.commit } else { "ROLLBACK" };
         let ended = connection.run(end.into()).await;

@@ -150,10 +150,10 @@ mod shared {
     use crate::query::async_connection::{AsyncDriver, Cleanup, DriverCell, Group, end_scope};
     use crate::query::layout::Found;
     use crate::query::row::read_rows;
-    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, USE_WAL, WAL_TRIES, find_table, plain};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, Step, USE_WAL, WAL_TRIES, find_table, plain};
     use crate::query::shared::{COMMAND_TIMEOUT, Scope, Sealed};
     use crate::query::sqlite_functions::in_transaction;
-    use crate::query::{Migration, QueryError, SharedConnection, SharedDriver, SqlQuery, Sqlite, TableSchema, Value};
+    use crate::query::{Database, QueryError, SharedConnection, SharedDriver, SqlQuery, Sqlite, TableSchema, Value};
 
     impl Sealed for SqliteConnection {}
 
@@ -328,7 +328,7 @@ mod shared {
         run(connection, scope.begin).await?;
         let changed = match change {
             SchemaChange::Create(tables) => create_missing(connection, tables).await,
-            SchemaChange::Migrate(migration) => run_migration(connection, migration, unchecked).await,
+            SchemaChange::Migrate(step) => run_migration(connection, *step, unchecked).await,
             SchemaChange::DropAll => drop_all(connection).await,
         };
         let changed = end_scope(connection, scope, changed).await;
@@ -357,18 +357,18 @@ mod shared {
 
     /// Runs `migration` in the transaction that is open, and returns whether it did: another
     /// process may have applied it since the history was read.
-    async fn run_migration(connection: &mut SqliteConnection, migration: &Migration, unchecked: bool) -> Result<bool, QueryError> {
+    async fn run_migration(connection: &mut SqliteConnection, step: Step<'_>, unchecked: bool) -> Result<bool, QueryError> {
         execute_on(connection, schema::create_history()).await?;
-        if !fetch_on(connection, migration.find_record()).await?.is_empty() {
+        if fetch_on(connection, step.find_record(Database::Sqlite)).await?.is_empty() == step.is_back {
             return Ok(false);
         }
         // The check fails for a foreign key that refers to no key, which the script may correct.
         let broken = if unchecked { fetch_on(connection, plain(FOREIGN_KEY_CHECK)).await.unwrap_or_default() } else { Vec::new() };
-        sqlx::raw_sql(migration.sql()).execute(&mut *connection).await.map_err(QueryError::database)?;
+        sqlx::raw_sql(step.sql()).execute(&mut *connection).await.map_err(QueryError::database)?;
         if unchecked {
             schema::check_references(broken, &fetch_on(connection, plain(FOREIGN_KEY_CHECK)).await?)?;
         }
-        execute_on(connection, migration.record()).await?;
+        execute_on(connection, step.record(Database::Sqlite)).await?;
         Ok(true)
     }
 

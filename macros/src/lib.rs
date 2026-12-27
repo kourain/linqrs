@@ -381,7 +381,8 @@ pub fn query(input: TokenStream) -> TokenStream {
 }
 
 /// The migrations of a folder, as a `&'static [Migration]` for `migrate`: every file that ends in
-/// `.sql`, in the order of their names, each of which is the id of its migration. The path starts at
+/// `.sql`, in the order of their names, each of which is the id of its migration. One that ends in `.down.sql`
+/// takes the migration of its name back. The path starts at
 /// the folder of `Cargo.toml`. `cargo linqrs migrations add` and `add_migration` write such files.
 ///
 /// The SQL is compiled into the program. A `build.rs` with the line

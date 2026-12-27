@@ -6,10 +6,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::changes::{Plan, Wishes};
+use super::changes::{Plan, Wishes, Written};
 #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
 use super::model_diff;
-use super::schema::{Token, pieces};
+use super::schema::{Step, Token, check_way_back, pieces, place_of};
 use super::{Database, Migration, QueryError, TableSchema, server_diff};
 
 #[cfg(not(any(feature = "db-sqlite", feature = "db-sqlite-async")))]
@@ -129,7 +129,7 @@ impl Model {
     }
 
     /// The changes since `migrations`, and the script for them.
-    fn changes(&self, migrations: &[Migration], wishes: &Wishes, for_command: bool) -> Result<(Vec<String>, String), QueryError> {
+    fn changes(&self, migrations: &[Migration], wishes: &Wishes, for_command: bool) -> Result<Written, QueryError> {
         match self.database {
             #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
             Database::Sqlite => model_diff::changes(self, migrations, wishes, for_command),
@@ -139,9 +139,9 @@ impl Model {
         }
     }
 
-    /// Writes the migration for the changes since those in `folder`, and returns its path and the
-    /// changes.
-    pub(super) fn add(&self, folder: &Path, migration: &NewMigration, for_command: bool) -> Result<(PathBuf, Vec<String>), QueryError> {
+    /// Writes the migration for the changes since those in `folder`, and returns its path and what
+    /// it does.
+    pub(super) fn add(&self, folder: &Path, migration: &NewMigration, for_command: bool) -> Result<(PathBuf, Written), QueryError> {
         let name = &migration.name;
         if name.is_empty() || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-') {
             return Err(refused(format!("`{name}` is no name for a migration, which has letters, digits, `_` and `-`")));
@@ -150,19 +150,26 @@ impl Model {
         if let Some(other) = migrations.iter().find(|other| other.id().split_once('_').is_some_and(|(_, other)| other.eq_ignore_ascii_case(name))) {
             return Err(refused(format!("`{}` has this name already", other.id())));
         }
-        let (changes, script) = self.changes(&migrations, &migration.wishes, for_command)?;
-        let script = if changes.is_empty() { "-- The model has not changed. Write the SQL of this migration here, such as a change of the data.\n".to_owned() } else { script };
+        let mut written = self.changes(&migrations, &migration.wishes, for_command)?;
+        if written.changes.is_empty() {
+            written.script = "-- The model has not changed. Write the SQL of this migration here, such as a change of the data.\n".to_owned();
+            written.down = Ok("-- Write the SQL here that takes back what the migration does.\n".to_owned());
+        }
 
         // It comes after all others, also after one from a computer whose clock is ahead.
         let last = migrations.iter().filter_map(|migration| migration.id().get(..14)?.parse::<u64>().ok()).max();
         let stamp = timestamp(SystemTime::now()).max(last.map_or(0, |last| last + 1));
         let path = folder.join(format!("{stamp:014}_{name}.sql"));
-        let write = || {
-            fs::create_dir_all(folder)?;
-            fs::OpenOptions::new().write(true).create_new(true).open(&path)?.write_all(script.as_bytes())
+        let write = |path: &Path, script: &str| {
+            let written = fs::create_dir_all(folder).and_then(|()| fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(script.as_bytes()));
+            written.map_err(|error| refused(format!("cannot write `{}`: {error}", path.display())))
         };
-        write().map_err(|error| refused(format!("cannot write `{}`: {error}", path.display())))?;
-        Ok((path, changes))
+        write(&path, &written.script)?;
+        if let Ok(down) = &written.down {
+            write(&down_path(folder, &format!("{stamp:014}_{name}")), down)?;
+        }
+        Ok((path, written))
+
     }
 }
 
@@ -170,6 +177,11 @@ impl Model {
 /// constants.
 pub(super) fn leak(text: String) -> &'static str {
     Box::leak(text.into_boxed_str())
+}
+
+/// The file with the script that takes the migration `id` back.
+fn down_path(folder: &Path, id: &str) -> PathBuf {
+    folder.join(format!("{id}.down.sql"))
 }
 
 /// The migrations of a folder in the order of their names, as `migrations!` has them.
@@ -180,7 +192,13 @@ pub(super) fn read_migrations(folder: &Path) -> Result<Vec<Migration>, QueryErro
         let path = file.map_err(|error| failed(folder, error))?.path();
         if let (Some(id), true) = (path.file_stem(), path.extension().is_some_and(|extension| extension == "sql")) {
             let sql = fs::read_to_string(&path).map_err(|error| failed(&path, error))?;
-            migrations.push(Migration::new(leak(id.to_string_lossy().into_owned()), leak(sql)));
+            let id = id.to_string_lossy().into_owned();
+            if id.ends_with(".down") {
+                continue;
+            }
+            let down = down_path(folder, &id);
+            let migration = Migration::new(leak(id), leak(sql));
+            migrations.push(if down.is_file() { migration.with_down(leak(fs::read_to_string(&down).map_err(|error| failed(&down, error))?)) } else { migration });
         }
     }
     migrations.sort_by_key(Migration::id);
@@ -202,35 +220,32 @@ fn timestamp(time: SystemTime) -> u64 {
     ((year * 100 + month) * 100 + day) * 1_000_000 + second / 3_600 * 10_000 + second / 60 % 60 * 100 + second % 60
 }
 
-/// The migrations after the one named `from` up to the one named `to`, where `0` is before the first one. A name is an id,
-/// or what stands in it after the time.
-pub(super) fn between<'m>(migrations: &'m [Migration], from: Option<&str>, to: Option<&str>) -> Result<&'m [Migration], QueryError> {
-    let place = |name: &str| {
-        let is_it = |migration: &Migration| migration.id() == name || migration.id().split_once('_').is_some_and(|(_, own)| own.eq_ignore_ascii_case(name));
-        let position = migrations.iter().position(is_it).map(|position| position + 1);
-        position.or((name == "0").then_some(0)).ok_or_else(|| refused(format!("there is no migration `{name}`")))
+/// What leads from the migration named `from` to the one named `to`, where `0` is before the first one.
+pub(super) fn between<'m>(migrations: &'m [Migration], from: Option<&str>, to: Option<&str>) -> Result<Vec<Step<'m>>, QueryError> {
+    let start = from.map_or(Ok(0), |name| place_of(migrations, name))?;
+    let end = to.map_or(Ok(migrations.len()), |name| place_of(migrations, name))?;
+    let steps: Vec<Step<'m>> = if start <= end {
+        migrations[start..end].iter().map(Step::apply).collect()
+    } else {
+        migrations[end..start].iter().rev().map(|migration| Step { migration, is_back: true }).collect()
     };
-    let (start, end) = (from.map_or(Ok(0), place)?, to.map_or(Ok(migrations.len()), place)?);
-    migrations.get(start..end).ok_or_else(|| refused(format!("`{}` comes before `{}`, and a migration has no way back: add another one that takes it back", to.unwrap_or_default(), from.unwrap_or_default())))
+    check_way_back(&steps)?;
+    Ok(steps)
 }
 
-/// The SQL that applies `migrations` and records them, each in a transaction.
-pub(super) fn script(migrations: &[Migration], database: Database) -> String {
+/// The SQL that takes the `steps` and records them, each in a transaction.
+pub(super) fn script(steps: &[Step<'_>], database: Database) -> String {
     let mut script = format!("{};\n", database.create_history());
-    for migration in migrations {
-        let off = database == Database::Sqlite && migration.turns_foreign_keys_off();
-        let history = database.quote(super::entity::HISTORY_TABLE);
-        let id = format!("'{}'", migration.id().replace('\'', "''"));
-        let record = match database {
-            Database::Sqlite => format!("INSERT INTO {history} (\"id\", \"applied_at\") VALUES ({id}, datetime('now'));"),
-            _ => format!("INSERT INTO {history} ({}) VALUES ({id});", database.quote("id")),
-        };
-        let sql = migration.sql().trim_end();
+    for step in steps {
+        let off = database == Database::Sqlite && step.turns_foreign_keys_off();
+        let id = format!("'{}'", step.migration.id().replace('\'', "''"));
+        let record = step.record_sql(database, &id) + ";";
+        let sql = step.sql().trim_end();
         // The last statement needs no semicolon in a file of its own, and may have a comment after it.
         let end = if pieces(sql).last().is_none_or(|piece| piece.token == Token::Symbol(';')) { "" } else { "\n;" };
         let begin = if database == Database::MySql { "START TRANSACTION" } else { "BEGIN" };
         let (before, after) = if off { ("PRAGMA foreign_keys = OFF;\n", "PRAGMA foreign_keys = ON;\n") } else { ("", "") };
-        script += &format!("\n-- {}\n{before}{begin};\n{sql}{end}\n{record}\nCOMMIT;\n{after}", migration.id());
+        script += &format!("\n-- {}{}\n{before}{begin};\n{sql}{end}\n{record}\nCOMMIT;\n{after}", if step.is_back { "Takes back " } else { "" }, step.migration.id());
     }
     script
 }
@@ -315,22 +330,29 @@ impl Command {
         let migrations = || if folder.exists() { read_migrations(folder).map_err(text) } else { Ok(Vec::new()) };
         match self {
             Command::Add(migration) => {
-                let (path, changes) = model.add(folder, migration, true).map_err(text)?;
-                let summary = if changes.is_empty() { "The model has not changed: the migration is empty.".to_owned() } else { format!("It contains:{}", list(&changes)) };
-                Ok((format!("Created {}\n{summary}", path.display()), 0))
+                let (path, written) = model.add(folder, migration, true).map_err(text)?;
+                let changes = &written.changes;
+                let summary = if changes.is_empty() { "The model has not changed: the migration is empty.".to_owned() } else { format!("It contains:{}", list(changes)) };
+                let down = written.down.map_or_else(|reason| format!("\nIt has no way back, so `database update` cannot take it back until you write its .down.sql: {reason}"), |_| String::new());
+                Ok((format!("Created {}\n{summary}{down}", path.display()), 0))
+
             }
             Command::Remove { .. } => {
                 let migrations = migrations()?;
                 let last = migrations.last().ok_or("there is no migration to remove")?;
                 match applied {
                     Some(Ok(applied)) if applied.iter().any(|id| id == last.id()) => {
-                        return Err(format!("`{}` was applied to the database: add another migration that takes it back, or remove the file with --force", last.id()));
+                        return Err(format!("`{}` was applied to the database: take it back with `database update` and the name of the one before it, or `0`, or remove the file with --force", last.id()));
                     }
                     Some(Err(error)) => return Err(format!("cannot tell whether `{}` was applied to the database: {error}\nUse --force to remove it without asking the database.", last.id())),
                     _ => {}
                 }
                 let path = folder.join(format!("{}.sql", last.id()));
                 fs::remove_file(&path).map_err(|error| format!("cannot remove `{}`: {error}", path.display()))?;
+                let down = down_path(folder, last.id());
+                if down.is_file() {
+                    fs::remove_file(&down).map_err(|error| format!("cannot remove `{}`: {error}", down.display()))?;
+                }
                 Ok((format!("Removed {}", path.display()), 0))
             }
             Command::List => {
@@ -350,7 +372,7 @@ impl Command {
             },
             Command::Script(from, to) => {
                 let migrations = migrations()?;
-                Ok((script(between(&migrations, from.as_deref(), to.as_deref()).map_err(text)?, model.database).trim_end().to_owned(), 0))
+                Ok((script(&between(&migrations, from.as_deref(), to.as_deref()).map_err(text)?, model.database).trim_end().to_owned(), 0))
             }
             Command::Update(_) => Err("the database is updated by the context".to_owned()),
         }
@@ -372,10 +394,12 @@ pub(super) fn finish(answer: Answer) -> ! {
     std::process::exit(code)
 }
 
-/// The answer to `database update` that applied `ids`.
-pub(super) fn updated(ids: &[&str]) -> Answer {
-    let text = if ids.is_empty() { "No migrations were applied. The database is already up to date.".to_owned() } else { ids.iter().map(|id| format!("Applied {id}")).collect::<Vec<_>>().join("\n") };
-    Ok((text, 0))
+/// The answer to `database update` that ran the migrations with these `ids` to come to `target`.
+pub(super) fn updated(migrations: &[Migration], ids: &[&str], target: Option<&str>) -> Answer {
+    let place = target.and_then(|target| place_of(migrations, target).ok()).unwrap_or(migrations.len());
+    let is_after = |id: &str| migrations[place..].iter().any(|migration| migration.id() == id);
+    let lines: Vec<String> = ids.iter().map(|id| format!("{} {id}", if is_after(id) { "Took back" } else { "Applied" })).collect();
+    Ok((if lines.is_empty() { "No migrations were applied. The database is already up to date.".to_owned() } else { lines.join("\n") }, 0))
 }
 
 #[cfg(test)]

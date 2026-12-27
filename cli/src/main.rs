@@ -21,7 +21,8 @@ Usage:
   cargo linqrs database update [<TARGET>]
   cargo linqrs dbcontext scaffold <URL> [--context <NAME>] [--table <NAME>]... [--output <FILE>]
 
-`script` prints the SQL of the migrations after FROM, or of all, up to TO. `update` stops after TARGET.
+`script` prints the SQL that leads from the migration FROM to TO, or of all. `update` goes forward or back to TARGET.
+`0` is before the first migration.
 
 `scaffold` writes the entities for the tables of a database, whose URL is `postgres://...`, `mysql://...` or the path of an
 SQLite file, and prints them without --output.

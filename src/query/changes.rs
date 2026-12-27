@@ -8,6 +8,8 @@ pub(super) struct Wishes {
     /// `table.column` and the SQL of the value that existing rows get.
     pub(super) defaults: Vec<(String, String)>,
     pub(super) allow_data_loss: bool,
+    /// Whether this is the way back of a migration, whose rows get a value wherever one is needed.
+    pub(super) is_way_back: bool,
 }
 
 /// Why no migration is generated.
@@ -66,6 +68,8 @@ pub(super) struct Plan {
     pub(super) problems: Vec<Problem>,
     /// The statements, each with its semicolon and perhaps a comment before it.
     pub(super) script: Vec<String>,
+    /// The renames that take the ones here back, as `Wishes` have them.
+    pub(super) renamed: Vec<(String, String)>,
     /// The comments that tell what changes, for a database on a server.
     pub(super) notes: String,
 }
@@ -81,4 +85,20 @@ pub(super) fn is_constant(sql: &str) -> bool {
     let quoted = sql.strip_prefix(['x', 'X']).unwrap_or(sql);
     let is_text = quoted.len() > 1 && quoted.starts_with('\'') && quoted.ends_with('\'') && !quoted[1..quoted.len() - 1].replace("''", "").contains('\'');
     is_text || sql.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+impl Wishes {
+    /// What takes the renames back, and everything else that a migration does.
+    pub(super) fn way_back(renamed: &[(String, String)]) -> Self {
+        Wishes { renames: renamed.to_vec(), defaults: Vec::new(), allow_data_loss: true, is_way_back: true }
+    }
+}
+
+/// What a new migration does.
+pub(super) struct Written {
+    /// The changes in words.
+    pub(super) changes: Vec<String>,
+    pub(super) script: String,
+    /// The script that takes the changes back, or why there is none.
+    pub(super) down: Result<String, String>,
 }
