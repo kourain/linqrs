@@ -43,7 +43,13 @@ fn read(folder: &Path) -> Vec<Migration> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()).collect();
     files.sort();
     let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-    files.iter().map(|file| Migration::new(leak(file.file_stem().unwrap().to_str().unwrap().to_owned()), leak(std::fs::read_to_string(file).unwrap()))).collect()
+    let text = |file: &Path| leak(std::fs::read_to_string(file).unwrap());
+    let migration = |file: &PathBuf| {
+        let (id, down) = (file.file_stem().unwrap().to_str().unwrap().to_owned(), file.with_extension("down.sql"));
+        let migration = Migration::new(leak(id), text(file));
+        if down.is_file() { migration.with_down(text(&down)) } else { migration }
+    };
+    files.iter().filter(|file| !file.to_str().unwrap().ends_with(".down.sql")).map(migration).collect()
 }
 
 fn empty() -> Shared {
@@ -173,6 +179,20 @@ fn add_all<C: DbContext>(folder: &Folder) {
     }
 }
 
+/// The columns, keys, indexes and checks of all tables, without the defaults, of which one may stay.
+fn schema_of(source: &Shared) -> Vec<String> {
+    let connection = source.lock();
+    let mut found = Vec::new();
+    for table in names(&connection, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%' AND name <> '__linqrs_migrations' ORDER BY name") {
+        let list = |sql: &str| names(&connection, &sql.replace('?', &format!("'{table}'"))).into_iter().map(|line| format!("{table} {line}")).collect::<Vec<_>>();
+        found.extend(list("SELECT concat_ws(' ', name, type, \"notnull\", pk, hidden) FROM pragma_table_xinfo(?) ORDER BY name"));
+        found.extend(list("SELECT concat_ws(' ', \"from\", \"table\", \"to\", on_delete) FROM pragma_foreign_key_list(?) ORDER BY 1"));
+        found.extend(list("SELECT concat_ws(' ', name, \"unique\", (SELECT group_concat(name || desc) FROM pragma_index_xinfo(l.name) WHERE key)) FROM pragma_index_list(?) l ORDER BY 1"));
+        found.extend(list("SELECT (instr(lower(sql), 'autoincrement') > 0) || ' ' || (length(sql) - length(replace(sql, 'CHECK', ''))) FROM sqlite_master WHERE type = 'table' AND name = ?"));
+    }
+    found
+}
+
 /// Goes from the model `A` to `B` in a database with rows.
 fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(create: fn(Shared) -> A, name: &str) {
     let folder = Folder::new();
@@ -206,6 +226,7 @@ fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(create: 
         TABLES.iter().map(|table| (table.to_string(), names(connection, &format!("SELECT name FROM pragma_table_info('{table}') ORDER BY name")))).collect()
     };
     let before = common(&source.lock());
+    let start = schema_of(&source);
 
     add_all::<B>(&folder);
     assert!(!B::has_pending_model_changes(&folder.migrations()).unwrap(), "{name}");
@@ -228,7 +249,30 @@ fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(create: 
     assert!(rows(&connection, "PRAGMA foreign_key_check").is_empty(), "{name}");
     assert_eq!(rows(&connection, "PRAGMA foreign_keys"), [[rusqlite::types::Value::Integer(1)]]);
     assert_eq!(rows(&connection, "SELECT name FROM sqlite_master WHERE name LIKE 'linqrs_new%'").len(), 0);
+    drop(connection);
+
+    // The way back, and forward again.
+    let all = folder.migrations();
+    let first = all[0].id();
+    let clear = || TABLES.iter().rev().for_each(|table| drop(source.lock().execute(&format!("DELETE FROM {table}"), [])));
+    let mut back = context.migrate_to(&all, first);
+    if let Err(error) = &back {
+        // A required foreign key that comes back finds no row to refer to.
+        assert!(error.to_string().to_lowercase().contains("refer"), "{name}: {error}\n{}", all[1].down().unwrap());
+        clear();
+        back = context.migrate_to(&all, first);
+    } else {
+        assert_eq!(content(&shared), expected, "{name}\n{}", all[1].down().unwrap());
+    }
+    assert_eq!(back.unwrap_or_else(|error| panic!("{name}: {error}\n{}", all[1].down().unwrap())), [all[1].id()], "{name}");
+    assert_eq!(schema_of(&source), start, "{name}\n{}", all[1].down().unwrap());
+    clear();
+    assert_eq!(context.migrate_to(&all, all[1].id()).unwrap(), [all[1].id()], "{name}");
+    assert!(!B::has_pending_model_changes(&all).unwrap());
+    assert_eq!(context.migrate_to(&all, "0").unwrap(), [all[1].id(), first], "{name}");
+    assert!(schema_of(&source).is_empty(), "{name}");
 }
+
 
 /// From every version to every other one, with the rows of the columns that both have.
 #[test]
@@ -575,4 +619,150 @@ fn a_table_that_refers_to_itself_is_rebuilt() {
     assert_eq!(names(&connection, "SELECT \"table\" FROM pragma_foreign_key_list('nodes')"), ["nodes"]);
     connection.execute_batch("DELETE FROM nodes WHERE id = 1").unwrap();
     assert!(names(&connection, "SELECT name FROM nodes").is_empty(), "the key still cascades");
+}
+
+/// The script does what the migrations do, also with a table that is created anew.
+#[test]
+fn a_script_applies_and_records_the_migrations() {
+    let folder = Folder::new();
+    add_all::<first::Db>(&folder);
+    add_all::<third::Db>(&folder);
+    let all = folder.migrations();
+    assert!(all[1].sql().starts_with("PRAGMA foreign_keys = OFF;"));
+    let (source, other) = (empty(), empty());
+    source.migrate(&all[..1]).unwrap();
+    let rows = "INSERT INTO blogs (title) VALUES ('one'); INSERT INTO posts (body, blog_id) VALUES ('x', 1); INSERT INTO authors (name) VALUES ('Ann')";
+    source.lock().execute_batch(rows).unwrap();
+    source.lock().execute_batch(&third::Db::migrations_script(&all, Some(all[0].id()), None).unwrap()).unwrap();
+    assert_eq!(source.applied_migrations().unwrap(), [all[0].id(), all[1].id()]);
+    assert_eq!(names(&source.lock(), "SELECT body FROM posts"), ["x"]);
+    other.lock().execute_batch(&third::Db::migrations_script(&all, None, None).unwrap()).unwrap();
+    assert!(other.migrate(&all).unwrap().is_empty());
+    let schema = |shared: &Shared| names(&shared.lock(), "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name <> '__linqrs_migrations' ORDER BY name");
+    assert_eq!(schema(&source), schema(&other));
+}
+
+mod views {
+    use super::*;
+    use linqrs::query;
+
+    #[derive(Entity, Debug, Clone, PartialEq)]
+    #[entity(table = "writers")]
+    struct Writer {
+        id: i64,
+        name: String,
+    }
+
+    #[derive(Entity, Debug, Clone, PartialEq)]
+    #[entity(table = "books")]
+    struct Book {
+        id: i64,
+        #[entity(foreign_key = Writer)]
+        writer_id: i64,
+        pages: i32,
+    }
+
+    /// A view without a key, whose rows lead to a table.
+    #[derive(Entity, Debug, Clone, PartialEq)]
+    #[entity(view = "writer_pages")]
+    struct WriterPages {
+        #[entity(foreign_key = Writer)]
+        writer_id: i64,
+        #[entity(auto_include)]
+        writer: Writer,
+        pages: i64,
+    }
+
+    #[derive(DbContext)]
+    struct Library {
+        writer: Table<Writer, Shared>,
+        book: Table<Book, Shared>,
+        pages: Table<WriterPages, Shared>,
+    }
+
+    #[test]
+    fn a_view_is_read_and_not_created() {
+        let folder = Folder::new();
+        Library::add_migration(&folder.0, "create").unwrap();
+        assert!(!folder.last().contains("writer_pages"));
+        folder.write("30000101000000_view", "CREATE VIEW writer_pages AS SELECT writer_id, SUM(pages) AS pages FROM books GROUP BY writer_id;");
+        assert!(!Library::has_pending_model_changes(&folder.migrations()).unwrap());
+        let db = Library::new(empty());
+        db.migrate(&folder.migrations()).unwrap();
+        let writer = db.writer.add(&Writer { id: 0, name: "Ann".into() }).temporary_key();
+        for pages in [100, 50] {
+            db.book.add(&Book { id: 0, writer_id: writer, pages });
+        }
+        db.save_changes().unwrap();
+        let read = query!(db.pages.where_(|p| p.pages > 100 && p.writer.name == "Ann").include(|p| p.writer)).to_list().unwrap();
+        assert_eq!(read, [WriterPages { writer_id: 1, writer: Writer { id: 1, name: "Ann".into() }, pages: 150 }]);
+        let created = Library::new(empty());
+        created.ensure_created().unwrap();
+        assert_eq!(names(&created.source().lock(), "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite%' ORDER BY name"), ["IX_books_writer_id", "books", "writers"]);
+    }
+}
+
+model! {
+    plain { country: Country, city: City, }
+    #[entity(table = "alternate_countries")]
+    pub struct Country { id: i64, code: String, part: i32 }
+    #[entity(table = "alternate_cities")]
+    pub struct City { id: i64, country_code: String, part: i32 }
+}
+
+model! {
+    by_code { country: Country, city: City, }
+    #[entity(table = "alternate_countries")]
+    pub struct Country { id: i64, #[entity(unique)] code: String, part: i32 }
+    #[entity(table = "alternate_cities")]
+    pub struct City { id: i64, #[entity(foreign_key = Country, principal_key = code)] country_code: String, part: i32 }
+}
+
+// The foreign key stays, and the unique index is another one.
+model! {
+    renewed { country: Country, city: City, }
+    #[entity(table = "alternate_countries", unique(descending(code), name = "by_code"))]
+    pub struct Country { id: i64, code: String, part: i32 }
+    #[entity(table = "alternate_cities")]
+    pub struct City { id: i64, #[entity(foreign_key = Country, principal_key = code)] country_code: String, part: i32 }
+}
+
+model! {
+    by_both { country: Country, city: City, }
+    #[entity(table = "alternate_countries", unique(code, part))]
+    pub struct Country { id: i64, code: String, part: i32 }
+    #[entity(table = "alternate_cities", foreign_key(country_code, part, references = Country, principal_key(code, part), on_delete = Restrict))]
+    pub struct City { id: i64, country_code: String, part: i32 }
+}
+
+/// Foreign keys to unique columns come after their unique index, and go before it, with the rows in the tables.
+#[test]
+fn foreign_keys_to_unique_columns_are_migrated() {
+    let conn = empty();
+    let folder = Folder::new();
+    let context = plain::Db::new(conn.clone());
+    plain::Db::add_migration(&folder.0, "create").unwrap();
+    context.migrate(&folder.migrations()).unwrap();
+    conn.execute_sql(linqrs::query::RawSql::trusted("INSERT INTO alternate_countries (code, part) VALUES ('vn', 1), ('fr', 2)")).unwrap();
+    conn.execute_sql(linqrs::query::RawSql::trusted("INSERT INTO alternate_cities (country_code, part) VALUES ('vn', 1), ('fr', 2)")).unwrap();
+    let wrong = "INSERT INTO alternate_cities (country_code, part) VALUES ('??', 1)";
+    let steps: [fn(&Path); 5] = [
+        |folder| drop(by_code::Db::add_migration(folder, "a").unwrap()),
+        |folder| drop(renewed::Db::add_migration(folder, "b").unwrap()),
+        |folder| drop(by_both::Db::add_migration(folder, "c").unwrap()),
+        |folder| drop(by_code::Db::add_migration(folder, "d").unwrap()),
+        |folder| drop(plain::Db::add_migration(folder, "e").unwrap()),
+    ];
+    for (position, step) in steps.iter().enumerate() {
+        step(&folder.0);
+        let all = folder.migrations();
+        context.migrate(&all).unwrap_or_else(|error| panic!("{error}: {}", folder.last()));
+        assert_eq!(conn.execute_sql(linqrs::query::RawSql::trusted(wrong)).is_err(), position < 4, "{}", folder.last());
+        // Back, and there again.
+        if position < 4 {
+            context.migrate_to(&all, all[position].id()).unwrap_or_else(|error| panic!("{error}: {:?}", all[position + 1].id()));
+            context.migrate(&all).unwrap();
+        }
+    }
+    assert!(!plain::Db::has_pending_model_changes(&folder.migrations()).unwrap());
 }

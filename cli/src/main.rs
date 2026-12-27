@@ -17,7 +17,15 @@ Usage:
   cargo linqrs migrations remove [--force]
   cargo linqrs migrations list
   cargo linqrs migrations has-pending-model-changes
-  cargo linqrs database update
+  cargo linqrs migrations script [<FROM> [<TO>]]
+  cargo linqrs database update [<TARGET>]
+  cargo linqrs dbcontext scaffold <URL> [--context <NAME>] [--table <NAME>]... [--output <FILE>]
+
+`script` prints the SQL that leads from the migration FROM to TO, or of all. `update` goes forward or back to TARGET.
+`0` is before the first migration.
+
+`scaffold` writes the entities for the tables of a database, whose URL is `postgres://...`, `mysql://...` or the path of an
+SQLite file, and prints them without --output.
 
 Options of `migrations add`:
   --rename blogs=sites           Renames a table, or a column: --rename blogs.title=name
@@ -31,6 +39,87 @@ Options of every command:
                                  Which program to build, as in `cargo run`
 
 The program answers with `AppDb::cargo_linqrs(\"migrations\", open)` as the first line of its `main`.";
+
+/// The arguments of `dbcontext scaffold`.
+#[derive(Debug, PartialEq)]
+struct Scaffold {
+    url: String,
+    context: String,
+    tables: Vec<String>,
+    output: Option<PathBuf>,
+}
+
+impl Scaffold {
+    /// The arguments after `dbcontext scaffold`, or `None` for another command.
+    fn parse(arguments: &[String]) -> Option<Result<Self, String>> {
+        let ["dbcontext", "scaffold"] = arguments.get(..2)?.iter().map(String::as_str).collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        Some(Self::parse_options(&arguments[2..]))
+    }
+
+    fn parse_options(arguments: &[String]) -> Result<Self, String> {
+        let (mut url, mut context, mut tables, mut output) = (None, "AppDb".to_owned(), Vec::new(), None);
+        let mut arguments = arguments.iter();
+        while let Some(argument) = arguments.next() {
+            let (option, mut inline) = match argument.split_once('=') {
+                Some((option, value)) if option.starts_with("--") => (option, Some(value.to_owned())),
+                _ => (argument.as_str(), None),
+            };
+            let mut value = || inline.take().or_else(|| arguments.next().cloned()).ok_or(format!("{option} needs a value"));
+            match option {
+                "--context" => context = value()?,
+                "--table" | "-t" => tables.push(value()?),
+                "--output" | "-o" => output = Some(PathBuf::from(value()?)),
+                other if other.starts_with('-') => return Err(format!("unknown option {other}")),
+                _ if url.is_some() => return Err(format!("`{argument}` is one argument too many: a table is given with --table")),
+                _ => url = Some(argument.clone()),
+            }
+        }
+        let url = url.ok_or("a scaffold needs the URL of a database, as in `cargo linqrs dbcontext scaffold postgres://localhost/shop`")?;
+        Ok(Scaffold { url, context, tables, output })
+    }
+
+    /// Reads the database and returns the program.
+    #[cfg(feature = "scaffold")]
+    fn program(&self) -> Result<String, String> {
+        use linqrs::query::{BlockingConnection, SharedConnection};
+
+        let tables: Vec<&str> = self.tables.iter().map(String::as_str).collect();
+        let program = if self.url.starts_with("postgres://") || self.url.starts_with("postgresql://") {
+            BlockingConnection::open_postgres(&self.url).and_then(|conn| conn.scaffold(&self.context, &tables))
+        } else if self.url.starts_with("mysql://") {
+            BlockingConnection::open_mysql(&self.url).and_then(|conn| conn.scaffold(&self.context, &tables))
+        } else {
+            let path = self.url.strip_prefix("sqlite:").unwrap_or(&self.url).trim_start_matches("//");
+            if !Path::new(path).is_file() {
+                return Err(format!("there is no database `{path}`: another one than SQLite begins with `postgres://` or `mysql://`"));
+            }
+            SharedConnection::open(path).and_then(|conn| conn.scaffold(&self.context, &tables))
+        };
+        program.map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(feature = "scaffold"))]
+    fn program(&self) -> Result<String, String> {
+        Err("this `cargo linqrs` was installed without the feature `scaffold`".to_owned())
+    }
+
+    fn run(&self) -> Result<u8, String> {
+        if let Some(path) = self.output.as_ref().filter(|path| path.exists()) {
+            return Err(format!("`{}` is there already, and is not overwritten", path.display()));
+        }
+        let program = self.program()?;
+        match &self.output {
+            Some(path) => {
+                std::fs::write(path, program).map_err(|error| format!("cannot write `{}`: {error}", path.display()))?;
+                println!("Created {}", path.display());
+            }
+            None => print!("{program}"),
+        }
+        Ok(0)
+    }
+}
 
 /// How long the program may take until it answers.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -87,7 +176,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
         ["migrations", "add", _] => &["--rename", "--default", "--allow-data-loss"],
         ["migrations", "add"] => return Err("a migration needs a name, as in `cargo linqrs migrations add add_stars`".to_owned()),
         ["migrations", "remove"] => &["--force"],
-        ["migrations", "list" | "has-pending-model-changes"] | ["database", "update"] => &[],
+        ["migrations", "list" | "has-pending-model-changes"] | ["migrations", "script"] | ["migrations", "script", _] | ["migrations", "script", _, _] | ["database", "update"] | ["database", "update", _] => &[],
         other => return Err(format!("unknown command `{}`: see `cargo linqrs --help`", other.join(" "))),
     };
     match options.iter().find(|option| !allowed.contains(option)) {
@@ -203,7 +292,10 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let result = parse(arguments).and_then(|options| ask(&build(&options.cargo)?, &options));
+    let result = match Scaffold::parse(&arguments) {
+        Some(scaffold) => scaffold.and_then(|scaffold| scaffold.run()),
+        None => parse(arguments).and_then(|options| ask(&build(&options.cargo)?, &options)),
+    };
     match result {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
@@ -228,6 +320,20 @@ mod tests {
         assert_eq!(options.cargo, ["--release", "-p", "shop"]);
         assert_eq!(options.context.as_deref(), Some("AppDb"));
         assert_eq!(run("database update").unwrap().command, ["database", "update"]);
+        assert_eq!(run("migrations script 0 add_stars --release").unwrap().command, ["migrations", "script", "0", "add_stars"]);
+    }
+
+    #[test]
+    fn a_scaffold_has_its_own_options() {
+        let scaffold = |line: &str| Scaffold::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let expected = Scaffold { url: "app.db".into(), context: "Shop".into(), tables: vec!["a".into(), "b".into()], output: Some("src/model.rs".into()) };
+        assert_eq!(scaffold("dbcontext scaffold --table a app.db --context=Shop -t b --output src/model.rs"), Some(Ok(expected)));
+        assert!(scaffold("migrations add x").is_none());
+        for (line, message) in [("dbcontext scaffold", "needs the URL"), ("dbcontext scaffold a b", "too many"), ("dbcontext scaffold a --force", "unknown option"), ("dbcontext scaffold a --table", "needs a value")] {
+            assert!(scaffold(line).unwrap().unwrap_err().contains(message), "{line}");
+        }
+        let missing = scaffold("dbcontext scaffold nothing-here.db").unwrap().unwrap().run().unwrap_err();
+        assert!(missing.contains(if cfg!(feature = "scaffold") { "no database" } else { "without the feature" }), "{missing}");
     }
 
     #[test]

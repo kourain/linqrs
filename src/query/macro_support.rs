@@ -10,8 +10,10 @@ pub use super::entity::first_temporary_key;
 pub use super::many_to_many::{ManyToMany, links, links_mut};
 #[cfg(feature = "dbctx")]
 pub use super::many_to_many::table_between;
-pub use super::owned::{Columns, Is, IsSome, Own, OwnedColumns, OwnedField, Part, Reach, bytes, check_names, count, names, size, types, unknown_variant, variant_column, variant_row, zeros};
-pub use super::navigation::{ManyRelated, Memory, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
+pub use super::owned::{Columns, Is, IsSome, Own, OwnedColumns, OwnedField, Part, Reach, bytes, check_names, count, names, size, stores, types, unknown_variant, variant_column, variant_row, zeros};
+pub use super::navigation::{FoundRows, ManyRelated, Memory, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
+#[cfg(feature = "json")]
+pub use super::json::{Elements, JsonColumn, JsonPart, JsonPlace, variant_of_name};
 #[cfg(feature = "dbctx")]
 pub use super::filters::{ContextFilters, TableFilters};
 #[cfg(feature = "dbctx")]
@@ -54,6 +56,25 @@ impl_refers_to!(F0 K0, F1 K1, F2 K2, F3 K3);
 /// Compiles when fields of type `F` can hold a key of type `K`, as `#[derive(Entity)]` checks each
 /// foreign key.
 pub const fn assert_refers_to<F: RefersTo<K>, K>() {}
+
+/// Compiles when a field of type `F` can hold the value of the field `_field` of the other entity.
+pub fn refers_to_field<F: RefersTo<K>, K>(_field: &K) {}
+
+/// The positions of the columns of `E` whose fields have these names.
+pub const fn positions<E: super::EntityValues, const COUNT: usize>(names: [&str; COUNT]) -> [usize; COUNT] {
+    let mut positions = [0; COUNT];
+    let mut index = 0;
+    while index < COUNT {
+        let mut position = 0;
+        while position < E::FIELDS.len() && !super::navigation::is_same(E::FIELDS[position], names[index]) {
+            position += 1;
+        }
+        assert!(position < E::FIELDS.len(), "`principal_key` names a field that the other entity does not have as a column");
+        positions[index] = position;
+        index += 1;
+    }
+    positions
+}
 
 /// Sets the field of a foreign key to `key`, when it fits the type of the field.
 pub fn set_foreign_key<T: FromRow>(field: &mut T, key: Value) {
@@ -108,16 +129,17 @@ pub fn read_made<T: FromRow + SqlValue<T>>(value: Value) -> Result<Value, super:
     T::from_row(&mut RowReader::new(vec![value])).map(|value| value.to_value())
 }
 
-/// The SQL of `value` as a default.
-pub fn default_literal(value: &Value) -> String {
-    match value {
-        Value::Null => "NULL".to_owned(),
-        Value::Bool(flag) => i32::from(*flag).to_string(),
-        Value::Int(number) => number.to_string(),
-        Value::Float(number) => format!("{number:?}"),
-        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
-        Value::Blob(bytes) => format!("X'{}'", bytes.iter().map(|byte| format!("{byte:02X}")).collect::<String>()),
+/// What the column of an enum holds that is stored as its number, one of `numbers`: an `int`, as in Entity Framework,
+/// unless one is too large for it.
+pub const fn enum_store(numbers: &[i128]) -> super::StoreType {
+    let mut index = 0;
+    while index < numbers.len() {
+        if numbers[index] < i32::MIN as i128 || numbers[index] > i32::MAX as i128 {
+            return super::StoreType::Int64;
+        }
+        index += 1;
     }
+    super::StoreType::Int32
 }
 
 /// Panics for the number of an enum's variant that an integer column cannot hold. In a constant,
@@ -293,6 +315,12 @@ pub fn navigate<N: Reach, R: Through>(place: &N, take: impl FnOnce(&N::Columns) 
     place.reach(take)
 }
 
+/// `p.tags[0]`, an element of a list in a document.
+#[cfg(feature = "json")]
+pub fn element<L: Elements>(list: &L, index: usize) -> JsonColumn<L::Element> {
+    list.element(index)
+}
+
 /// The same for the column that `set` changes, which is one of the entity itself.
 pub fn own<N: Own, R>(place: &N, take: impl FnOnce(&N::Columns) -> R) -> R {
     place.own(take)
@@ -309,13 +337,13 @@ pub fn is_some_of<V: ?Sized>(place: &impl IsSome<V>, value: &V) -> Expr<bool> {
 }
 
 /// How to find the entities of a navigation such as `b.posts`.
-pub fn related<N: ManyRelated>(navigation: &N) -> RelatedKeys<N::Entity> {
+pub fn related<N: ManyRelated>(navigation: &N) -> N::Rows {
     navigation.rows()
 }
 
 /// The query of these entities, `depth` closures inside of the one whose parameter has them.
-pub fn related_rows<T: Entity>(keys: RelatedKeys<T>, depth: usize) -> Queryable<T> {
-    keys.into_query(depth)
+pub fn related_rows<K: FoundRows>(rows: K, depth: usize) -> Queryable<K::Row> {
+    rows.into_query(depth)
 }
 
 pub fn null<T>() -> Expr<Option<T>> {
@@ -501,7 +529,8 @@ pub fn ends_with(target: Expr<String>, pattern: Expr<String>) -> Expr<bool> {
 
 /// What `contains` and `is_empty` ask of a text or of a set of flags.
 #[diagnostic::on_unimplemented(
-    message = "`contains` and `is_empty` ask about a text or a set of flags, not about `{Self}`",
+    message = "`contains` and `is_empty` ask about a text, a set of flags or a list in a JSON document, not about `{Self}`",
+    note = "a list in a column is a `Json<Vec<T>>`, with the feature `json`",
     note = "a set of flags is `BitFlags` of the crate `enumflags2`, with the feature `enumflags2`"
 )]
 pub trait Contains: Sized {
@@ -596,8 +625,20 @@ pub fn to_uppercase(operand: Expr<String>) -> Expr<String> {
     call(Function::Upper, vec![operand.into_node()])
 }
 
-pub fn len(operand: Expr<String>) -> Expr<usize> {
-    call(Function::Length, vec![operand.into_node()])
+/// What has a length: a text, and a list in a JSON document.
+#[diagnostic::on_unimplemented(message = "a query cannot ask for the length of `{Self}`", note = "a text and a `Json<Vec<T>>` have one")]
+pub trait Length {
+    fn length(operand: Node) -> Node;
+}
+
+impl Length for String {
+    fn length(operand: Node) -> Node {
+        Node::Function(Function::Length, vec![operand])
+    }
+}
+
+pub fn len<T: Length>(operand: Expr<T>) -> Expr<usize> {
+    Expr::new(T::length(operand.into_node()))
 }
 
 pub fn trim(operand: Expr<String>) -> Expr<String> {
@@ -636,6 +677,63 @@ pub fn sqrt<T: Arithmetic>(operand: Expr<T>) -> Expr<T> {
     call(Function::Sqrt, vec![operand.into_node()])
 }
 
+/// What `exp`, `ln` and the trigonometric functions take.
+#[diagnostic::on_unimplemented(message = "this function is one of an `f64`, not of `{Self}`", note = "convert the number first, as in `(u.age as f64).ln()`")]
+pub trait Floating {}
+
+impl Floating for f64 {}
+impl Floating for Option<f64> {}
+
+/// What `signum` takes: the numbers whose sign is 0 for a 0, as in SQL. That of an `f64` is 1 or -1 in Rust.
+#[diagnostic::on_unimplemented(message = "a query has no `signum` for `{Self}`", note = "it is for integers with a sign and for decimals: compare an `f64` with 0")]
+pub trait Signed {}
+
+macro_rules! impl_signed {
+    ($($ty:ty),+) => { $(impl Signed for $ty {} impl Signed for Option<$ty> {})+ };
+}
+
+impl_signed!(i8, i16, i32, i64);
+#[cfg(feature = "rust_decimal")]
+impl_signed!(rust_decimal::Decimal);
+
+/// What `min` and `max` compare: a missing value would be the smallest one in Rust, and make the result missing in SQL.
+#[diagnostic::on_unimplemented(message = "a query has no `min` and `max` of two `{Self}`", note = "they are for numbers, dates and times that are no `Option`")]
+pub trait Ranked {}
+
+impl<T: Number> Ranked for T {}
+
+macro_rules! functions {
+    ($($name:ident($($more:ident),*) of $bound:ident = $function:ident;)+) => {
+        $(
+            pub fn $name<T: $bound>(operand: Expr<T> $(, $more: Expr<T>)*) -> Expr<T> {
+                call(Function::$function, vec![operand.into_node() $(, $more.into_node())*])
+            }
+        )+
+    };
+}
+
+functions! {
+    trunc() of Arithmetic = Truncate;
+    signum() of Signed = Sign;
+    exp() of Floating = Exp;
+    ln() of Floating = Ln;
+    log10() of Floating = Log10;
+    sin() of Floating = Sin;
+    cos() of Floating = Cos;
+    tan() of Floating = Tan;
+    asin() of Floating = Asin;
+    acos() of Floating = Acos;
+    atan() of Floating = Atan;
+    atan2(other) of Floating = Atan2;
+    least(other) of Ranked = Least;
+    greatest(other) of Ranked = Greatest;
+}
+
+/// `text.find(part)`, counted in characters.
+pub fn find(operand: Expr<String>, part: Expr<String>) -> Expr<Option<usize>> {
+    call(Function::Find, vec![operand.into_node(), part.into_node()])
+}
+
 pub fn powi<T: Arithmetic>(base: Expr<T>, exponent: Expr<i32>) -> Expr<T> {
     call(Function::Power, vec![base.into_node(), exponent.into_node()])
 }
@@ -652,9 +750,9 @@ pub use dates::*;
 mod dates {
     use time::{Date, Duration, Month, OffsetDateTime, PlainDateTime, Time, UtcDateTime, Weekday};
 
-    use super::{AsNumber, MinusWith, Plus, PlusWith, call};
+    use super::{AsNumber, MinusWith, Plus, PlusWith, Ranked, call};
     use crate::query::expr::{DateMath, DatePart, DurationUnit, Function, Node};
-    use crate::query::{Expr, NumberType};
+    use crate::query::{Expr, FromValue, NumberType, StoreType};
 
     /// Types with a date, whose year, month and days a query can take.
     #[diagnostic::on_unimplemented(
@@ -662,7 +760,7 @@ mod dates {
         note = "`year`, `month`, `day`, `ordinal` and `weekday` are of a `Date`, `PlainDateTime`, `UtcDateTime` or `OffsetDateTime` of the crate `time`",
         note = "take a part of an `Option` after `unwrap`, as in `p.sent_at.unwrap().year()`, which is `NULL` without a value"
     )]
-    pub trait HasDate {}
+    pub trait HasDate: FromValue {}
 
     /// Types with a time, whose hour and smaller parts a query can take.
     #[diagnostic::on_unimplemented(
@@ -684,6 +782,7 @@ mod dates {
         ($has:ident: $($ty:ty),+) => { $(impl $has for $ty {})+ };
     }
 
+    impl_parts!(Ranked: Date, Time, PlainDateTime, UtcDateTime, OffsetDateTime, Duration);
     impl_parts!(HasDate: Date, PlainDateTime, UtcDateTime, OffsetDateTime);
     impl_parts!(HasTime: Time, PlainDateTime, UtcDateTime, OffsetDateTime);
     impl_parts!(HasBoth: PlainDateTime, UtcDateTime, OffsetDateTime);
@@ -714,8 +813,8 @@ mod dates {
         time(HasBoth) -> Time = Time;
     }
 
-    fn math(math: DateMath, left: Node, right: Node) -> Node {
-        Node::Function(Function::DateMath(math), vec![left, right])
+    fn math<T: FromValue>(math: DateMath, left: Node, right: Node) -> Node {
+        Node::Function(Function::DateMath(math, T::STORE), vec![left, right])
     }
 
     macro_rules! impl_math {
@@ -725,7 +824,7 @@ mod dates {
                     type Output = $ty;
 
                     fn plus(left: Node, right: Node) -> Node {
-                        math(DateMath::After, left, right)
+                        math::<$ty>(DateMath::After, left, right)
                     }
                 }
 
@@ -733,7 +832,7 @@ mod dates {
                     type Output = $ty;
 
                     fn minus(left: Node, right: Node) -> Node {
-                        math(DateMath::Before, left, right)
+                        math::<$ty>(DateMath::Before, left, right)
                     }
                 }
 
@@ -741,7 +840,7 @@ mod dates {
                     type Output = Duration;
 
                     fn minus(left: Node, right: Node) -> Node {
-                        math(DateMath::Between, left, right)
+                        math::<$ty>(DateMath::Between, left, right)
                     }
                 }
             )+
@@ -752,7 +851,7 @@ mod dates {
 
     impl Plus for Duration {
         fn plus(left: Node, right: Node) -> Node {
-            math(DateMath::AddDurations, left, right)
+            math::<Duration>(DateMath::AddDurations, left, right)
         }
     }
 
@@ -760,7 +859,7 @@ mod dates {
         type Output = Duration;
 
         fn minus(left: Node, right: Node) -> Node {
-            math(DateMath::SubtractDurations, left, right)
+            math::<Duration>(DateMath::SubtractDurations, left, right)
         }
     }
 
@@ -779,11 +878,11 @@ mod dates {
             $(
                 /// `Duration` of a number of units that a column has.
                 pub fn $of<T: Integer>(number: Expr<T>) -> Expr<Duration> {
-                    call(Function::DateMath(DateMath::Of(DurationUnit::$unit)), vec![number.into_node()])
+                    call(Function::DateMath(DateMath::Of(DurationUnit::$unit), StoreType::Duration), vec![number.into_node()])
                 }
 
                 pub fn $whole(operand: Expr<Duration>) -> Expr<i64> {
-                    call(Function::DateMath(DateMath::Whole(DurationUnit::$unit)), vec![operand.into_node()])
+                    call(Function::DateMath(DateMath::Whole(DurationUnit::$unit), StoreType::Duration), vec![operand.into_node()])
                 }
             )+
         };
@@ -798,15 +897,15 @@ mod dates {
     }
 
     pub fn duration_milliseconds<T: Integer>(number: Expr<T>) -> Expr<Duration> {
-        call(Function::DateMath(DateMath::Of(DurationUnit::Millisecond)), vec![number.into_node()])
+        call(Function::DateMath(DateMath::Of(DurationUnit::Millisecond), StoreType::Duration), vec![number.into_node()])
     }
 
     pub fn duration_microseconds<T: Integer>(number: Expr<T>) -> Expr<Duration> {
-        call(Function::DateMath(DateMath::Of(DurationUnit::Microsecond)), vec![number.into_node()])
+        call(Function::DateMath(DateMath::Of(DurationUnit::Microsecond), StoreType::Duration), vec![number.into_node()])
     }
 
     pub fn as_seconds_f64(operand: Expr<Duration>) -> Expr<f64> {
-        call(Function::DateMath(DateMath::Seconds), vec![operand.into_node()])
+        call(Function::DateMath(DateMath::Seconds, StoreType::Duration), vec![operand.into_node()])
     }
 
     /// `p.created_at.month() as i32`.

@@ -723,7 +723,7 @@ fn parts_in_the_sql_of_each_database() {
     assert_eq!(query.to_sql(&Sqlite).params, [Value::Int(2024), Value::Int(3)]);
     assert_eq!(
         query.to_sql(&Postgres).sql,
-        r#"SELECT CAST(EXTRACT(DOW FROM "at") AS INTEGER), CAST(EXTRACT(DAY FROM "local") AS INTEGER), (CAST(EXTRACT(MICROSECONDS FROM "at") AS INTEGER) % 1000000 / 1000), CAST("local" AS DATE), CAST("at" AS TIME) FROM "events" WHERE CAST(EXTRACT(YEAR FROM "at") AS INTEGER) = $1 AND (CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) <> $2 OR CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) IS NULL)"#
+        r#"SELECT CAST(EXTRACT(DOW FROM "at") AS INTEGER), CAST(EXTRACT(DAY FROM "local" AT TIME ZONE 'UTC') AS INTEGER), (CAST(EXTRACT(MICROSECONDS FROM "at") AS INTEGER) % 1000000 / 1000), CAST("local" AT TIME ZONE 'UTC' AS DATE), CAST("at" AS TIME) FROM "events" WHERE CAST(EXTRACT(YEAR FROM "at") AS INTEGER) = $1 AND (CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) <> $2 OR CAST(EXTRACT(MONTH FROM "ended") AS INTEGER) IS NULL)"#
     );
     assert_eq!(
         query.to_sql(&MySql).sql,
@@ -917,7 +917,7 @@ async fn calculations_async() {
 }
 
 #[test]
-fn calculations_are_sql_for_sqlite_only() {
+fn calculations_in_the_sql_of_each_database() {
     let now = datetime!(2024-02-15 0:00);
     let query = query!(Task::query().where_(|t| t.started + Duration::days(7) > now && now - t.started > t.planned).select(|t| (Duration::hours(t.days), (t.planned + t.planned).whole_days())));
     let sql = query.to_sql(&Sqlite);
@@ -926,8 +926,18 @@ fn calculations_are_sql_for_sqlite_only() {
         r#"SELECT linqrs_duration(("days") * 36000000000), (linqrs_ticks(linqrs_duration(linqrs_ticks("planned") + linqrs_ticks("planned"))) / 864000000000) FROM "tasks" WHERE linqrs_date_add("started", ?) > ? AND linqrs_date_diff(?, "started") > "planned" COLLATE linqrs_duration"#
     );
     assert_eq!(sql.params[0], Value::Text("7.00:00:00".into()));
-    let message = std::panic::catch_unwind(|| query.to_sql(&Postgres)).unwrap_err();
-    assert!(message.downcast_ref::<String>().map(String::as_str).or(message.downcast_ref::<&str>().copied()).unwrap().contains("only translated to SQL for SQLite"));
+    assert_eq!(
+        query.to_sql(&Postgres).sql,
+        r#"SELECT (CAST("days" AS DOUBLE PRECISION) * INTERVAL '3600000000 microseconds'), CAST(TRUNC(EXTRACT(EPOCH FROM ("planned" + "planned")) * 1000000 / 86400000000) AS BIGINT) FROM "tasks" WHERE ("started" + CAST($1 AS INTERVAL)) > $2 AND (CAST($3 AS TIMESTAMP) - "started") > "planned""#
+    );
+    // A duration is a number of microseconds there, unless it is a column.
+    let sql = query.to_sql(&MySql);
+    assert_eq!(
+        sql.sql,
+        "SELECT ((`days`) * 3600000000), (((TIMESTAMPDIFF(MICROSECOND, '2000-01-01', TIMESTAMP('2000-01-01', `planned`)) + TIMESTAMPDIFF(MICROSECOND, '2000-01-01', TIMESTAMP('2000-01-01', `planned`)))) DIV 86400000000) FROM `tasks` \
+         WHERE DATE_ADD(`started`, INTERVAL ? MICROSECOND) > ? AND TIMESTAMPDIFF(MICROSECOND, `started`, CAST(? AS DATETIME(6))) > TIMESTAMPDIFF(MICROSECOND, '2000-01-01', TIMESTAMP('2000-01-01', `planned`))"
+    );
+    assert_eq!(sql.params[0], Value::Int(604_800_000_000));
 }
 
 /// The type of a literal comes from the column beside it, on either side.
@@ -960,7 +970,9 @@ fn offsets_are_read_in_every_form_and_written_in_one() {
         assert_eq!(read(written), Ok(moment), "{written}");
     }
     assert_eq!(read("2024-03-01 12:34:00-02:00").unwrap().offset(), offset!(-2), "the offset is kept, not only the moment");
-    for wrong in ["2024-03-01 12:34:00", "2024-03-01+02:00", "2024-03-01 12:34:00+2", "2024-02-30 12:34:00+02:00", "24-03-01 12:34:00+02:00"] {
+    // One without an offset is in UTC, as in Entity Framework 10.
+    assert_eq!(read("2024-03-01 10:34:00"), Ok(moment));
+    for wrong in ["2024-03-01", "2024-03-01+02:00", "2024-03-01 12:34:00+2", "2024-02-30 12:34:00+02:00", "24-03-01 12:34:00+02:00"] {
         assert_eq!(read(wrong), Err(Value::Text(wrong.into())));
     }
     // An offset of less than an hour has its sign too, and one with seconds, which .NET does not

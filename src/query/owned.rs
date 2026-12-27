@@ -40,6 +40,9 @@ pub trait Owned: Sized {
     #[doc(hidden)]
     const COLUMN_ZEROS: &'static [Option<&'static str>];
 
+    #[doc(hidden)]
+    const COLUMN_STORES: &'static [super::row::ColumnStore];
+
     /// The columns with their whole `names`. All can be `NULL` when it is in an `Option` or a variant.
     #[doc(hidden)]
     fn columns_at(names: &'static [&'static str], table: Option<u8>, nullable: bool) -> Self::Columns;
@@ -173,12 +176,13 @@ impl<T> fmt::Debug for OwnedColumns<T> {
 pub struct Part<C>(pub C);
 
 /// What a path in a query closure goes through before its last name: a navigation to one entity, as in
-/// `p.blog.name`, or an owned field, as in `o.address.city`.
+/// `p.blog.name`, an owned field, as in `o.address.city`, or a JSON document, as in `p.details.views`.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no columns for a query closure to use",
-    label = "this is no navigation to one entity, and no owned field",
-    note = "`p.blog.name` needs a field `blog` of type `Option<Blog>` or `Blog`; a `Vec<Post>` is a query of its rows, as in `b.posts.where_(|p| p.stars > 3).any()`"
+    label = "this is no navigation to one entity, no owned field, and no `Json<T>` of a `T` that derives `JsonType`",
+    note = "`p.blog.name` needs a field `blog` of type `Option<Blog>` or `Blog`; a `Vec<Post>` is a query of its rows, as in `b.posts.where_(|p| p.stars > 3).any()`",
+    note = "`p.details.views` needs a field `details` of type `Json<Details>`, and `#[derive(JsonType)]` on `Details`"
 )]
 pub trait Reach {
     type Columns;
@@ -249,7 +253,7 @@ impl<T: Owned> IntoExpr for OwnedColumns<Option<T>> {
 
     fn into_expr(self) -> Expr<Self::Type> {
         let name = self.names[const { marker::<T>() }];
-        Expr::new(Node::Column { table: self.table, name, kind: super::ValueKind::Plain, nullable: true })
+        Expr::new(Node::Column { table: self.table, name, kind: super::ValueKind::Plain, store: super::StoreType::Unknown, nullable: true })
     }
 }
 
@@ -306,6 +310,7 @@ pub struct Columns {
     pub names: &'static [&'static str],
     pub types: &'static [(&'static str, bool)],
     pub zeros: &'static [Option<&'static str>],
+    pub stores: &'static [super::row::ColumnStore],
     /// Whether all of them can be `NULL`.
     pub optional: bool,
 }
@@ -400,6 +405,21 @@ pub const fn types<const COUNT: usize>(lists: &[Columns]) -> [(&'static str, boo
         while index < lists[list].types.len() {
             let (sql_type, nullable) = lists[list].types[index];
             all[count] = (sql_type, nullable || lists[list].optional);
+            count += 1;
+            index += 1;
+        }
+        list += 1;
+    }
+    all
+}
+
+pub const fn stores<const COUNT: usize>(lists: &[Columns]) -> [super::row::ColumnStore; COUNT] {
+    let mut all = [(super::StoreType::Unknown, false); COUNT];
+    let (mut count, mut list) = (0, 0);
+    while list < lists.len() {
+        let mut index = 0;
+        while index < lists[list].stores.len() {
+            all[count] = lists[list].stores[index];
             count += 1;
             index += 1;
         }

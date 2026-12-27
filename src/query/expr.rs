@@ -1,7 +1,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::{FromRow, Hop, QueryModel, Value, ValueKind};
+use super::{FromRow, Hop, QueryModel, StoreType, Value, ValueKind};
 
 /// The untyped expression tree that a [`Dialect`](super::Dialect) renders as SQL.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +18,8 @@ pub enum Node {
         name: &'static str,
         /// How the values compare on a database that stores them as text.
         kind: ValueKind,
+        /// What the column holds, from which the type of an expression follows.
+        store: StoreType,
         /// Whether the column can be `NULL`, which it can when its Rust type is an `Option`.
         nullable: bool,
     },
@@ -32,6 +34,8 @@ pub enum Node {
         name: &'static str,
         /// How the values compare on a database that stores them as text.
         kind: ValueKind,
+        /// What the column holds, from which the type of an expression follows.
+        store: StoreType,
         /// Whether the column can be `NULL` where there is a related entity.
         nullable: bool,
     },
@@ -126,6 +130,7 @@ impl Node {
             table: None,
             name,
             kind: ValueKind::Plain,
+            store: StoreType::Unknown,
             nullable: false,
         }
     }
@@ -134,16 +139,17 @@ impl Node {
     /// columns, as a pattern in `matches!` is one.
     pub(crate) fn through(mut self, table: Option<u8>, hop: Hop) -> Self {
         match self {
-            Node::Column { name, kind, nullable, .. } => Node::Related {
+            Node::Column { name, kind, store, nullable, .. } => Node::Related {
                 table,
                 path: vec![hop],
                 name,
                 kind,
+                store,
                 nullable,
             },
-            Node::Related { mut path, name, kind, nullable, .. } => {
+            Node::Related { mut path, name, kind, store, nullable, .. } => {
                 path.insert(0, hop);
-                Node::Related { table, path, name, kind, nullable }
+                Node::Related { table, path, name, kind, store, nullable }
             }
             _ => {
                 for child in self.children_mut() {
@@ -379,10 +385,45 @@ pub enum Function {
     Sqrt,
     /// `POWER(base, exponent)`, from `powi(exponent)` or `powf(exponent)`.
     Power,
+    /// `TRUNC(number)`, from `trunc()`.
+    Truncate,
+    /// `SIGN(number)`, from `signum()`.
+    Sign,
+    /// `EXP(number)`, from `exp()`.
+    Exp,
+    /// The natural logarithm, from `ln()`.
+    Ln,
+    /// The logarithm to the base 10, from `log10()`.
+    Log10,
+    /// `SIN(number)`, from `sin()`.
+    Sin,
+    /// `COS(number)`, from `cos()`.
+    Cos,
+    /// `TAN(number)`, from `tan()`.
+    Tan,
+    /// `ASIN(number)`, from `asin()`.
+    Asin,
+    /// `ACOS(number)`, from `acos()`.
+    Acos,
+    /// `ATAN(number)`, from `atan()`.
+    Atan,
+    /// `ATAN2(y, x)`, from `atan2(x)`.
+    Atan2,
+    /// The smaller one of two values, from `min(other)`.
+    Least,
+    /// The larger one of two values, from `max(other)`.
+    Greatest,
+    /// Where a text is in another one, counted from 0, or `NULL`, from `find(text)`.
+    Find,
+    /// The text and the separator of an [`AggregateFunction::Join`].
+    Separated,
     /// A part of a date or time, from `year()`, `date()` and so on.
     DatePart(DatePart),
     /// A calculation with dates, times and durations, from `+`, `-` and so on.
-    DateMath(DateMath),
+    /// The second part tells what the date or time is.
+    DateMath(DateMath, StoreType),
+    /// A question about a JSON document, and what the answer is.
+    Json(JsonFunction, StoreType),
     /// A random number without arguments, from `shuffle`: `RANDOM()` on PostgreSQL and
     /// SQLite, `RAND()` on MySQL.
     Random,
@@ -447,7 +488,7 @@ pub enum DateMath {
 
 /// Why a query with a [`DateMath`] is no SQL for a database.
 #[cfg_attr(not(any(feature = "sql", feature = "sea-query")), allow(dead_code))]
-pub(crate) const NO_DATE_MATH: &str = "calculating with a date or time column is only translated to SQL for SQLite: calculate with the value it is compared with";
+pub(crate) const NO_DATE_MATH: &str = "calculating with a date or time column is not translated for this database: calculate with the value it is compared with";
 
 /// A unit of a duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,6 +525,26 @@ impl DurationUnit {
     }
 }
 
+/// What a query asks of a JSON document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JsonFunction {
+    /// Whether a list has an element, which is a document too, from `p.tags.contains("rust")`.
+    Contains,
+    /// The number of elements of a list, from `p.tags.len()`.
+    Length,
+    /// The value at a path, from `p.details.views` and [`functions::json_value`](super::functions::json_value).
+    Value,
+    /// The value that an element of a list is, from the `tag` of `p.tags.where_(|tag| tag == "rust")`.
+    Element,
+    /// The document with another value at a path, from `p.details.views.set(1)`.
+    Set,
+}
+
+/// Why a query with a [`JsonFunction`] is no SQL for a database.
+#[cfg_attr(not(any(feature = "sql", feature = "sea-query")), allow(dead_code))]
+pub(crate) const NO_JSON: &str = "a question about a JSON document is not translated for this database";
+
 /// The aggregate function of a [`Node::Aggregate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateFunction {
@@ -497,6 +558,8 @@ pub enum AggregateFunction {
     Max,
     /// `AVG`, from `average(selector)`.
     Average,
+    /// The texts of a group in one, from `join_text(selector, separator)`. Its argument is a [`Function::Separated`].
+    Join,
 }
 
 /// An expression of SQL type `T`, built by the [`expr!`](macro@crate::expr) and
@@ -611,6 +674,7 @@ pub struct Column<T> {
     name: &'static str,
     table: Option<u8>,
     kind: ValueKind,
+    store: StoreType,
     nullable: bool,
     _type: PhantomData<fn() -> T>,
 }
@@ -641,6 +705,7 @@ impl<T> Column<T> {
             name,
             table: None,
             kind: T::KIND,
+            store: T::STORE,
             nullable: T::NULLABLE,
             _type: PhantomData,
         }
@@ -674,6 +739,11 @@ impl<T> Column<T> {
         Self { nullable: self.nullable || nullable, ..self }
     }
 
+    #[cfg(feature = "json")]
+    pub(crate) fn is_nullable(&self) -> bool {
+        self.nullable
+    }
+
     /// The column's name in SQL, unquoted.
     ///
     /// ```no_run
@@ -704,6 +774,7 @@ impl<T> Column<T> {
     pub fn set(self, value: Expr<T>) -> Assignment {
         Assignment {
             column: self.name,
+            store: self.store,
             value: value.into_node(),
         }
     }
@@ -777,6 +848,7 @@ impl<T> IntoExpr for Column<T> {
             table: self.table,
             name: self.name,
             kind: self.kind,
+            store: self.store,
             nullable: self.nullable,
         })
     }
@@ -794,10 +866,22 @@ impl<T> IntoExpr for Expr<T> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assignment {
     column: &'static str,
+    store: StoreType,
     value: Node,
 }
 
 impl Assignment {
+    #[cfg(feature = "json")]
+    pub(crate) fn new(column: &'static str, store: StoreType, value: Node) -> Self {
+        Assignment { column, store, value }
+    }
+
+    /// What the column holds.
+    #[cfg(feature = "sql")]
+    pub(crate) fn store(&self) -> StoreType {
+        self.store
+    }
+
     /// The column that is set.
     ///
     /// ```no_run
@@ -829,6 +913,18 @@ impl Assignment {
             value: change(self.value),
             ..self
         }
+    }
+}
+
+/// What `set` changes: a column, or a value in the document of one.
+#[doc(hidden)]
+pub trait SetColumn<T> {
+    fn assign(self, value: Expr<T>) -> Assignment;
+}
+
+impl<T> SetColumn<T> for Column<T> {
+    fn assign(self, value: Expr<T>) -> Assignment {
+        self.set(value)
     }
 }
 
@@ -932,8 +1028,8 @@ impl Setters {
     /// setters.set(age, age.into_expr()).set(name, name.into_expr());
     /// assert_eq!(setters.len(), 2);
     /// ```
-    pub fn set<T>(&mut self, column: Column<T>, value: Expr<T>) -> &mut Self {
-        self.assignments.push(column.set(value));
+    pub fn set<T>(&mut self, column: impl SetColumn<T>, value: Expr<T>) -> &mut Self {
+        self.assignments.push(column.assign(value));
         self
     }
 

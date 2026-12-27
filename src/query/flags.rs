@@ -25,6 +25,8 @@ where
 {
     const SQL_TYPE: &'static str = F::Numeric::SQL_TYPE;
 
+    const STORE: super::StoreType = F::Numeric::STORE;
+
     const SQL_ZERO: Option<&'static str> = F::Numeric::SQL_ZERO;
 
     fn from_value(value: Value) -> Result<Self, Value> {

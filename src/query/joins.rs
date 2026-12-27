@@ -10,7 +10,7 @@ use super::filters::{ContextFilters, Ignored, QueryFilters};
 use super::navigation::Link;
 use super::queryable::{and, join_operand};
 use super::required::Required;
-use super::{Entity, JoinKind, Node, QueryModel, Source, Statement, ValueKind};
+use super::{Entity, JoinKind, Node, QueryModel, Source, Statement, StoreType, ValueKind};
 
 /// Why a translator finds no [`Node::Related`].
 #[cfg(any(feature = "sql", feature = "sea-query"))]
@@ -103,6 +103,7 @@ pub(crate) fn column(name: &'static str, table: Option<u8>) -> Node {
         table,
         name,
         kind: ValueKind::Plain,
+        store: StoreType::Unknown,
         nullable: false,
     }
 }
@@ -147,7 +148,7 @@ impl Node {
 
     /// The value of a [`Node::Related`] as a subquery, for an expression that no join can come before.
     fn into_subquery(self, filters: &ContextFilters) -> Node {
-        let Node::Related { table, path, name, kind, nullable } = self else {
+        let Node::Related { table, path, name, kind, store, nullable } = self else {
             return self;
         };
         let (hop, rest) = path.split_first().expect("a path has a step");
@@ -156,12 +157,13 @@ impl Node {
             rows.restrict(equal(column(related, None), Node::Outer(Box::new(column(foreign, table)))));
         }
         rows.projection = Some(vec![match rest {
-            [] => Node::Column { table: None, name, kind, nullable },
+            [] => Node::Column { table: None, name, kind, store, nullable },
             _ => Node::Related {
                 table: None,
                 path: rest.to_vec(),
                 name,
                 kind,
+                store,
                 nullable,
             },
         }]);
@@ -369,11 +371,12 @@ impl Joins {
     fn replace(&mut self, found: Navigated<'_>) {
         match found {
             Navigated::Column(node) => {
-                if let Node::Related { table, path, name, kind, nullable } = node {
+                if let Node::Related { table, path, name, kind, store, nullable } = node {
                     *node = Node::Column {
                         table: Some(self.position(*table, path)),
                         name,
                         kind: *kind,
+                        store: *store,
                         nullable: *nullable || path.iter().any(|hop| hop.is_optional),
                     };
                 }

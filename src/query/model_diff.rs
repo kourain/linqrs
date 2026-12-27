@@ -8,9 +8,12 @@
 
 use rusqlite::Connection;
 
+use super::changes::{Plan, Problem, Wishes, Written, is_constant, split};
 use super::entity::HISTORY_TABLE;
-use super::schema::{Piece, Token, names, pieces, quote};
-use super::{TableSchema, Value};
+use super::layout;
+use super::schema::{Piece, Step, Token, names, pieces, quote};
+use super::scaffold::{Model, check, leak, refused};
+use super::{Migration, QueryError, TableSchema, Value};
 
 /// The tables, views and triggers of a database.
 #[derive(Debug)]
@@ -245,6 +248,11 @@ struct Parts {
 
 impl Parts {
     fn of(sql: &str) -> Self {
+        Self::written(sql, plain)
+    }
+
+    /// The same, with each piece of SQL as `write` returns it.
+    fn written(sql: &str, write: fn(&str) -> String) -> Self {
         let pieces = pieces(sql);
         let is_word = |position: usize, word: &str| pieces.get(position).is_some_and(|piece: &Piece| !piece.is_quoted && piece.token == Token::Word(word.to_owned()));
         let is_symbol = |position: usize, symbol: char| pieces.get(position).is_some_and(|piece| piece.token == Token::Symbol(symbol));
@@ -274,7 +282,7 @@ impl Parts {
             let Some(end) = close(position) else {
                 break;
             };
-            let inside = plain(&sql[pieces[position].end..pieces[end].start]);
+            let inside = write(&sql[pieces[position].end..pieces[end].start]);
             if is_word(position - 1, "check") {
                 let is_named = position > 2 && is_word(position - 3, "constraint");
                 // The name as it is written, for messages.
@@ -396,81 +404,9 @@ impl Affinity {
     }
 }
 
-/// What the caller has said about changes that the two schemas do not tell.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Wishes {
-    /// A table and its new name, or `table.column` and the new name of the column.
-    pub(super) renames: Vec<(String, String)>,
-    /// `table.column` and the SQL of the value that existing rows get.
-    pub(super) defaults: Vec<(String, String)>,
-    pub(super) allow_data_loss: bool,
-}
-
-/// Why no migration is generated.
-#[derive(Debug, PartialEq)]
-pub(super) enum Problem {
-    DropTable { table: String, added: Vec<String> },
-    DropColumn { table: String, column: String, added: Vec<String> },
-    Conversion { table: String, column: String, from: String, to: String },
-    Value { table: String, column: String, reason: &'static str },
-    Calculated { table: String, column: String },
-    Rebuild { table: String, parts: Vec<&'static str>, reasons: Vec<String> },
-    Wish(String),
-}
-
-impl Problem {
-    /// The problem and what to do, for `cargo linqrs` or for a caller of `add_migration`.
-    pub(super) fn describe(&self, for_command: bool) -> String {
-        let rename = |from: &str, to: &str| if for_command { format!("`--rename {from}={to}`") } else { format!("`.rename(\"{from}\", \"{to}\")`") };
-        let allow = if for_command { "`--allow-data-loss`" } else { "`.allow_data_loss()`" };
-        let renames = |from: &str, added: &[String]| match added {
-            [] => String::new(),
-            added => format!(" If it has a new name, use {}.", added.iter().map(|to| rename(from, to)).collect::<Vec<_>>().join(" or ")),
-        };
-        match self {
-            Problem::DropTable { table, added } => format!(
-                "the table `{table}` is not in the model.{} To delete it with its rows, use {allow}. If the context does not manage it, name it in `#[db_context(exclude_from_migrations(\"{table}\"))]`.",
-                renames(table, added)
-            ),
-            Problem::DropColumn { table, column, added } => {
-                format!("the column `{table}.{column}` is not in the model.{} To delete it with its values, use {allow}.", renames(&format!("{table}.{column}"), added))
-            }
-            Problem::Conversion { table, column, from, to } => {
-                format!("`{table}.{column}` changes from {from} to {to}, and a value that does not convert could not be read any more. If all of them do, use {allow}.")
-            }
-            Problem::Value { table, column, reason } => {
-                let option = if for_command { format!("`--default {table}.{column}=<sql>`") } else { format!("`.default_value(\"{table}.{column}\", \"<sql>\")`") };
-                format!("{reason}: give the rows of `{table}` a value for `{column}` with {option}.")
-            }
-            Problem::Calculated { table, column } => {
-                format!("`{table}.{column}` becomes a computed column, which replaces its values. To delete them, use {allow}.")
-            }
-            Problem::Rebuild { table, parts, reasons } => {
-                format!("to {}, SQLite needs `{table}` rebuilt, which would lose {}. Write this migration by hand, as a file in the same folder.", reasons.join(" and "), parts.join(" and "))
-            }
-            Problem::Wish(text) => text.clone(),
-        }
-    }
-}
-
-/// What takes a database to the model.
-#[derive(Debug, Default)]
-pub(super) struct Plan {
-    /// The differences in words, one a line.
-    pub(super) changes: Vec<String>,
-    pub(super) problems: Vec<Problem>,
-    /// The statements, each with its semicolon and perhaps a comment before it.
-    pub(super) script: Vec<String>,
-}
-
-/// The table and the column of `table.column`.
-fn split(name: &str) -> Option<(&str, &str)> {
-    name.rsplit_once('.')
-}
-
 /// The statements for the renames that the caller has asked for. They run before the two schemas are
 /// compared.
-pub(super) fn renames(old: &Schema, model: &Schema, wishes: &Wishes) -> Plan {
+fn renames(old: &Schema, model: &Schema, wishes: &Wishes) -> Plan {
     let mut plan = Plan::default();
     let mut tables: Vec<(&str, &str)> = Vec::new();
     for (from, to) in wishes.renames.iter().filter(|(from, _)| old.table(from).is_some()) {
@@ -479,6 +415,7 @@ pub(super) fn renames(old: &Schema, model: &Schema, wishes: &Wishes) -> Plan {
         }
         tables.push((from, to));
         plan.changes.push(format!("rename table `{from}` to `{to}`"));
+        plan.renamed.push((to.clone(), from.clone()));
         plan.script.push(format!("ALTER TABLE {} RENAME TO {};", quote(from), quote(to)));
     }
     for (from, to) in wishes.renames.iter().filter(|(from, _)| old.table(from).is_none()) {
@@ -496,25 +433,19 @@ pub(super) fn renames(old: &Schema, model: &Schema, wishes: &Wishes) -> Plan {
             plan.problems.push(Problem::Wish(format!("the model has no column `{table}.{to}`, to which `{from}` is to be renamed.")));
         }
         plan.changes.push(format!("rename column `{table}.{}` to `{to}`", column.name));
+        plan.renamed.push((format!("{table}.{to}"), column.name.clone()));
         plan.script.push(format!("ALTER TABLE {} RENAME COLUMN {} TO {};", quote(table), quote(&column.name), quote(to)));
     }
     plan
 }
 
-/// Whether SQLite takes `sql` as the default of an added column.
-fn is_constant(sql: &str) -> bool {
-    let sql = sql.trim();
-    let quoted = sql.strip_prefix(['x', 'X']).unwrap_or(sql);
-    let is_text = quoted.len() > 1 && quoted.starts_with('\'') && quoted.ends_with('\'') && !quoted[1..quoted.len() - 1].replace("''", "").contains('\'');
-    is_text || sql.parse::<f64>().is_ok_and(f64::is_finite)
-}
-
 /// Compares `old`, which the migrations make, with `model`, which `definitions` make.
-pub(super) fn plan(old: &Schema, model: &Schema, definitions: &[TableSchema], excluded: &[&str], wishes: &Wishes) -> Plan {
+fn plan(old: &Schema, model: &Schema, definitions: &[Definition], excluded: &[&str], wishes: &Wishes) -> Plan {
     let is_excluded = |name: &str| excluded.iter().any(|other| same(other, name));
     let mut comparison = Comparison { wishes, used: vec![false; wishes.defaults.len()], plan: Plan::default(), alters: Vec::new(), dropped_indexes: Vec::new(), indexes: Vec::new(), rebuilt: Vec::new() };
     let mut creates = Vec::new();
-    let added: Vec<String> = definitions.iter().map(TableSchema::name).filter(|name| old.table(name).is_none()).map(str::to_owned).collect();
+    let mut created: Vec<&str> = Vec::new();
+    let added: Vec<String> = definitions.iter().map(Definition::name).filter(|name| old.table(name).is_none()).map(str::to_owned).collect();
     for definition in definitions.iter().filter(|definition| !is_excluded(definition.name())) {
         let name = definition.name();
         let Some(target) = model.table(name) else {
@@ -527,8 +458,12 @@ pub(super) fn plan(old: &Schema, model: &Schema, definitions: &[TableSchema], ex
             None if old.objects.iter().any(|object| object.is_view && same(&object.name, name)) => {}
             None => {
                 comparison.plan.changes.push(format!("create table `{name}`"));
-                creates.push(definition.script(name, |_| None));
-                comparison.indexes.extend(definition.index_sql().iter().map(|sql| format!("{sql};")));
+                creates.push(definition.create.clone().unwrap_or_else(|| definition.script(name, |_| None)));
+                if wishes.is_way_back {
+                    // The triggers have gone with the table.
+                    created.push(name);
+                }
+                comparison.indexes.extend(definition.indexes.iter().map(|sql| format!("{sql};")));
             }
         }
     }
@@ -560,7 +495,139 @@ pub(super) fn plan(old: &Schema, model: &Schema, definitions: &[TableSchema], ex
     plan.script.extend(gone.iter().map(|table| format!("DROP TABLE {};", quote(&table.name))));
     plan.script.extend(indexes);
     plan.script.extend(users.iter().map(|object| format!("{};", object.sql)));
+    plan.script.extend(model.objects.iter().filter(|object| !object.is_view && created.iter().any(|table| same(table, &object.table))).map(|object| format!("{};", object.sql)));
     plan
+}
+
+/// How a table is created, from an entity or from the SQL that has created it.
+struct Definition {
+    name: String,
+    /// The whole statement, for a table with parts of its own.
+    create: Option<String>,
+    /// What stands in the parentheses: first the columns, then the constraints.
+    parts: Vec<String>,
+    defaults: Vec<Option<String>>,
+    /// The values for rows that exist in a new column.
+    zeros: Vec<Option<String>>,
+    indexes: Vec<String>,
+    /// The foreign key of a column alone, which is a constraint of the table.
+    references: Vec<(usize, String)>,
+}
+
+impl From<&TableSchema> for Definition {
+    fn from(table: &TableSchema) -> Self {
+        let columns = table.column_count();
+        Definition {
+            name: table.name().to_owned(),
+            create: None,
+            parts: table.parts().to_vec(),
+            defaults: (0..columns).map(|position| table.default(position).map(str::to_owned)).collect(),
+            zeros: (0..columns).map(|position| table.zero(position).map(str::to_owned)).collect(),
+            indexes: table.index_sql().to_vec(),
+            references: (0..columns).map(|position| (position, table.inline_references(position))).collect(),
+        }
+    }
+}
+
+impl From<&Table> for Definition {
+    fn from(table: &Table) -> Self {
+        let zero = |column: &Column| {
+            let zero = match Affinity::of(&column.sql_type) {
+                Affinity::Integer | Affinity::Real | Affinity::Numeric => "0",
+                Affinity::Text => "''",
+                Affinity::Blob => "X''",
+            };
+            Some(zero.to_owned())
+        };
+        let parts = split_body(&table.sql);
+        let references = table.foreign_keys.iter().filter_map(|key| {
+            let [column] = key.columns.as_slice() else {
+                return None;
+            };
+            let position = table.columns.iter().position(|other| same(&other.name, column))?;
+            let is_it = |part: &&String| {
+                let words = names(part);
+                let start = words.iter().position(|word| word == "foreign");
+                start.is_some_and(|start| words.get(start + 2).is_some_and(|name| same(name, column))) && words.iter().any(|word| same(word, &key.table))
+            };
+            let part = parts.get(table.columns.len()..)?.iter().find(is_it)?;
+            let lower = part.to_lowercase();
+            let (key, target) = (lower.find("foreign")?, lower.find("references")?);
+            Some((position, format!(" {}{}", &part[..key], &part[target..])))
+        });
+        Definition {
+            name: table.name.clone(),
+            create: table.has_options.then(|| format!("{};", table.sql)),
+            defaults: table.columns.iter().map(|column| column.default.clone()).collect(),
+            zeros: table.columns.iter().map(zero).collect(),
+            indexes: table.indexes.iter().filter(|index| index.name.is_some()).map(|index| index.sql.clone()).collect(),
+            references: references.collect(),
+            parts,
+        }
+    }
+}
+
+/// The columns and constraints of a `CREATE TABLE`.
+fn split_body(sql: &str) -> Vec<String> {
+    let pieces = pieces(sql);
+    let mut depth = 0;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for piece in &pieces {
+        match piece.token {
+            Token::Symbol('(') => {
+                depth += 1;
+                if depth == 1 {
+                    start = piece.end;
+                }
+            }
+            Token::Symbol(symbol @ (')' | ',')) if depth == 1 => {
+                parts.push(sql[start..piece.start].trim().to_owned());
+                start = piece.end;
+                if symbol == ')' {
+                    break;
+                }
+            }
+            Token::Symbol(')') => depth -= 1,
+            _ => {}
+        }
+    }
+    parts
+}
+
+impl Definition {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The statement that creates the table as `name`, one line for each column and key, where
+    /// `default` tells the SQL of the default of the column at a position.
+    fn script(&self, name: &str, default: impl Fn(usize) -> Option<String>) -> String {
+        let part = |(position, part): (usize, &String)| match (position < self.defaults.len()).then(|| default(position)).flatten() {
+            Some(default) => format!("    {part} DEFAULT ({default})"),
+            None => format!("    {part}"),
+        };
+        let parts: Vec<String> = self.parts.iter().enumerate().map(part).collect();
+        format!("CREATE TABLE {} (\n{}\n);", quote(name), parts.join(",\n"))
+    }
+
+    /// What the statement says of the column at `position`.
+    fn column_sql(&self, position: usize) -> &str {
+        &self.parts[position]
+    }
+
+    fn default(&self, position: usize) -> Option<&str> {
+        self.defaults[position].as_deref()
+    }
+
+    fn zero(&self, position: usize) -> Option<&str> {
+        self.zeros[position].as_deref()
+    }
+
+    /// The foreign keys of the column at `position` alone, as its definition has them.
+    fn inline_references(&self, position: usize) -> String {
+        self.references.iter().filter(|(column, _)| *column == position).map(|(_, sql)| sql.as_str()).collect()
+    }
 }
 
 /// The comparison of two schemas on its way.
@@ -585,7 +652,7 @@ impl<'a> Comparison<'a> {
         Some(&self.wishes.defaults[position].1)
     }
 
-    fn compare(&mut self, old: &'a Table, model: &Table, definition: &TableSchema) {
+    fn compare(&mut self, old: &'a Table, model: &Table, definition: &Definition) {
         let name = &old.name;
         // What `ALTER TABLE` cannot do on SQLite.
         let mut reasons: Vec<String> = Vec::new();
@@ -638,7 +705,8 @@ impl<'a> Comparison<'a> {
                     self.plan.changes.push(format!("make `{full_name}` {}", if column.not_null { "required" } else { "optional" }));
                     reasons.push(format!("make `{}` {}", column.name, if column.not_null { "required" } else { "optional" }));
                     if column.not_null {
-                        match self.given(name, &column.name).or(default) {
+                        let zero = definition.zero(position).filter(|_| self.wishes.is_way_back);
+                        match self.given(name, &column.name).or(default).or(zero) {
                             Some(value) => {
                                 copied.push((quoted.clone(), format!("IFNULL({quoted}, {value})")));
                                 continue;
@@ -660,7 +728,7 @@ impl<'a> Comparison<'a> {
                 continue;
             }
             let given = self.given(name, &column.name);
-            let natural = definition.zero(position).filter(|_| !is_foreign && default.is_none());
+            let natural = definition.zero(position).filter(|_| (self.wishes.is_way_back || !is_foreign) && default.is_none());
             let value = given.or(default).or(natural.filter(|_| column.not_null));
             if column.not_null && value.is_none() {
                 let reason = if is_foreign { "a new required foreign key needs a row to refer to" } else { "a new required column has no value that fits every row" };
@@ -773,12 +841,13 @@ impl<'a> Comparison<'a> {
         }
         reasons.dedup();
         let parts = old.unknown_parts(model);
-        if !parts.is_empty() {
+        // The way back has the whole table as it was.
+        if !parts.is_empty() && !self.wishes.is_way_back {
             self.plan.problems.push(Problem::Rebuild { table: name.clone(), parts, reasons: reasons.clone() });
         }
         self.rebuilt.push(name);
         self.alters.push(rebuild(old, model, definition, &copied, &reasons));
-        self.indexes.extend(definition.index_sql().iter().map(|sql| format!("{sql};")));
+        self.indexes.extend(definition.indexes.iter().map(|sql| format!("{sql};")));
         let is_lost = |index: &&Index| !index.is_expressible && !changed.iter().any(|other| same_name(index, other)) && index.name.is_some();
         self.indexes.extend(old.indexes.iter().filter(is_lost).map(|index| format!("{};", index.sql)));
     }
@@ -789,7 +858,7 @@ fn same_name(one: &Index, other: &Index) -> bool {
 }
 
 /// The statements that create `old` anew as `model`, with its rows, as SQLite recommends it.
-fn rebuild(old: &Table, model: &Table, definition: &TableSchema, copied: &[(String, String)], reasons: &[String]) -> String {
+fn rebuild(old: &Table, model: &Table, definition: &Definition, copied: &[(String, String)], reasons: &[String]) -> String {
     let temporary = format!("linqrs_new_{}", old.name);
     let (quoted, new) = (quote(&old.name), quote(&temporary));
     // Defaults are for rows that others insert, since `add` writes every column.
@@ -806,4 +875,138 @@ fn rebuild(old: &Table, model: &Table, definition: &TableSchema, copied: &[(Stri
         String::new()
     };
     format!("-- {quoted} is created anew, to {}.\n{create}\n{copy}\n{sequence}DROP TABLE {quoted};\nALTER TABLE {new} RENAME TO {quoted};", reasons.join(" and ").replace('`', "\""))
+}
+
+fn in_memory() -> Result<Connection, QueryError> {
+    Connection::open_in_memory().map_err(QueryError::database)
+}
+
+/// Runs `migrations` in a new database in memory, as `migrate` does.
+fn replay(migrations: &[Migration]) -> Result<Connection, QueryError> {
+    let connection = in_memory()?;
+    for migration in migrations {
+        let foreign_keys = if Step::apply(migration).turns_foreign_keys_off() { "OFF" } else { "ON" };
+        let run = |sql: &str| connection.execute_batch(sql).map_err(|error| migration.failed(QueryError::database(error)));
+        run(&format!("PRAGMA foreign_keys = {foreign_keys}; BEGIN"))?;
+        run(migration.sql())?;
+        run("COMMIT")?;
+    }
+    Ok(connection)
+}
+
+/// The tables of the model, as SQLite makes them.
+fn schema_of(model: &Model) -> Result<Schema, QueryError> {
+    let connection = in_memory()?;
+    for sql in model.tables.iter().flat_map(TableSchema::statements) {
+        connection.execute_batch(sql).map_err(QueryError::database)?;
+    }
+    Schema::read(&connection).map_err(QueryError::database)
+}
+
+/// What `migrations` lack to make the tables of the model, in words.
+pub(super) fn pending(model: &Model, migrations: &[Migration]) -> Result<Vec<String>, QueryError> {
+    let old = Schema::read(&replay(migrations)?).map_err(QueryError::database)?;
+    Ok(plan(&old, &schema_of(model)?, &definitions_of(model), model.excluded, &Wishes::default()).changes)
+}
+
+fn definitions_of(model: &Model) -> Vec<Definition> {
+    model.tables.iter().map(Definition::from).collect()
+}
+
+/// The changes since `migrations`, and the scripts for them.
+pub(super) fn changes(model: &Model, migrations: &[Migration], wishes: &Wishes, for_command: bool) -> Result<Written, QueryError> {
+    let read = |connection: &Connection| Schema::read(connection).map_err(QueryError::database);
+    let schema = schema_of(model)?;
+    let connection = replay(migrations)?;
+    let old = read(&connection)?;
+    let renamed = renames(&old, &schema, wishes);
+    check(&renamed, for_command)?;
+    connection.execute_batch(&renamed.script.join("\n")).map_err(QueryError::database)?;
+    let between = read(&connection)?;
+    let changed = plan(&between, &schema, &definitions_of(model), model.excluded, wishes);
+    check(&changed, for_command)?;
+
+    let script = text_of(&[&renamed, &changed]);
+    // Nothing is written that does not run, or that leads elsewhere.
+    let mut all = migrations.to_vec();
+    all.push(Migration::new("the new migration", leak(script.clone())));
+    let made = replay(&all)?;
+    let left = plan(&read(&made)?, &schema, &definitions_of(model), model.excluded, &Wishes::default()).changes;
+    if !left.is_empty() {
+        return Err(refused(format!("SQLite did not take these changes, so write the migration by hand: {}", left.join(", "))));
+    }
+    let down = take_back(&made, &old, &between, &renamed.renamed, model.excluded);
+    Ok(Written { changes: renamed.changes.into_iter().chain(changed.changes).collect(), script, down })
+}
+
+/// The script that takes the database `made` back to `old`, over the names `between` them, or why there is none.
+fn take_back(made: &Connection, old: &Schema, between: &Schema, renamed: &[(String, String)], excluded: &[&str]) -> Result<String, String> {
+    let read = || Schema::read(made).map_err(|error| error.to_string());
+    let definitions = |schema: &Schema| schema.tables.iter().map(Definition::from).collect::<Vec<_>>();
+    let undone = plan(&read()?, between, &definitions(between), excluded, &Wishes::way_back(&[]));
+    let unnamed = renames(between, old, &Wishes::way_back(renamed));
+    let problems: Vec<String> = undone.problems.iter().chain(&unnamed.problems).map(|problem| problem.describe(false)).collect();
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+    let script = text_of(&[&undone, &unnamed]);
+    made.execute_batch(&script).map_err(|error| error.to_string())?;
+    let left = plan(&read()?, old, &definitions(old), excluded, &Wishes::default()).changes;
+    if left.is_empty() { Ok(script) } else { Err(format!("SQLite did not take these changes: {}", left.join(", "))) }
+}
+
+/// The statements of several plans. A rebuild turns the foreign keys off for the whole script, so that is its first one.
+fn text_of(plans: &[&Plan]) -> String {
+    let (off, rest): (Vec<&String>, Vec<&String>) = plans.iter().flat_map(|plan| &plan.script).partition(|sql| sql.starts_with("PRAGMA"));
+    off.into_iter().take(1).chain(rest).map(|sql| format!("{sql}\n")).collect()
+}
+
+/// The tables and views of a database, for the entities that are written from it.
+pub(super) fn found(connection: &Connection) -> rusqlite::Result<Vec<layout::Found>> {
+    let schema = Schema::read(connection)?;
+    let mut found = Vec::new();
+    for table in schema.tables.iter().filter(|table| !table.is_virtual) {
+        let parts = Parts::written(&table.sql, |sql| sql.trim().to_owned());
+        let computed = |name: &str| parts.computed.iter().find(|(column, _)| *column == name.to_lowercase()).map(|(_, sql)| sql.clone());
+        let column = |column: &Column| layout::Column {
+            name: column.name.clone(),
+            sql_type: column.sql_type.clone(),
+            is_required: column.not_null,
+            is_generated: table.is_rowid(column),
+            default: column.default.clone(),
+            computed: column.computed.as_ref().map(|(sql, is_stored)| (computed(&column.name).unwrap_or_else(|| sql.clone()), *is_stored)),
+        };
+        let reference = |key: &Reference| layout::Reference {
+            // SQLite does not tell the name.
+            name: format!("FK_{}_{}_{}", table.name, key.table, key.columns.join("_")),
+            columns: key.columns.clone(),
+            table: key.table.clone(),
+            principal: key.principal.clone(),
+            on_delete: if key.on_delete == "NO ACTION" { String::new() } else { key.on_delete.clone() },
+        };
+        let index = |index: &Index| {
+            let columns: Vec<&str> = index.columns.iter().map(|(name, _)| name.as_str()).collect();
+            layout::Indexed { name: index.name.clone().unwrap_or_else(|| format!("IX_{}_{}", table.name, columns.join("_"))), is_unique: index.is_unique, columns: index.columns.clone(), filter: index.filter.clone() }
+        };
+        let left_out = table.indexes.iter().filter(|index| !index.is_expressible).map(|index| format!("the index `{}`", index.name.as_deref().unwrap_or_default()));
+        let unnamed = parts.checks.iter().filter(|check| check.name.is_none()).map(|check| format!("a check without a name, `{}`", check.condition));
+        found.push(layout::Found {
+            is_view: false,
+            left_out: left_out.chain(unnamed).collect(),
+            layout: layout::Layout {
+                name: table.name.clone(),
+                columns: table.columns.iter().map(column).collect(),
+                key: table.key(),
+                foreign_keys: table.foreign_keys.iter().map(reference).collect(),
+                indexes: table.indexes.iter().filter(|index| index.is_expressible).map(index).collect(),
+                checks: parts.checks.iter().filter_map(|check| Some(layout::Check { name: check.name.clone()?, condition: check.condition.clone() })).collect(),
+            },
+        });
+    }
+    for view in schema.objects.iter().filter(|object| object.is_view) {
+        let columns = columns(connection, &view.name, &Parts::default())?;
+        let column = |column: &Column| layout::Column { name: column.name.clone(), sql_type: column.sql_type.clone(), ..layout::Column::default() };
+        found.push(layout::Found { is_view: true, left_out: Vec::new(), layout: layout::Layout { name: view.name.clone(), columns: columns.iter().map(column).collect(), ..layout::Layout::default() } });
+    }
+    Ok(found)
 }

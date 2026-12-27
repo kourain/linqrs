@@ -234,6 +234,47 @@ impl RowReader {
     }
 }
 
+/// What the values of a Rust type are, from which a database other than SQLite chooses the type of a column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum StoreType {
+    /// Only [`SQL_TYPE`](FromValue::SQL_TYPE) tells.
+    #[default]
+    Unknown,
+    Bool,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Text,
+    Blob,
+    Date,
+    Time,
+    /// A date and time without an offset, like a `DateTime` that is not in UTC.
+    DateTime,
+    /// A moment: a date and time in UTC or with an offset.
+    Instant,
+    /// A length of time, like a `TimeSpan`.
+    Duration,
+    Uuid,
+    Decimal,
+    /// A JSON document.
+    Json,
+}
+
+/// What a column holds, and whether its SQL type is given, as `#[entity(sql_type = "...")]` does, whatever the database is.
+#[doc(hidden)]
+pub type ColumnStore = (StoreType, bool);
+
+/// The default of a column: a value, or SQL that calculates it.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnDefault {
+    Value(Value),
+    Sql(String),
+}
+
 /// Rust types read from one column. `#[derive(DbEnum)]` implements it for an enum; implement it to
 /// read other column types of your own.
 pub trait FromValue: Sized {
@@ -256,6 +297,17 @@ pub trait FromValue: Sized {
     /// assert_eq!((bool::SQL_TYPE, String::SQL_TYPE), ("INTEGER", "TEXT"));
     /// ```
     const SQL_TYPE: &'static str = "";
+
+    /// What the values are, for the type of a column in a database other than SQLite. By default
+    /// [`SQL_TYPE`](Self::SQL_TYPE) tells: `INTEGER` is a `bigint` in PostgreSQL, `REAL` a `double precision`, `BLOB` a
+    /// `bytea`, and anything else a `text`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{FromValue, StoreType};
+    ///
+    /// assert_eq!(i32::STORE, StoreType::Int32);
+    /// ```
+    const STORE: StoreType = StoreType::Unknown;
 
     /// The value, as SQL, that the rows of a table get when `add_migration` adds a required column of
     /// this type, such as `0` for a number. `None`, the default, when no value fits every row, as for
@@ -281,10 +333,12 @@ pub trait FromValue: Sized {
 }
 
 macro_rules! impl_from_int {
-    ($($ty:ty),*) => {
+    ($($ty:ty: $store:ident),*) => {
         $(
             impl FromValue for $ty {
                 const SQL_TYPE: &'static str = "INTEGER";
+
+                const STORE: StoreType = StoreType::$store;
 
                 const SQL_ZERO: Option<&'static str> = Some("0");
 
@@ -300,10 +354,12 @@ macro_rules! impl_from_int {
     };
 }
 
-impl_from_int!(i8, i16, i32, i64, u8, u16, u32, u64, usize);
+impl_from_int!(i8: Int16, i16: Int16, i32: Int32, i64: Int64, u8: Int16, u16: Int32, u32: Int64, u64: Int64, usize: Int64);
 
 impl FromValue for f64 {
     const SQL_TYPE: &'static str = "REAL";
+
+    const STORE: StoreType = StoreType::Float64;
 
     const SQL_ZERO: Option<&'static str> = Some("0.0");
 
@@ -320,6 +376,8 @@ impl FromValue for f64 {
 impl FromValue for f32 {
     const SQL_TYPE: &'static str = "REAL";
 
+    const STORE: StoreType = StoreType::Float32;
+
     const SQL_ZERO: Option<&'static str> = Some("0.0");
 
     fn from_value(value: Value) -> Result<Self, Value> {
@@ -329,6 +387,8 @@ impl FromValue for f32 {
 
 impl FromValue for bool {
     const SQL_TYPE: &'static str = "INTEGER";
+
+    const STORE: StoreType = StoreType::Bool;
 
     const SQL_ZERO: Option<&'static str> = Some("0");
 
@@ -346,6 +406,8 @@ impl FromValue for bool {
 impl FromValue for String {
     const SQL_TYPE: &'static str = "TEXT";
 
+    const STORE: StoreType = StoreType::Text;
+
     const SQL_ZERO: Option<&'static str> = Some("''");
 
     fn from_value(value: Value) -> Result<Self, Value> {
@@ -358,6 +420,8 @@ impl FromValue for String {
 
 impl FromValue for Vec<u8> {
     const SQL_TYPE: &'static str = "BLOB";
+
+    const STORE: StoreType = StoreType::Blob;
 
     const SQL_ZERO: Option<&'static str> = Some("X''");
 
@@ -393,6 +457,10 @@ pub trait FromRow: Sized {
     /// The SQLite type of the column, for a row of one column.
     #[doc(hidden)]
     const SQL_TYPE: &'static str = "";
+
+    /// What the column holds, for a row of one column.
+    #[doc(hidden)]
+    const STORE: StoreType = StoreType::Unknown;
 
     /// The value for rows that exist in a new column, for a row of one column.
     #[doc(hidden)]
@@ -449,6 +517,8 @@ impl<T: FromValue> FromRow for T {
 
     const SQL_TYPE: &'static str = <T as FromValue>::SQL_TYPE;
 
+    const STORE: StoreType = <T as FromValue>::STORE;
+
     const SQL_ZERO: Option<&'static str> = <T as FromValue>::SQL_ZERO;
 
     fn from_row(row: &mut RowReader) -> Result<Self, QueryError> {
@@ -464,6 +534,8 @@ impl<T: FromRow> FromRow for Option<T> {
     const KIND: ValueKind = T::KIND;
 
     const SQL_TYPE: &'static str = T::SQL_TYPE;
+
+    const STORE: StoreType = T::STORE;
 
     const NULLABLE: bool = true;
 

@@ -1,12 +1,12 @@
 //! One connection shared by every table of a database context, with its pending changes.
 
 // Only the database drivers use the crate-private parts.
-#![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code, unused_imports))]
+#![cfg_attr(not(any(feature = "db-sqlite", feature = "_async")), allow(dead_code, unused_imports))]
 
-#[cfg(feature = "db-sqlite-async")]
+#[cfg(feature = "_async")]
 use std::borrow::Cow;
 use std::fmt;
-#[cfg(feature = "db-sqlite-async")]
+#[cfg(feature = "_async")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -23,6 +23,9 @@ mod sealed {
 /// A driver connection that [`SharedConnection`] can share: `rusqlite::Connection` with the
 /// `db-sqlite` feature, `sqlx::SqliteConnection` with `db-sqlite-async`.
 pub trait SharedDriver: sealed::Sealed + Sized {
+    #[doc(hidden)]
+    const DATABASE: super::Database = super::Database::Sqlite;
+
     /// The lock that guards the connection.
     #[doc(hidden)]
     type Cell: Send + Sync;
@@ -50,7 +53,8 @@ pub(crate) use sealed::Sealed;
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The statements around a group of statements that are all written or none is.
-pub(crate) struct Scope {
+#[doc(hidden)]
+pub struct Scope {
     pub(crate) begin: &'static str,
     pub(crate) commit: &'static str,
     /// What undoes the group, also after a commit that failed.
@@ -61,6 +65,7 @@ impl Scope {
     /// A transaction that takes the write lock when it begins, as Microsoft.Data.Sqlite begins
     /// one: it waits for another writer before it reads anything, instead of failing at its
     /// first write because the other writer changed what it read.
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
     pub(crate) const TRANSACTION: Scope = Scope {
         begin: "BEGIN IMMEDIATE",
         commit: "COMMIT",
@@ -69,21 +74,22 @@ impl Scope {
 
     pub(crate) const SAVE: Scope = Scope {
         begin: "SAVEPOINT linqrs_save_changes",
-        commit: "RELEASE linqrs_save_changes",
-        rollback: &["ROLLBACK TO linqrs_save_changes", "RELEASE linqrs_save_changes"],
+        commit: "RELEASE SAVEPOINT linqrs_save_changes",
+        rollback: &["ROLLBACK TO linqrs_save_changes", "RELEASE SAVEPOINT linqrs_save_changes"],
     };
 
     pub(crate) const BATCH: Scope = Scope {
         begin: "SAVEPOINT linqrs_batch",
-        commit: "RELEASE linqrs_batch",
-        rollback: &["ROLLBACK TO linqrs_batch", "RELEASE linqrs_batch"],
+        commit: "RELEASE SAVEPOINT linqrs_batch",
+        rollback: &["ROLLBACK TO linqrs_batch", "RELEASE SAVEPOINT linqrs_batch"],
     };
 
     /// A change of the schema inside a transaction of the caller.
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async", feature = "db-postgres"))]
     pub(crate) const SCHEMA: Scope = Scope {
         begin: "SAVEPOINT linqrs_schema",
-        commit: "RELEASE linqrs_schema",
-        rollback: &["ROLLBACK TO linqrs_schema", "RELEASE linqrs_schema"],
+        commit: "RELEASE SAVEPOINT linqrs_schema",
+        rollback: &["ROLLBACK TO linqrs_schema", "RELEASE SAVEPOINT linqrs_schema"],
     };
 }
 
@@ -123,18 +129,18 @@ struct Inner<C: SharedDriver> {
     /// Statements to run before the next use of the connection: the rollbacks of the
     /// transactions and savepoints of async operations that were cancelled, since `Drop`
     /// cannot wait for the database.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     deferred: Mutex<Vec<Cow<'static, str>>>,
     /// Whether a transaction from `begin_transaction_async` may be open.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     transaction_open: AtomicBool,
 }
 
 impl<C: SharedDriver> Drop for Inner<C> {
     fn drop(&mut self) {
-        #[cfg(feature = "db-sqlite-async")]
+        #[cfg(feature = "_async")]
         let dirty = self.transaction_open.load(Ordering::SeqCst) || !lock(&self.deferred).is_empty() || lock(&self.tracker).is_committing();
-        #[cfg(not(feature = "db-sqlite-async"))]
+        #[cfg(not(feature = "_async"))]
         let dirty = false;
         C::release(&mut self.connection, dirty);
     }
@@ -158,9 +164,9 @@ impl<C: SharedDriver> SharedConnection<C> {
                 connection,
                 tracker: Mutex::new(Tracker::default()),
                 interceptors: Interceptors::default(),
-                #[cfg(feature = "db-sqlite-async")]
+                #[cfg(feature = "_async")]
                 deferred: Mutex::new(Vec::new()),
-                #[cfg(feature = "db-sqlite-async")]
+                #[cfg(feature = "_async")]
                 transaction_open: AtomicBool::new(false),
             }),
         }
@@ -171,28 +177,42 @@ impl<C: SharedDriver> SharedConnection<C> {
     }
 
     /// Runs `statements` before the next use of the connection.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub(crate) fn defer(&self, statements: impl IntoIterator<Item = Cow<'static, str>>) {
         lock(&self.inner.deferred).extend(statements);
     }
 
     /// The statements waiting to run before the next use of the connection.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub(crate) fn deferred(&self) -> Vec<Cow<'static, str>> {
         lock(&self.inner.deferred).clone()
     }
 
     /// Removes the first `count` deferred statements, which have run.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub(crate) fn ran_deferred(&self, count: usize) {
         let mut deferred = lock(&self.inner.deferred);
         let count = count.min(deferred.len());
         deferred.drain(..count);
     }
 
-    #[cfg(feature = "db-sqlite-async")]
+    /// Rolls the open transaction back on the next use of the connection, since `Drop` cannot wait for the
+    /// database.
+    #[cfg(feature = "_async")]
+    pub(crate) fn roll_back_later(&self) {
+        self.defer(["ROLLBACK".into()]);
+        self.set_transaction_open(false);
+    }
+
+    #[cfg(feature = "_async")]
     pub(crate) fn set_transaction_open(&self, open: bool) {
         self.inner.transaction_open.store(open, Ordering::SeqCst);
+    }
+
+    /// Whether a transaction from `begin_transaction_async` is open.
+    #[cfg(feature = "_async")]
+    pub(crate) fn is_transaction_open(&self) -> bool {
+        self.inner.transaction_open.load(Ordering::SeqCst)
     }
 
     pub(crate) fn tracker(&self) -> MutexGuard<'_, Tracker> {
@@ -326,6 +346,8 @@ impl<C: SharedDriver> fmt::Debug for SharedConnection<C> {
 impl<C: SharedDriver> DataSource for SharedConnection<C> {
     type Target = Self;
 
+    const DATABASE: super::Database = C::DATABASE;
+
     fn target(&self) -> &Self {
         self
     }
@@ -412,7 +434,7 @@ impl<C: SharedDriver> SharedTransaction<C> {
 
     /// Marks whether a commit is running. While it is, dropping the transaction leaves unknown
     /// what the database kept.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub(crate) fn set_committing(&mut self, committing: bool) {
         self.committing = committing;
     }
@@ -437,7 +459,7 @@ impl SavepointStatement {
         let statement = match self {
             SavepointStatement::Create => "SAVEPOINT",
             SavepointStatement::RollBack => "ROLLBACK TO",
-            SavepointStatement::Release => "RELEASE",
+            SavepointStatement::Release => "RELEASE SAVEPOINT",
         };
         format!("{statement} linqrs_savepoint_{number}")
     }

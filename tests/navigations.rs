@@ -378,7 +378,7 @@ fn changes_find_their_rows_by_navigations() {
     assert_eq!(
         update.sql,
         format!(
-            r#"UPDATE "posts" SET "title" = COALESCE((SELECT "t0"."name" FROM "blogs" AS "t0" WHERE "t0"."id" = "posts"."blog_id"), $1) || $2 || "title", "stars" = (SELECT COALESCE(SUM("t1"."stars"), $3) FROM "posts" AS "t1" WHERE "t1"."blog_id" = (SELECT "t2"."id" FROM "blogs" AS "t2" WHERE "t2"."id" = "posts"."blog_id")) WHERE "id" IN {}"#,
+            r#"UPDATE "posts" SET "title" = COALESCE((SELECT "t0"."name" FROM "blogs" AS "t0" WHERE "t0"."id" = "posts"."blog_id"), $1) || $2 || "title", "stars" = (SELECT COALESCE(CAST(SUM("t1"."stars") AS BIGINT), $3) FROM "posts" AS "t1" WHERE "t1"."blog_id" = (SELECT "t2"."id" FROM "blogs" AS "t2" WHERE "t2"."id" = "posts"."blog_id")) WHERE "id" IN {}"#,
             ids.replace('?', "$4")
         )
     );

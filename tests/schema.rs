@@ -944,6 +944,64 @@ async fn creating_a_database_leaves_no_transaction_open_when_it_is_cancelled_whi
     }
 }
 
+// Seeding
+
+#[derive(DbContext)]
+#[db_context(use_seeding(seed), exclude_from_migrations("audit"))]
+struct Seeded {
+    user: Table<User, SharedConnection<rusqlite::Connection>>,
+}
+
+fn seed(db: &Seeded) -> Result<(), QueryError> {
+    if !query!(db.user.where_(|u| u.name == "admin").any()).execute()? {
+        db.user.add(&User { id: 0, name: "admin".into(), age: 1, email: None });
+        db.save_changes()?;
+    }
+    Ok(())
+}
+
+mod async_seeding {
+    use super::*;
+
+    #[derive(DbContext)]
+    #[db_context(use_async_seeding(self::seed))]
+    pub struct Seeded {
+        pub user: Table<User, SharedConnection<SqliteConnection>>,
+    }
+
+    async fn seed(db: &Seeded) -> Result<(), QueryError> {
+        if db.user.count_async().await? == 0 {
+            db.user.add(&User { id: 0, name: "admin".into(), age: 1, email: None });
+            db.save_changes_async().await?;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_new_database_is_seeded_once() {
+    let create = Migration::new("1", "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER NOT NULL, email TEXT)");
+    for by_migration in [false, true] {
+        let db = Seeded::new(SharedConnection::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let other = async_seeding::Seeded::new(SharedConnection::connect("sqlite::memory:").await.unwrap());
+        for _ in 0..2 {
+            if by_migration {
+                db.migrate(&[create]).unwrap();
+                other.migrate_async(&[create]).await.unwrap();
+            } else {
+                db.ensure_created().unwrap();
+                other.ensure_created_async().await.unwrap();
+            }
+            assert_eq!(db.user.count().execute().unwrap(), 1);
+            assert_eq!(other.user.count_async().await.unwrap(), 1);
+        }
+    }
+    // What the function returns is the error of the whole.
+    let db = Seeded::new(SharedConnection::new(rusqlite::Connection::open_in_memory().unwrap()));
+    assert!(db.migrate(&[Migration::new("1", "CREATE TABLE users (id INTEGER PRIMARY KEY)")]).is_err());
+    assert_eq!(db.applied_migrations().unwrap(), ["1"]);
+}
+
 // Names that exist already
 
 /// A table that a migration created under a name in another case.

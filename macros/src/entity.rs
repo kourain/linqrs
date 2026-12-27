@@ -23,6 +23,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let StructAttributes {
         table,
+        is_view,
         indexes: struct_indexes,
         foreign_keys: struct_foreign_keys,
         checks: mut table_checks,
@@ -43,6 +44,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let mut row_version = None;
     let mut column_types = Vec::new();
     let mut column_zeros = Vec::new();
+    let mut column_stores = Vec::new();
     let mut made = Made::default();
     let mut indexes = Vec::new();
     let mut foreign_keys = Vec::new();
@@ -95,7 +97,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         }
         indexes.extend(attributes.index.then(|| Index::of(name, false)));
         indexes.extend(attributes.unique.then(|| Index::of(name, true)));
-        foreign_keys.extend(attributes.foreign_key.clone().map(|principal| ForeignKey::of(name, principal, attributes.on_delete.clone())));
+        foreign_keys.extend(attributes.foreign_key.clone().map(|principal| ForeignKey::of(name, principal, attributes.principal_key.clone(), attributes.on_delete.clone())));
         if name.unraw() == "id" {
             id_field = Some(position);
         } else if name.unraw() == type_id {
@@ -109,6 +111,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         };
         column_types.push(quote!((#sql_type, <#ty as ::linqrs::query::FromRow>::NULLABLE)));
         column_zeros.push(quote!(<#ty as ::linqrs::query::FromRow>::SQL_ZERO));
+        column_stores.push(owned::store_of(attributes.sql_type.is_some(), ty));
         made.add(position, field, attributes)?;
         if let Some(condition) = &attributes.check {
             let name = format!("CK_{}_{column}", table.value());
@@ -230,11 +233,16 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let (is_missing, required) = (navigations.is_missing, navigations.required);
 
     // The columns of owned fields come after all others, so that these have the positions of their fields.
-    let (columns, types_constant, zeros_constant) = if owned_fields.is_empty() {
-        (quote!(&[#(#column_names),*]), quote!(&[#(#column_types),*]), quote!(&[#(#column_zeros),*]))
+    let (columns, types_constant, zeros_constant, stores_constant) = if owned_fields.is_empty() {
+        (quote!(&[#(#column_names),*]), quote!(&[#(#column_types),*]), quote!(&[#(#column_zeros),*]), quote!(&[#(#column_stores),*]))
     } else {
-        let lists = owned::lists(&column_names, &column_types, &column_zeros, &owned_fields);
-        (owned::names_of(&lists), owned::others_of(&lists, "types", quote!((&'static str, bool))), owned::others_of(&lists, "zeros", quote!(::core::option::Option<&'static str>)))
+        let lists = owned::lists(&column_names, &column_types, &column_zeros, &column_stores, &owned_fields);
+        (
+            owned::names_of(&lists),
+            owned::others_of(&lists, "types", quote!((&'static str, bool))),
+            owned::others_of(&lists, "zeros", quote!(::core::option::Option<&'static str>)),
+            owned::others_of(&lists, "stores", quote!((::linqrs::query::StoreType, bool))),
+        )
     };
     let owned_handles = owned_fields.iter().map(OwnedField::field);
     let owned_values = owned_fields.iter().zip(owned::widths(column_names.len(), &owned_fields)).map(|(field, first)| {
@@ -321,11 +329,13 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             type Key = #key_type;
             const KEY: &'static [usize] = &[#(#keys),*];
             const GENERATED: &'static [usize] = &[#(#generated),*];
+            const IS_VIEW: bool = #is_view;
             #(#temporary_key)*
             const CONCURRENCY_TOKENS: &'static [usize] = &[#(#tokens),*];
             const ROW_VERSION: ::core::option::Option<usize> = #row_version_position;
             const COLUMN_TYPES: &'static [(&'static str, bool)] = #types_constant;
             const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = #zeros_constant;
+            const COLUMN_STORES: &'static [(::linqrs::query::StoreType, bool)] = #stores_constant;
             #constraint_constants
             #checks
             #tables_between
@@ -398,9 +408,9 @@ impl Made {
             match (value, sql) {
                 (Some(value), _) => {
                     let value = given(value);
-                    quote!(::linqrs::query::macro_support::default_literal(&#value))
+                    quote!(::linqrs::query::ColumnDefault::Value(#value))
                 }
-                (_, sql) => quote!(::std::format!("({})", #sql)),
+                (_, sql) => quote!(::linqrs::query::ColumnDefault::Sql(::std::string::String::from(#sql))),
             },
         ));
         // `false` is a value of its own when the default is `true`, as in Entity Framework.
@@ -421,7 +431,7 @@ impl Made {
             quote! {
                 const DEFAULTS: &'static [usize] = &[#(#default_positions),*];
 
-                fn default_sql(position: usize) -> ::core::option::Option<::std::string::String> {
+                fn column_default(position: usize) -> ::core::option::Option<::linqrs::query::ColumnDefault> {
                     match position {
                         #(#default_positions => ::core::option::Option::Some(#defaults),)*
                         _ => ::core::option::Option::None,
@@ -501,6 +511,7 @@ struct FieldAttributes {
     index: bool,
     unique: bool,
     foreign_key: Option<Type>,
+    principal_key: Option<Ident>,
     on_delete: Option<Ident>,
     navigation: navigation::Options,
     /// An option that is about a column.
@@ -519,6 +530,7 @@ impl FieldAttributes {
 fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
     let mut found = FieldAttributes::default();
     let mut on_delete = None;
+    let mut principal_key = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("entity")) {
         attr.parse_nested_meta(|meta| {
             if found.navigation.parse(&meta)? {
@@ -575,19 +587,24 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
                     return Err(meta.error("a field has one `foreign_key`; `foreign_key(...)` on the struct declares another one"));
                 }
                 Ok(())
+            } else if meta.path.is_ident("principal_key") {
+                principal_key = Some(meta.path.span());
+                found.principal_key = Some(meta.value()?.parse()?);
+                Ok(())
             } else if meta.path.is_ident("on_delete") {
                 on_delete = Some(meta.path.span());
                 found.on_delete = Some(constraint::delete_behavior(&meta)?);
                 Ok(())
             } else {
                 Err(meta.error(
-                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `default = ...`, `default_sql = \"...\"`, `sentinel = ...`, `computed = \"...\"`, `stored`, `check = \"...\"`, `owned`, `navigation` or `auto_include`",
+                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...`, `principal_key = ...`, `on_delete = ...`, `default = ...`, `default_sql = \"...\"`, `sentinel = ...`, `computed = \"...\"`, `stored`, `check = \"...\"`, `owned`, `navigation` or `auto_include`",
                 ))
             }
         })?;
     }
-    match on_delete {
-        Some(place) if found.foreign_key.is_none() => Err(syn::Error::new(place, "`on_delete` needs a `foreign_key = ...` on the same field")),
+    match (on_delete, principal_key) {
+        (Some(place), _) if found.foreign_key.is_none() => Err(syn::Error::new(place, "`on_delete` needs a `foreign_key = ...` on the same field")),
+        (_, Some(place)) if found.foreign_key.is_none() => Err(syn::Error::new(place, "`principal_key` needs a `foreign_key = ...` on the same field")),
         _ => Ok(found),
     }
 }
@@ -596,6 +613,8 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
 #[derive(Default)]
 struct StructAttributes {
     table: Option<LitStr>,
+    /// Whether the table is a view, which someone else creates.
+    is_view: bool,
     indexes: Vec<Index>,
     foreign_keys: Vec<ForeignKey>,
     /// The names and conditions of the checks.
@@ -608,6 +627,10 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<StructAttributes> {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("table") {
                 found.table = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("view") {
+                found.table = Some(meta.value()?.parse()?);
+                found.is_view = true;
                 Ok(())
             } else if meta.path.is_ident("index") || meta.path.is_ident("unique") {
                 found.indexes.push(Index::parse(&meta, meta.path.is_ident("unique"))?);
@@ -623,9 +646,12 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<StructAttributes> {
                 found.checks.push((name, content.parse()?));
                 Ok(())
             } else {
-                Err(meta.error("expected `table = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`"))
+                Err(meta.error("expected `table = \"...\"`, `view = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`"))
             }
         })?;
+    }
+    if found.is_view && !(found.indexes.is_empty() && found.checks.is_empty()) {
+        return Err(syn::Error::new(found.table.span(), "a view has no indexes and checks: they belong to the tables that it reads"));
     }
     Ok(found)
 }

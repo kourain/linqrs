@@ -2,7 +2,7 @@ use proc_macro2::{Ident, Span, TokenStream};
 use quote::{ToTokens, quote};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Attribute, Data, DeriveInput, Field, Fields, GenericArgument, LitStr, PathArguments, Token, Type};
+use syn::{Attribute, Data, DeriveInput, Field, Fields, GenericArgument, LitStr, Path, PathArguments, Token, Type};
 
 use crate::entity::ungrouped;
 
@@ -57,24 +57,44 @@ fn is_parameter(field: &Field) -> syn::Result<bool> {
     Ok(is_parameter)
 }
 
-/// The tables that `#[db_context(exclude_from_migrations("..."))]` on the struct names.
-fn excluded_tables(attributes: &[Attribute]) -> syn::Result<Vec<LitStr>> {
-    let mut tables = Vec::new();
+/// The options of `#[db_context(...)]` on the struct.
+#[derive(Default)]
+struct Options {
+    /// The tables that `exclude_from_migrations("...")` names.
+    excluded: Vec<LitStr>,
+    /// The functions of `use_seeding(...)` and `use_async_seeding(...)`.
+    seeding: Option<Path>,
+    async_seeding: Option<Path>,
+}
+
+fn options(attributes: &[Attribute]) -> syn::Result<Options> {
+    let mut options = Options::default();
     for attribute in attributes.iter().filter(is_db_context) {
         attribute.parse_nested_meta(|meta| {
             if meta.path.is_ident("parameter") {
                 return Err(meta.error("`#[db_context(parameter)]` belongs on a field"));
             }
-            if !meta.path.is_ident("exclude_from_migrations") {
-                return Err(meta.error("expected `exclude_from_migrations(\"table\")`"));
-            }
+            let seeding = match meta.path.get_ident() {
+                Some(name) if name == "use_seeding" => Some(&mut options.seeding),
+                Some(name) if name == "use_async_seeding" => Some(&mut options.async_seeding),
+                Some(name) if name == "exclude_from_migrations" => None,
+                _ => return Err(meta.error("expected `exclude_from_migrations(\"table\")`, `use_seeding(function)` or `use_async_seeding(function)`")),
+            };
             let content;
             syn::parenthesized!(content in meta.input);
-            tables.extend(Punctuated::<LitStr, Token![,]>::parse_terminated(&content)?);
-            Ok(())
+            match seeding {
+                Some(function) => match function.replace(content.parse()?) {
+                    Some(_) => Err(meta.error("a context has one function for this")),
+                    None => Ok(()),
+                },
+                None => {
+                    options.excluded.extend(Punctuated::<LitStr, Token![,]>::parse_terminated(&content)?);
+                    Ok(())
+                }
+            }
         })?;
     }
-    Ok(tables)
+    Ok(options)
 }
 
 /// Implements `DbContext` for a struct of tables on one source, and adds `new(source)`, which
@@ -91,7 +111,21 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         _ => return Err(syn::Error::new(ident.span(), "`#[derive(DbContext)]` supports structs only")),
     };
 
-    let excluded = excluded_tables(&input.attrs)?;
+    let Options { excluded, seeding, async_seeding } = options(&input.attrs)?;
+    let seeding = seeding.map(|function| {
+        quote! {
+            fn run_seeding(&self) -> ::core::result::Result<(), ::linqrs::query::QueryError> {
+                #function(self)
+            }
+        }
+    });
+    let async_seeding = async_seeding.map(|function| {
+        quote! {
+            fn run_async_seeding(&self) -> impl ::core::future::Future<Output = ::core::result::Result<(), ::linqrs::query::QueryError>> {
+                #function(self)
+            }
+        }
+    });
 
     // Every table must run on the same source, the type of the context's `new` parameter.
     let mut source: Option<&Type> = None;
@@ -190,6 +224,10 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             fn excluded_from_migrations() -> &'static [&'static str] {
                 &[#(#excluded),*]
             }
+
+            #seeding
+
+            #async_seeding
         }
     })
 }
@@ -229,6 +267,8 @@ mod tests {
     #[test]
     fn options_that_do_nothing_are_errors() {
         assert_eq!(error(parse_quote!(struct Db { user: Table<User, Source>, #[db_context(param)] tenant: i64 })), "expected `parameter`");
+        assert!(error(parse_quote!(#[db_context(seeding(seed))] struct Db { user: Table<User, Source> })).contains("`use_seeding(function)`"));
+        assert_eq!(error(parse_quote!(#[db_context(use_seeding(a), use_seeding(b))] struct Db { user: Table<User, Source> })), "a context has one function for this");
         assert_eq!(error(parse_quote!(struct Db { user: Table<User, Source>, #[db_context] tenant: i64 })), "expected attribute arguments in parentheses: #[db_context(...)]");
     }
 }

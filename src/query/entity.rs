@@ -191,6 +191,15 @@ pub trait EntityValues: Entity {
     /// `#[entity(sql_type = "...")]` sets, and nullable for an `Option`.
     const COLUMN_TYPES: &'static [(&'static str, bool)] = &[];
 
+    /// Whether [`TABLE`](Entity::TABLE) is a view, from `#[entity(view = "...")]`, which `ensure_created` and
+    /// `add_migration` do not create.
+    #[doc(hidden)]
+    const IS_VIEW: bool = false;
+
+    /// What each column holds, in the order of [`COLUMNS`](Entity::COLUMNS), for databases with more types than SQLite.
+    #[doc(hidden)]
+    const COLUMN_STORES: &'static [super::row::ColumnStore] = &[];
+
     /// The [`SQL_ZERO`](super::FromValue::SQL_ZERO) of each column, in the order of
     /// [`COLUMNS`](Entity::COLUMNS), for `add_migration`.
     #[doc(hidden)]
@@ -219,9 +228,9 @@ pub trait EntityValues: Entity {
     #[doc(hidden)]
     const CHECKS: &'static [(&'static str, &'static str)] = &[];
 
-    /// The SQL of the default of the column at `position`, as it stands after `DEFAULT`.
+    /// The default of the column at `position`.
     #[doc(hidden)]
-    fn default_sql(position: usize) -> Option<String> {
+    fn column_default(position: usize) -> Option<super::ColumnDefault> {
         let _ = position;
         None
     }

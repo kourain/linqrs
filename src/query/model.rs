@@ -158,6 +158,9 @@ impl QueryModel {
     /// from.
     pub(crate) fn own_expressions_mut(&mut self, change: &mut dyn FnMut(&mut Node)) {
         self.source.conditions_mut(&mut |on, _| change(on));
+        if let Source::Elements { list, .. } = &mut self.source {
+            change(list);
+        }
         self.expressions_beside_source_mut(change);
     }
 
@@ -191,6 +194,18 @@ impl QueryModel {
 
 #[cfg(feature = "sql")]
 impl QueryModel {
+    /// Whether the query, or one in it, reads the elements of a list in a document.
+    pub(crate) fn has_elements(&self) -> bool {
+        fn is_in(node: &Node) -> bool {
+            let is_query = matches!(node, Node::Subquery(query) | Node::Exists { query, .. } | Node::InQuery { query, .. } if query.has_elements());
+            is_query || node.children().into_iter().any(is_in)
+        }
+
+        let mut found = self.source.has_elements();
+        self.expressions(&mut |node| found = found || is_in(node));
+        found
+    }
+
     /// Whether the query, or one in it, may read `table`: what SQL written by hand reads is not known.
     pub(crate) fn reads(&self, table: &str) -> bool {
         let mut reads = self.source.reads(table);
@@ -201,11 +216,23 @@ impl QueryModel {
 
 #[cfg(feature = "sql")]
 impl Source {
+    /// Whether some of the rows are the elements of a list in a document.
+    fn has_elements(&self) -> bool {
+        match self {
+            Source::Elements { .. } => true,
+            Source::Table { .. } | Source::Sql { .. } => false,
+            Source::Subquery { query, .. } => query.source.has_elements(),
+            Source::Join { left, right, .. } => left.has_elements() || right.has_elements(),
+            Source::Compound { left, right, .. } => left.source.has_elements() || right.source.has_elements(),
+        }
+    }
+
     /// Whether the rows may come from `table`, without the subqueries in expressions.
     fn reads(&self, table: &str) -> bool {
         match self {
             Source::Table { name, .. } => name.eq_ignore_ascii_case(table),
             Source::Sql { .. } => true,
+            Source::Elements { .. } => false,
             Source::Subquery { query, .. } => query.source.reads(table),
             Source::Join { left, right, .. } => left.reads(table) || right.reads(table),
             Source::Compound { left, right, .. } => left.source.reads(table) || right.source.reads(table),
@@ -258,12 +285,20 @@ pub enum Source {
         /// although the SQL may lack one of them: the translators of this crate qualify them.
         alias: Option<u8>,
     },
+    /// The elements of a list in a JSON document of a query around this one, from `p.items.any()`. Each is a
+    /// document in the column `value`.
+    Elements {
+        list: Box<Node>,
+        /// The position in a join.
+        alias: Option<u8>,
+    },
 }
 
 impl Source {
     fn expressions(&self, visit: &mut dyn FnMut(&Node)) {
         match self {
             Source::Table { .. } | Source::Sql { .. } => {}
+            Source::Elements { list, .. } => visit(list),
             Source::Subquery { query, .. } => query.expressions(visit),
             Source::Join { left, right, on, .. } => {
                 left.expressions(visit);
@@ -288,7 +323,7 @@ impl Source {
     /// The position of the table or subquery in a join.
     pub(crate) fn position(&self) -> u8 {
         match self {
-            Source::Table { alias, .. } | Source::Subquery { alias, .. } | Source::Sql { alias, .. } => alias.unwrap_or(0),
+            Source::Table { alias, .. } | Source::Subquery { alias, .. } | Source::Sql { alias, .. } | Source::Elements { alias, .. } => alias.unwrap_or(0),
             Source::Join { .. } | Source::Compound { .. } => 0,
         }
     }
@@ -296,7 +331,7 @@ impl Source {
     /// Calls `change` with the queries that this reads from, without those that they read from.
     pub(crate) fn queries_mut(&mut self, change: &mut dyn FnMut(&mut QueryModel)) {
         match self {
-            Source::Table { .. } | Source::Sql { .. } => {}
+            Source::Table { .. } | Source::Sql { .. } | Source::Elements { .. } => {}
             Source::Subquery { query, .. } => change(query),
             Source::Join { left, right, .. } => {
                 left.queries_mut(change);

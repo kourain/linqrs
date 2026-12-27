@@ -3,7 +3,7 @@
 //! wrote. It has no lock and no connection: a `SharedConnection` keeps one behind a mutex.
 
 // Only the database drivers use the parts that save.
-#![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
+#![cfg_attr(not(any(feature = "db-sqlite", feature = "_async")), allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -301,6 +301,23 @@ impl Save {
         }
         self.returned.extend(change.returning_slot().map(|slot| (Arc::clone(slot), returned)));
         Ok(())
+    }
+
+    /// How many changes from `position` on one `INSERT` can write, at most `most`. Those that refer to a row of the
+    /// same statement wait for its key.
+    #[cfg(feature = "_async")]
+    pub(crate) fn insertable(&mut self, position: usize, most: usize) -> usize {
+        let mut count = 1;
+        while count < most && position + count < self.changes.len() && self.change(position + count).is_ok() && self.changes[position].goes_with(&self.changes[position + count]) {
+            count += 1;
+        }
+        count
+    }
+
+    /// One `INSERT` for `count` changes from `position` on.
+    #[cfg(feature = "_async")]
+    pub(crate) fn insert_all<D: super::Dialect + ?Sized>(&self, position: usize, count: usize, dialect: &D) -> super::SqlQuery {
+        Change::insert_all(&self.changes[position..position + count].iter().collect::<Vec<_>>(), dialect)
     }
 
     /// The error of the change at `position`, which found no row.
@@ -1334,13 +1351,13 @@ impl Tracker {
     }
 
     /// Records that the statement that commits `save` is about to run.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub(crate) fn start_commit(&mut self, save: Save) {
         self.committing = Some(save);
     }
 
     /// Whether a save is committing, or was cancelled while it did.
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub(crate) fn is_committing(&self) -> bool {
         self.committing.is_some()
     }
@@ -1364,6 +1381,12 @@ impl Tracker {
     /// The number of the last savepoint that the program has named `name`. Names have no case, as in SQLite.
     pub(crate) fn savepoint(&self, name: &str) -> Option<u64> {
         self.levels.iter().skip(1).rev().find(|level| level.name.eq_ignore_ascii_case(name)).map(|level| level.number)
+    }
+
+    /// Whether there is a savepoint with this number.
+    #[cfg(feature = "_async")]
+    pub(crate) fn has_savepoint(&self, number: u64) -> bool {
+        self.levels.iter().skip(1).any(|level| level.number == number)
     }
 
     pub(crate) fn create_savepoint(&mut self, name: &str, number: u64) {

@@ -65,7 +65,11 @@ mod time_types {
             return parse_date_time(text).map(PlainDateTime::assume_utc);
         }
         let (date, time) = text.split_once([' ', 'T'])?;
-        let (time, offset) = time.split_at(time.find(['+', '-'])?);
+        // One without an offset is in UTC, as from Entity Framework 10 on.
+        let Some(place) = time.find(['+', '-']) else {
+            return parse_date_time(text).map(PlainDateTime::assume_utc);
+        };
+        let (time, offset) = time.split_at(place);
         Some(OffsetDateTime::new_in_offset(parse_date(date)?, parse_time(time)?, UtcOffset::parse(offset, &OFFSET).ok()?))
     }
 
@@ -95,6 +99,8 @@ mod time_types {
     impl FromValue for PlainDateTime {
         const SQL_TYPE: &'static str = "TEXT";
 
+        const STORE: crate::query::StoreType = crate::query::StoreType::DateTime;
+
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, parse_date_time)
         }
@@ -111,6 +117,8 @@ mod time_types {
     /// Reads a time without an offset as UTC, and converts one with an offset to UTC.
     impl FromValue for UtcDateTime {
         const SQL_TYPE: &'static str = "TEXT";
+
+        const STORE: crate::query::StoreType = crate::query::StoreType::Instant;
 
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, |text| match parse_date_time(text) {
@@ -138,6 +146,8 @@ mod time_types {
 
         const SQL_TYPE: &'static str = "TEXT";
 
+        const STORE: crate::query::StoreType = crate::query::StoreType::Instant;
+
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, parse_with_offset)
         }
@@ -152,6 +162,8 @@ mod time_types {
 
     impl FromValue for Date {
         const SQL_TYPE: &'static str = "TEXT";
+
+        const STORE: crate::query::StoreType = crate::query::StoreType::Date;
 
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, parse_date)
@@ -199,9 +211,15 @@ mod time_types {
 
         const SQL_TYPE: &'static str = "TEXT";
 
+        const STORE: crate::query::StoreType = crate::query::StoreType::Duration;
+
         const SQL_ZERO: Option<&'static str> = Some("'00:00:00'");
 
         fn from_value(value: Value) -> Result<Self, Value> {
+            // What a database calculates that has no type for more than 838 hours.
+            if let Value::Int(microseconds) = value {
+                return Ok(Duration::microseconds(microseconds));
+            }
             parsed(value, parse_duration)
         }
     }
@@ -303,6 +321,8 @@ mod time_types {
     impl FromValue for Month {
         const SQL_TYPE: &'static str = "INTEGER";
 
+        const STORE: crate::query::StoreType = crate::query::StoreType::Int32;
+
         fn from_value(value: Value) -> Result<Self, Value> {
             u8::from_value(value).and_then(|number| Month::try_from(number).map_err(|_| Value::Int(number.into())))
         }
@@ -317,6 +337,8 @@ mod time_types {
 
     impl FromValue for Weekday {
         const SQL_TYPE: &'static str = "INTEGER";
+
+        const STORE: crate::query::StoreType = crate::query::StoreType::Int32;
 
         fn from_value(value: Value) -> Result<Self, Value> {
             match u8::from_value(value)? {
@@ -335,6 +357,8 @@ mod time_types {
 
     impl FromValue for Time {
         const SQL_TYPE: &'static str = "TEXT";
+
+        const STORE: crate::query::StoreType = crate::query::StoreType::Time;
 
         fn from_value(value: Value) -> Result<Self, Value> {
             parsed(value, parse_time)
@@ -363,6 +387,8 @@ mod uuid_types {
     /// Microsoft.Data.Sqlite writes for a `Guid` bound as a blob.
     impl FromValue for Uuid {
         const SQL_TYPE: &'static str = "TEXT";
+
+        const STORE: crate::query::StoreType = crate::query::StoreType::Uuid;
 
         fn from_value(value: Value) -> Result<Self, Value> {
             match value {
@@ -417,6 +443,8 @@ mod decimal_types {
         const KIND: ValueKind = ValueKind::Decimal;
 
         const SQL_TYPE: &'static str = "TEXT";
+
+        const STORE: crate::query::StoreType = crate::query::StoreType::Decimal;
 
         const SQL_ZERO: Option<&'static str> = Some("'0.0'");
 

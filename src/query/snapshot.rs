@@ -349,7 +349,7 @@ pub(crate) struct Related {
     pub(crate) navigation: usize,
     /// The columns of the foreign key with which the holder refers to it. `None` when it refers to the
     /// holder.
-    pub(crate) foreign_key: Option<&'static [usize]>,
+    pub(crate) foreign_key: Option<(&'static [usize], &'static [usize])>,
     /// Whether the navigation held it before, but not when the context last saw the holder.
     pub(crate) is_earlier: bool,
     pub(crate) snapshot: Arc<Snapshot>,
@@ -366,7 +366,7 @@ impl Related {
     pub(crate) fn new(navigation: usize, link: Link, snapshot: Arc<Snapshot>) -> Self {
         Related {
             navigation,
-            foreign_key: link.on_dependent.then_some(link.entity),
+            foreign_key: link.on_dependent.then_some((link.entity, link.related)),
             is_earlier: false,
             snapshot,
         }
@@ -746,7 +746,7 @@ impl Snapshot {
     /// Whether the entity refers to `related`, which one of its navigations held, or that refers to it.
     pub(crate) fn is_related_to(&self, related: &Related) -> bool {
         let is_key = |(&column, &key): (&usize, &usize)| related.snapshot.is_current(key, &self.values[column]) || is_same(&self.values[column], &related.snapshot.values[key]);
-        related.foreign_key.is_none_or(|columns| columns.iter().zip(related.snapshot.entity.key).all(is_key))
+        related.foreign_key.is_none_or(|(columns, keys)| columns.iter().zip(keys).all(is_key))
     }
 }
 

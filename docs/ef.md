@@ -2,7 +2,7 @@
 
 `linqrs` gives Rust the data layer that an ASP.NET Core developer knows: a `DbContext` with its tables, LINQ queries, change tracking, `SaveChanges`, `Include` and migrations. It follows Entity Framework Core 10, and every operation that reaches the database has a blocking and an async form. This page sets each part of Entity Framework beside its Rust form, and says where the two differ and why.
 
-Queries run on SQLite. For PostgreSQL and MySQL, the crate writes the SQL and you run it. The [README](../README.md#running-queries) explains each feature at length, and [LINQ on iterators](linq_iterator.md) covers LINQ on lists in memory.
+Queries run on SQLite, [PostgreSQL](../README.md#postgresql) and [MySQL](../README.md#mysql). The [README](../README.md#running-queries) explains each feature at length, and [LINQ on iterators](linq_iterator.md) covers LINQ on lists in memory.
 
 | Part | What it covers |
 | --- | --- |
@@ -29,6 +29,8 @@ No Cargo feature is on by default. Choose the blocking driver, the async one or 
 [dependencies]
 linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite-async"] }    # async, with sqlx and Tokio
 # linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite"] }        # blocking, with rusqlite
+# linqrs = { path = "../linqrs", features = ["dbctx", "db-postgres"] }      # PostgreSQL, async and blocking
+# linqrs = { path = "../linqrs", features = ["dbctx", "db-mysql"] }         # MySQL, async and blocking
 ```
 
 ```rust
@@ -135,7 +137,10 @@ A query also runs without a context: `User::query()` starts it, and `to_list_on(
 | `p.CreatedAt.AddMonths(1)`, `AddYears(1)` | `functions::add_months(p.created_at, 1)`, `functions::add_years(p.created_at, 1)` | The crate `time` has no such method. January 31 becomes February 29, as in .NET, and March 2 in Entity Framework on SQLite. |
 | `p.Ended - p.Started > TimeSpan.FromHours(2)` | `p.ended - p.started > Duration::hours(2)` | Entity Framework cannot translate it on SQLite. |
 | `p.SentAt.Value.Year` | `p.sent_at.unwrap().year()` | `NULL` without a value, and no panic. |
-| `(double)u.Age`, `Math.Abs(u.Age)` | `u.age as f64`, `u.age.abs()` | Also `round`, `floor`, `ceil`, `sqrt`, `powi` and `powf`. |
+| `(double)u.Age`, `Math.Abs(u.Age)` | `u.age as f64`, `u.age.abs()` | Also `round`, `floor`, `ceil`, `trunc`, `sqrt`, `powi`, `powf`, `exp`, `ln`, `log10`, `signum` and the trigonometric functions. |
+| `Math.Max(u.Age, 18)`, `EF.Functions.Greatest(...)` | `u.age.max(18)`, `min` | Methods of the value, as in Rust, also for dates and durations. |
+| `u.Name.IndexOf("a")` | `u.name.find("a")` | An `Option` instead of -1, counted in characters. |
+| `string.Join(", ", g.Select(u => u.Name))` | `g.join_text(\|u\| u.name, ", ")` | A method of the group. |
 
 ### Subqueries
 
@@ -244,6 +249,7 @@ A context on a `SharedConnection` tracks the entities that its queries return.
 | `db.Users.Update(user)` for an entity that is not tracked | `db.user.update(&user)` | The same: all columns are written. |
 | `db.Users.Remove(user)` | `db.user.remove(&user)` | The same. |
 | `db.SaveChanges()` | `db.save_changes()`, `db.save_changes_async()` | All changes or none. Rows are written in the order that foreign keys and unique indexes need, as in Entity Framework. |
+| New rows are sent together | On PostgreSQL and MySQL, up to 512 rows of one table go in one `INSERT` | Updates and deletes are sent one by one, since the drivers cannot send several statements with values at once. SQLite runs in the process, so there is nothing to save. |
 | `db.Users.AsNoTracking()` | `db.user.as_no_tracking()` | The same. |
 | `db.Entry(user).Reload()` | `db.user.reload(&mut user)`, `db.user.reload_async(&mut user)` | It returns `false` when the row is gone. |
 | `db.Entry(user).State = EntityState.Detached` | `db.user.detach(&user)` | The same. |
@@ -383,16 +389,21 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | --- | --- | --- |
 | `db.Database.EnsureCreated()` | `db.ensure_created()`, `db.ensure_created_async()` | It creates each table that is missing. Entity Framework does nothing when the database has any table. |
 | `db.Database.EnsureDeleted()` | `db.ensure_deleted()`, `db.ensure_deleted_async()` | It drops all tables and views. Entity Framework deletes the file, which an open connection does not allow here. |
+| `UseSeeding(...)`, `UseAsyncSeeding(...)` | `#[db_context(use_seeding(seed))]`, `use_async_seeding` | On the context. The function only gets the context, and not whether something was created. |
 | `db.Database.Migrate()` | `db.migrate(MIGRATIONS)`, `db.migrate_async(MIGRATIONS)` | A migration is SQL, in a file or in the program. |
-| `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list` and `has-pending-model-changes`. |
-| `dotnet ef database update` | `cargo linqrs database update` | Only to the last migration: there is no `Down`, so add another migration to take one back. |
-| `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. |
+| `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list`, `script` and `has-pending-model-changes`. |
+| `dotnet ef database update` | `cargo linqrs database update` | Also `database update add_stars` and `database update 0`, forward or back. The way back is a file `....down.sql` beside the migration. |
+| `Migrator.Migrate("AddStars")` | `db.migrate_to(MIGRATIONS, "add_stars")`, `migrate_to_async` | On the context. |
+| `dotnet ef dbcontext scaffold "..." Npgsql...` | `cargo linqrs dbcontext scaffold postgres://...` | It writes one file, with attributes on the structs. The URL tells the database. |
+| `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For PostgreSQL and MySQL, comments in the migrations are the snapshot. |
 | A renamed property | `--rename blogs.title=name` | Entity Framework guesses that it is a rename. Here you say so, since a wrong guess puts the values into another column. |
 | A migration that loses data has a warning | It needs `--allow-data-loss` | So that no table is dropped by accident. |
+| `HasNoKey().ToView("writer_pages")` | `#[entity(view = "writer_pages")]` | The view itself is SQL in a migration, as in Entity Framework. |
 | `ExcludeFromMigrations()` | `#[db_context(exclude_from_migrations("audit"))]` | On the context. |
 | `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. |
 | `[Index(nameof(Name))]`, `HasIndex(...).IsUnique()` | `#[entity(index)]`, `#[entity(unique)]` | On a field, or on the struct for several fields: `#[entity(index(blog_id, descending(stars)))]`. |
 | `HasOne<Blog>().WithMany().HasForeignKey(p => p.BlogId)` | `#[entity(foreign_key = Blog)]` | On the field. The type is checked when the program is compiled. |
+| `HasForeignKey(c => c.CountryCode).HasPrincipalKey(c => c.Code)`, `HasAlternateKey(c => c.Code)` | `#[entity(foreign_key = Country, principal_key = code)]`, and `#[entity(unique)]` on `code` | The alternate key is a unique index and not a unique constraint, `IX_countries_code` and not `AK_countries_code`. Entity Framework refuses to change its value. Here it can change, and the database refuses that while a row refers to it. |
 | `HasDefaultValue(3)`, `HasDefaultValueSql("...")`, `HasSentinel(-1)` | `#[entity(default = 3)]`, `default_sql = "..."`, `sentinel = -1` | `add` leaves the column out while the field has its `Default`, as Entity Framework does for `default(T)`. An empty text is "not set" too, where Entity Framework takes `null`. A key cannot have one. |
 | `HasComputedColumnSql("price * 2", stored: true)` | `#[entity(computed = "price * 2", stored)]` | The column has the type of the field, so that decimals compare. |
 | `HasCheckConstraint("CK_price", "price >= 0")` | `#[entity(check("CK_price", "price >= 0"))]`, or `check = "price >= 0"` on the field | The one of a field is named after the table and the column. |
@@ -416,7 +427,7 @@ Each migration runs in a transaction of its own. The names of keys, indexes and 
 
 ## Column types
 
-Values are stored as Entity Framework stores them on SQLite, so an ASP.NET Core application and a Rust one can use the same database.
+Values are stored as Entity Framework stores them, on SQLite as text where it has no type, and on PostgreSQL and MySQL with the types of [Npgsql](../README.md#postgresql) and [Pomelo](../README.md#mysql), so an ASP.NET Core application and a Rust one can use the same database.
 
 | .NET | Rust | Difference and reason |
 | --- | --- | --- |
@@ -431,6 +442,7 @@ Values are stored as Entity Framework stores them on SQLite, so an ASP.NET Core 
 | Inheritance in one table, `OfType<Card>()` | An enum with `#[derive(Owned)]`, `matches!(o.payment, Payment::Card { .. })` | Rust has no inheritance: what all have in common is in the entity, and the rest in the variants. |
 | `HasConversion<string>()` | `#[db_enum(text)]` on the enum | It applies to the enum in every column, not to one property. |
 | `[Flags] enum`, `HasFlag` | `BitFlags<T>`, `contains` | Feature `enumflags2`, a crate for sets of flags, which Rust enums are not. |
+| `List<string>`, `ComplexProperty(...).ToJson()` | `Json<Vec<String>>`, `Json<Details>` | Feature `json`. With `#[derive(JsonType)]` on `Details`, closures use what is in the document: `p.details.author.name`, `p.tags[0]`, `p.details.items.where_(\|i\| i.price > 9.5).any()` and `p.details.views.set(5)`. `update` writes the values that have changed, and a list as a whole. |
 | `HasConversion(...)` with your own functions | `FromValue` and `SqlValue` for a type of your own | The conversion belongs to the type, not to one property. |
 | `[Column("full_name", TypeName = "TEXT")]` | `#[entity(column = "full_name", sql_type = "TEXT")]` | The type is only used to create the column. |
 
@@ -455,10 +467,14 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 
 ## What is missing
 
+The README has [the whole list](../README.md#what-is-not-there-yet), with what is only there in part and what has not been tried.
+
 | Entity Framework | Instead |
 | --- | --- |
-| Queries on PostgreSQL, MySQL and other databases | `to_sql(&Postgres)`, `to_sql(&MySql)` or `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Executor` or `AsyncExecutor`. |
+| Queries on SQL Server and other databases | `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Dialect` and `Executor` or `AsyncExecutor`. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
-| `Down` of a migration, `migrations script`, `migrations bundle` | Another migration that takes the change back. The migrations are SQL files already. |
+| `migrations bundle`, `migrations script --idempotent` | The program itself, which calls `migrate`, or `cargo linqrs database update`. |
+| `HasData(...)` | [`use_seeding`](../README.md#seeding), or `INSERT` in a migration. |
+| `OwnsMany(...)` | `Json<Vec<Item>>`, or an entity with a foreign key. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |
 

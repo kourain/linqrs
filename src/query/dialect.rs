@@ -1,4 +1,5 @@
-use super::{DateMath, DatePart, NumberType, ValueKind};
+use super::stored_times::{DAY, date_time_text, parse_date_time, parse_interval};
+use super::{DateMath, DatePart, DurationUnit, Function, JsonFunction, NumberType, StoreType, Value, ValueKind};
 
 /// SQL syntax that differs between databases.
 pub trait Dialect {
@@ -116,40 +117,240 @@ pub trait Dialect {
     /// ```
     fn date_part(&self, part: DatePart, operand: &str, kind: ValueKind) -> String {
         let _ = kind;
-        let integer = |field: &str| format!("CAST(EXTRACT({field} FROM {operand}) AS INTEGER)");
-        // The seconds count too in these.
-        let fraction = || format!("{} % 1000000", integer("MICROSECONDS"));
-        match part {
-            DatePart::Year => integer("YEAR"),
-            DatePart::Month => integer("MONTH"),
-            DatePart::Day => integer("DAY"),
-            DatePart::Ordinal => integer("DOY"),
-            DatePart::Weekday => integer("DOW"),
-            DatePart::Hour => integer("HOUR"),
-            DatePart::Minute => integer("MINUTE"),
-            // A cast rounds a fraction.
-            DatePart::Second => format!("CAST(TRUNC(EXTRACT(SECOND FROM {operand})) AS INTEGER)"),
-            DatePart::Millisecond => format!("({} / 1000)", fraction()),
-            DatePart::Microsecond => format!("({})", fraction()),
-            DatePart::Nanosecond => format!("({} * 1000)", fraction()),
-            DatePart::Date => format!("CAST({operand} AS DATE)"),
-            DatePart::Time => format!("CAST({operand} AS TIME)"),
-        }
+        date_part(part, operand)
     }
 
     /// The SQL expression that calculates with dates, times and durations, or `None` when this crate does not
-    /// calculate with them on the database: a query that does then panics when it becomes SQL. That is so for
-    /// PostgreSQL and MySQL. On SQLite, it is a function that this crate defines on the connection.
+    /// calculate with them on the database: a query that does then panics when it becomes SQL.
+    /// On SQLite, it is a function that this crate defines on the connection. `of` tells what the date or time
+    /// is: a [`StoreType::Date`], [`Time`](StoreType::Time), [`DateTime`](StoreType::DateTime) or
+    /// [`Instant`](StoreType::Instant), or a [`Duration`](StoreType::Duration) where there is only one.
     ///
     /// ```no_run
-    /// use linqrs::query::{DateMath, Dialect, Postgres, Sqlite};
+    /// use linqrs::query::{DateMath, Dialect, MySql, Postgres, Sqlite, StoreType};
     ///
-    /// assert_eq!(Sqlite.date_math(DateMath::After, &["a", "b"]).unwrap(), "linqrs_date_add(a, b)");
-    /// assert_eq!(Postgres.date_math(DateMath::After, &["a", "b"]), None);
+    /// assert_eq!(Sqlite.date_math(DateMath::After, &["a", "b"], StoreType::DateTime).unwrap(), "linqrs_date_add(a, b)");
+    /// assert_eq!(Postgres.date_math(DateMath::After, &["a", "b"], StoreType::DateTime).unwrap(), "(a + b)");
+    /// assert_eq!(MySql.date_math(DateMath::After, &["a", "b"], StoreType::DateTime).unwrap(), "DATE_ADD(a, INTERVAL b MICROSECOND)");
     /// ```
-    fn date_math(&self, math: DateMath, operands: &[&str]) -> Option<String> {
-        let _ = (math, operands);
+    fn date_math(&self, math: DateMath, operands: &[&str], of: StoreType) -> Option<String> {
+        let _ = (math, operands, of);
         None
+    }
+
+    /// The rows of the elements of the JSON list `list` for `FROM`, without a name of its own, or `None` when the database
+    /// has none. Each element is a document in the only column `value`, which is quoted.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.json_elements("a", "\"value\"").unwrap(), "JSON_EACH(a)");
+    /// ```
+    fn json_elements(&self, list: &str, value: &str) -> Option<String> {
+        let _ = (list, value);
+        None
+    }
+
+    /// What comes after `SELECT` in a subquery that reads the elements of a list, also in one of its own, with a space at
+    /// its end. MySQL needs a hint there, and otherwise finds none.
+    fn hint_for_elements(&self) -> &'static str {
+        ""
+    }
+
+    /// The JSON `document` of a column with other `parts`, each a path as a literal text and a document, when it has all of
+    /// them already, and otherwise the document `whole`: what `update` writes when a part of a document has changed. The
+    /// parts and `whole` are texts, and come in this order. `None` makes `update` write the document as a whole.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Sqlite};
+    ///
+    /// let sql = Sqlite.json_with_parts("a", &[("'$.b'", "?")], "?").unwrap();
+    /// assert_eq!(sql, "CASE WHEN JSON_TYPE(a, '$.b') IS NOT NULL THEN JSON_SET(a, '$.b', JSON(?)) ELSE ? END");
+    /// ```
+    fn json_with_parts(&self, document: &str, parts: &[(&str, &str)], whole: &str) -> Option<String> {
+        let _ = (document, parts, whole);
+        None
+    }
+
+    /// The SQL expression that asks a JSON document, the first of the `operands`, or `None` when the database cannot. The
+    /// second one is an element as a document, or a path as a literal text. The answer is `of`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, JsonFunction, MySql, Postgres, Sqlite, StoreType};
+    ///
+    /// assert_eq!(Sqlite.json(JsonFunction::Length, &["a"], StoreType::Int32).unwrap(), "JSON_ARRAY_LENGTH(a)");
+    /// assert_eq!(Postgres.json(JsonFunction::Contains, &["a", "$1"], StoreType::Bool).unwrap(), "(a @> CAST($1 AS JSONB))");
+    /// assert_eq!(MySql.json(JsonFunction::Contains, &["a", "?"], StoreType::Bool).unwrap(), "JSON_CONTAINS(a, ?)");
+    /// ```
+    fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
+        let _ = (function, operands, of);
+        None
+    }
+
+    /// The sum of `argument`, whose values are `of`. PostgreSQL adds up a `bigint` as `numeric`, which becomes a `bigint`
+    /// again, as in Entity Framework.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite, StoreType};
+    ///
+    /// assert_eq!(Sqlite.sum("a", StoreType::Int64), "SUM(a)");
+    /// assert_eq!(Postgres.sum("a", StoreType::Int64), "CAST(SUM(a) AS BIGINT)");
+    /// ```
+    fn sum(&self, argument: &str, of: StoreType) -> String {
+        let _ = of;
+        format!("SUM({argument})")
+    }
+
+    /// The SQL of a function whose name or result differs from that of most databases, or `None`. The result is `of`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Function, MySql, Postgres, Sqlite, StoreType};
+    ///
+    /// assert_eq!(Sqlite.function(Function::Least, &["a", "b"], StoreType::Int32).unwrap(), "MIN(a, b)");
+    /// assert_eq!(MySql.function(Function::Truncate, &["a"], StoreType::Float64).unwrap(), "TRUNCATE(a, 0)");
+    /// assert_eq!(Postgres.function(Function::Least, &["a", "b"], StoreType::Int32), None);
+    /// ```
+    fn function(&self, function: Function, operands: &[&str], of: StoreType) -> Option<String> {
+        let _ = (function, operands, of);
+        None
+    }
+
+    /// The texts of a group in one, with `separator` between them.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.join_text("a", "?"), "GROUP_CONCAT(a, ?)");
+    /// assert_eq!(Postgres.join_text("a", "$1"), "STRING_AGG(a, $1)");
+    /// assert_eq!(MySql.join_text("a", "0x2c"), "GROUP_CONCAT(a SEPARATOR 0x2c)");
+    /// ```
+    fn join_text(&self, text: &str, separator: &str) -> String {
+        format!("STRING_AGG({text}, {separator})")
+    }
+
+    /// The average of `argument` as a `double`.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.average("a"), "AVG(a)");
+    /// assert_eq!(Postgres.average("a"), "CAST(AVG(a) AS DOUBLE PRECISION)");
+    /// ```
+    fn average(&self, argument: &str) -> String {
+        format!("AVG({argument})")
+    }
+
+    /// The part of `text` from the character at `start`, counted from 1.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite};
+    ///
+    /// assert_eq!(Sqlite.substring("a", "1", "2"), "SUBSTR(a, 1, 2)");
+    /// assert_eq!(Postgres.substring("a", "1", "2"), "SUBSTR(a, CAST(1 AS INTEGER), CAST(2 AS INTEGER))");
+    /// ```
+    fn substring(&self, text: &str, start: &str, length: &str) -> String {
+        format!("SUBSTR({text}, {start}, {length})")
+    }
+
+    /// The parameter for `value`, which goes with a column or expression that holds `of`. MySQL does not know what a
+    /// parameter is, and reads durations and times with an offset from other texts than SQLite.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, StoreType, Value};
+    ///
+    /// let day = Value::Text("1.02:00:00".into());
+    /// assert_eq!(MySql.parameter(day, StoreType::Duration), Value::Text("26:00:00".into()));
+    /// ```
+    fn parameter(&self, value: Value, of: StoreType) -> Value {
+        let _ = of;
+        value
+    }
+
+    /// The SQL of a parameter with a value that holds `of`, where nothing beside it tells its type: between two others, or
+    /// where the type of the whole expression depends on it.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres, StoreType};
+    ///
+    /// assert_eq!(MySql.typed_placeholder("?", StoreType::Decimal), "CAST(? AS DECIMAL(65, 30))");
+    /// assert_eq!(Postgres.typed_placeholder("$1", StoreType::Decimal), "$1");
+    /// ```
+    fn typed_placeholder(&self, placeholder: &str, of: StoreType) -> String {
+        let _ = of;
+        placeholder.to_owned()
+    }
+
+    /// The SQL of `value` where the database takes two parameters with the same value for different ones, in `GROUP BY` and
+    /// in what repeats it. `None` where it does not matter or where a parameter has a number.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Sqlite, Value};
+    ///
+    /// assert_eq!(MySql.literal(&Value::Int(5)), Some("5".into()));
+    /// assert_eq!(Sqlite.literal(&Value::Int(5)), None);
+    /// ```
+    fn literal(&self, value: &Value) -> Option<String> {
+        let _ = value;
+        None
+    }
+
+    /// The number of microseconds in `operand`, a column with a duration, for a database that calculates with such numbers.
+    /// The functions of [`date_math`](Self::date_math) then take and return them.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres};
+    ///
+    /// assert_eq!(Postgres.microseconds("a"), None);
+    /// ```
+    fn microseconds(&self, operand: &str) -> Option<String> {
+        let _ = operand;
+        None
+    }
+
+    /// The value for a column with a duration from a number of [`microseconds`](Self::microseconds).
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql};
+    ///
+    /// assert_eq!(MySql.duration("a"), "SEC_TO_TIME((a) * 0.000001)");
+    /// ```
+    fn duration(&self, microseconds: &str) -> String {
+        microseconds.to_owned()
+    }
+
+    /// The operator that divides two integers and cuts the fraction off.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres};
+    ///
+    /// assert_eq!((Postgres.integer_division(), MySql.integer_division()), ("/", "DIV"));
+    /// ```
+    fn integer_division(&self) -> &'static str {
+        "/"
+    }
+
+    /// Whether a subquery of an `UPDATE` or `DELETE` can read the table that the statement changes, and one in `IN` can have
+    /// a `LIMIT`. Where it cannot, the rows are read in a subquery of the subquery first.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres};
+    ///
+    /// assert!(Postgres.reads_changed_table());
+    /// assert!(!MySql.reads_changed_table());
+    /// ```
+    fn reads_changed_table(&self) -> bool {
+        true
+    }
+
+    /// What stands after the name of the table in an `INSERT` of a row that is all defaults.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, MySql, Postgres};
+    ///
+    /// assert_eq!((Postgres.default_values(), MySql.default_values()), ("DEFAULT VALUES", "() VALUES ()"));
+    /// ```
+    fn default_values(&self) -> &'static str {
+        "DEFAULT VALUES"
     }
 
     /// The function that counts the characters of a string.
@@ -191,8 +392,8 @@ pub trait Dialect {
 
     /// Whether an `UPDATE` reads all that it needs before it changes the first row, as the SQL
     /// standard says. On SQLite, a subquery in `SET` that reads the same table sees the rows that the
-    /// statement has already changed, so `execute_update` reads the values first, with
-    /// `UPDATE ... FROM`.
+    /// statement has already changed, and MySQL reads a column that it has set before in the same row. So
+    /// `execute_update` reads the values first there, in a subquery beside the table.
     ///
     /// ```no_run
     /// use linqrs::query::{Dialect, Postgres, Sqlite};
@@ -237,6 +438,33 @@ pub trait Dialect {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A part of a date or time in standard SQL.
+fn date_part(part: DatePart, operand: &str) -> String {
+    let integer = |field: &str| format!("CAST(EXTRACT({field} FROM {operand}) AS INTEGER)");
+    // The seconds count too in these.
+    let fraction = || format!("{} % 1000000", integer("MICROSECONDS"));
+    match part {
+        DatePart::Year => integer("YEAR"),
+        DatePart::Month => integer("MONTH"),
+        DatePart::Day => integer("DAY"),
+        DatePart::Ordinal => integer("DOY"),
+        DatePart::Weekday => integer("DOW"),
+        DatePart::Hour => integer("HOUR"),
+        DatePart::Minute => integer("MINUTE"),
+        // A cast rounds a fraction.
+        DatePart::Second => format!("CAST(TRUNC(EXTRACT(SECOND FROM {operand})) AS INTEGER)"),
+        DatePart::Millisecond => format!("({} / 1000)", fraction()),
+        DatePart::Microsecond => format!("({})", fraction()),
+        DatePart::Nanosecond => format!("({} * 1000)", fraction()),
+        DatePart::Date => format!("CAST({operand} AS DATE)"),
+        DatePart::Time => format!("CAST({operand} AS TIME)"),
+    }
+}
+
 fn quote_with(name: &str, quote: char) -> String {
     let escaped = name.replace(quote, &format!("{quote}{quote}"));
     format!("{quote}{escaped}{quote}")
@@ -245,6 +473,63 @@ fn quote_with(name: &str, quote: char) -> String {
 /// PostgreSQL: `"identifier"` and `$1` placeholders.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Postgres;
+
+/// The value that a document is on PostgreSQL.
+fn value_of(document: &str, of: StoreType) -> String {
+    let text = format!("({document} #>> '{{}}')");
+    match (of, name_in_document(of)) {
+        // A `null` in the document is a value there.
+        (StoreType::Json, _) => format!("NULLIF({document}, 'null')"),
+        (_, Some(name)) => format!("CAST({text} AS {name})"),
+        (_, None) => text,
+    }
+}
+
+/// The type on PostgreSQL of a value in a document that is no text there.
+fn name_in_document(of: StoreType) -> Option<&'static str> {
+    Some(match of {
+        StoreType::Bool => "BOOLEAN",
+        StoreType::Int16 => "SMALLINT",
+        StoreType::Int32 => "INTEGER",
+        StoreType::Int64 => "BIGINT",
+        StoreType::Float32 => "REAL",
+        StoreType::Float64 => "DOUBLE PRECISION",
+        StoreType::Decimal => "NUMERIC",
+        StoreType::Date => "DATE",
+        StoreType::Time => "TIME",
+        StoreType::DateTime => "TIMESTAMP",
+        StoreType::Instant => "TIMESTAMP WITH TIME ZONE",
+        StoreType::Uuid => "UUID",
+        _ => return None,
+    })
+}
+
+/// Where the last step of the path `'$.a[0].b'` starts, when it is not the only one.
+fn last_step(path: &str) -> Option<usize> {
+    let (mut last, mut count, mut is_quoted) = (0, 0, false);
+    for (position, letter) in path.char_indices() {
+        match letter {
+            '"' => is_quoted = !is_quoted,
+            '.' | '[' if !is_quoted => (last, count) = (position, count + 1),
+            _ => {}
+        }
+    }
+    (count > 1).then_some(last)
+}
+
+/// The path `'$.a[0]."b c"'` as an array of texts, `'{"a","0","b c"}'`.
+fn path_array(path: &str) -> String {
+    let (mut parts, mut part, mut is_quoted) = (Vec::new(), String::new(), false);
+    for letter in path.trim_matches('\'').trim_start_matches('$').chars() {
+        match letter {
+            '"' => is_quoted = !is_quoted,
+            '.' | '[' | ']' if !is_quoted => parts.extend((!part.is_empty()).then(|| std::mem::take(&mut part))),
+            letter => part.push(letter),
+        }
+    }
+    parts.extend((!part.is_empty()).then_some(part));
+    format!("'{{{}}}'", parts.iter().map(|part| format!("\"{part}\"")).collect::<Vec<_>>().join(","))
+}
 
 impl Dialect for Postgres {
     fn quote_identifier(&self, name: &str) -> String {
@@ -258,6 +543,115 @@ impl Dialect for Postgres {
     fn position_function(&self) -> &'static str {
         "STRPOS"
     }
+
+    fn json_elements(&self, list: &str, value: &str) -> Option<String> {
+        Some(format!("(SELECT * FROM JSONB_ARRAY_ELEMENTS({list}) AS e({value}))"))
+    }
+
+    fn json_with_parts(&self, document: &str, parts: &[(&str, &str)], whole: &str) -> Option<String> {
+        let has: Vec<String> = parts.iter().map(|(path, _)| format!("{document} #> {} IS NOT NULL", path_array(path))).collect();
+        let set = parts.iter().fold(document.to_owned(), |set, (path, value)| format!("JSONB_SET({set}, {}, CAST({value} AS JSONB))", path_array(path)));
+        Some(format!("CASE WHEN {} THEN {set} ELSE CAST({whole} AS JSONB) END", has.join(" AND ")))
+    }
+
+    fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
+        Some(match (function, operands) {
+            (JsonFunction::Contains, [list, element]) => format!("({list} @> CAST({element} AS JSONB))"),
+            (JsonFunction::Length, [list]) => format!("JSONB_ARRAY_LENGTH({list})"),
+            (JsonFunction::Value, [document, path]) => value_of(&format!("JSONB_PATH_QUERY_FIRST({document}, {path})"), of),
+            (JsonFunction::Element, [element]) => value_of(element, of),
+            (JsonFunction::Set, [document, path, value]) => {
+                let value = match of {
+                    StoreType::Json => format!("CAST({value} AS JSONB)"),
+                    // `serde` writes these as texts.
+                    StoreType::Decimal | StoreType::Uuid => format!("TO_JSONB(CAST({value} AS TEXT))"),
+                    _ => format!("TO_JSONB(CAST({value} AS {}))", name_in_document(of).unwrap_or("TEXT")),
+                };
+                format!("JSONB_SET({document}, {}, COALESCE({value}, CAST('null' AS JSONB)))", path_array(path))
+            }
+            _ => return None,
+        })
+    }
+
+    fn date_part(&self, part: DatePart, operand: &str, kind: ValueKind) -> String {
+        // Otherwise the time zone of the session would decide.
+        let operand = if kind == ValueKind::Instant { in_utc(operand) } else { operand.to_owned() };
+        date_part(part, &operand)
+    }
+
+    fn sum(&self, argument: &str, of: StoreType) -> String {
+        if of == StoreType::Int64 { format!("CAST(SUM({argument}) AS BIGINT)") } else { format!("SUM({argument})") }
+    }
+
+    fn average(&self, argument: &str) -> String {
+        format!("CAST(AVG({argument}) AS DOUBLE PRECISION)")
+    }
+
+    fn function(&self, function: Function, operands: &[&str], of: StoreType) -> Option<String> {
+        let name = match of {
+            StoreType::Int16 => "SMALLINT",
+            StoreType::Int32 => "INTEGER",
+            _ => "BIGINT",
+        };
+        match (function, operands) {
+            // It is the one to the base 10.
+            (Function::Log10, [number]) => Some(format!("LOG({number})")),
+            // The sign of an integer is a floating-point number.
+            (Function::Sign, [number]) if matches!(of, StoreType::Int16 | StoreType::Int32 | StoreType::Int64) => Some(format!("CAST(SIGN({number}) AS {name})")),
+            _ => None,
+        }
+    }
+
+    fn substring(&self, text: &str, start: &str, length: &str) -> String {
+        format!("SUBSTR({text}, CAST({start} AS INTEGER), CAST({length} AS INTEGER))")
+    }
+
+    fn date_math(&self, math: DateMath, operands: &[&str], of: StoreType) -> Option<String> {
+        // The server cannot tell what a parameter is between two others.
+        let typed = |operand: &str, of: StoreType| match of {
+            _ if !operand.strip_prefix('$').is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit())) => operand.to_owned(),
+            StoreType::Date => format!("CAST({operand} AS DATE)"),
+            StoreType::Time => format!("CAST({operand} AS TIME)"),
+            StoreType::Instant => format!("CAST({operand} AS TIMESTAMP WITH TIME ZONE)"),
+            StoreType::Duration => format!("CAST({operand} AS INTERVAL)"),
+            _ => format!("CAST({operand} AS TIMESTAMP)"),
+        };
+        let moved = |date: &str, sign: &str, by: &str| match of {
+            // A day has 24 hours, also where the clock changes.
+            StoreType::Instant => format!("(({} {sign} {by}) AT TIME ZONE 'UTC')", in_utc(&typed(date, of))),
+            _ => format!("({} {sign} {by})", typed(date, of)),
+        };
+        let seconds = |duration: &str| format!("EXTRACT(EPOCH FROM {})", typed(duration, StoreType::Duration));
+        Some(match (math, operands) {
+            (DateMath::After | DateMath::Before, [date, by]) => {
+                // Rust counts whole days.
+                let by = if of == StoreType::Date { format!("CAST(TRUNC({} / 86400) AS INTEGER)", seconds(by)) } else { typed(by, StoreType::Duration) };
+                moved(date, if math == DateMath::After { "+" } else { "-" }, &by)
+            }
+            (DateMath::Between, [end, start]) => {
+                let length = format!("({} - {})", typed(end, of), typed(start, of));
+                if of == StoreType::Date { format!("({length} * INTERVAL '1 day')") } else { length }
+            }
+            (DateMath::AddMonths, [date, months]) => {
+                let moved = moved(date, "+", &format!("MAKE_INTERVAL(months => CAST({months} AS INTEGER))"));
+                if of == StoreType::Date { format!("CAST({moved} AS DATE)") } else { moved }
+            }
+            (DateMath::AddDurations | DateMath::SubtractDurations, [left, right]) => {
+                let sign = if math == DateMath::AddDurations { "+" } else { "-" };
+                format!("({} {sign} {})", typed(left, StoreType::Duration), typed(right, StoreType::Duration))
+            }
+            (DateMath::Of(unit), [number]) => format!("(CAST({number} AS DOUBLE PRECISION) * INTERVAL '{} microseconds')", unit.ticks() / 10),
+            (DateMath::Whole(unit), [duration]) => format!("CAST(TRUNC({} * 1000000 / {}) AS BIGINT)", seconds(duration), unit.ticks() / 10),
+            (DateMath::Seconds, [duration]) => format!("CAST({} AS DOUBLE PRECISION)", seconds(duration)),
+            _ => return None,
+        })
+    }
+}
+
+/// A `timestamp with time zone` as the date and time in UTC.
+fn in_utc(operand: &str) -> String {
+    let is_name = operand.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'"' | b'.' | b'_'));
+    if is_name { format!("{operand} AT TIME ZONE 'UTC'") } else { format!("({operand}) AT TIME ZONE 'UTC'") }
 }
 
 /// SQLite: `"identifier"` and `?` placeholders.
@@ -275,6 +669,59 @@ impl Dialect for Sqlite {
 
     fn like_ignores_case(&self) -> bool {
         true
+    }
+
+    fn function(&self, function: Function, operands: &[&str], _of: StoreType) -> Option<String> {
+        match function {
+            Function::Least => Some(format!("MIN({})", operands.join(", "))),
+            Function::Greatest => Some(format!("MAX({})", operands.join(", "))),
+            _ => None,
+        }
+    }
+
+    fn join_text(&self, text: &str, separator: &str) -> String {
+        format!("GROUP_CONCAT({text}, {separator})")
+    }
+
+    fn json_elements(&self, list: &str, _value: &str) -> Option<String> {
+        Some(format!("JSON_EACH({list})"))
+    }
+
+    fn json_with_parts(&self, document: &str, parts: &[(&str, &str)], whole: &str) -> Option<String> {
+        let has: Vec<String> = parts.iter().map(|(path, _)| format!("JSON_TYPE({document}, {path}) IS NOT NULL")).collect();
+        let set: String = parts.iter().map(|(path, value)| format!(", {path}, JSON({value})")).collect();
+        Some(format!("CASE WHEN {} THEN JSON_SET({document}{set}) ELSE {whole} END", has.join(" AND ")))
+    }
+
+    fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
+        Some(match (function, operands) {
+            // An element is a value of SQL there, unless it is a list or an object.
+            (JsonFunction::Element, [element]) if of == StoreType::Uuid => format!("UPPER({element})"),
+            (JsonFunction::Element, [element]) => (*element).to_owned(),
+            (JsonFunction::Contains, [list, element]) => format!("EXISTS (SELECT 1 FROM JSON_EACH({list}) WHERE value = JSON_EXTRACT({element}, '$'))"),
+            (JsonFunction::Length, [list]) => format!("JSON_ARRAY_LENGTH({list})"),
+            // `serde` writes lowercase letters, and a column has uppercase ones.
+            (JsonFunction::Value, [document, path]) if of == StoreType::Uuid => format!("UPPER(JSON_EXTRACT({document}, {path}))"),
+            (JsonFunction::Value, [document, path]) => format!("JSON_EXTRACT({document}, {path})"),
+            (JsonFunction::Set, [document, path, value]) => {
+                let part = |value: &str| match of {
+                    StoreType::Json => format!("JSON({value})"),
+                    StoreType::Bool => format!("JSON(CASE {value} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END)"),
+                    StoreType::Uuid => format!("LOWER({value})"),
+                    _ => value.to_owned(),
+                };
+                match last_step(path) {
+                    // SQLite would make what is missing around the value, with nothing else in it.
+                    Some(last) => format!(
+                        "(SELECT CASE WHEN JSON_TYPE(d, {}') IN ('object', 'array') THEN JSON_SET(d, {path}, {}) ELSE d END FROM (SELECT {document} AS d, {value} AS v))",
+                        &path[..last],
+                        part("v")
+                    ),
+                    None => format!("JSON_SET({document}, {path}, {})", part(value)),
+                }
+            }
+            _ => return None,
+        })
     }
 
     fn has_decimals(&self) -> bool {
@@ -307,7 +754,7 @@ impl Dialect for Sqlite {
         }
     }
 
-    fn date_math(&self, math: DateMath, operands: &[&str]) -> Option<String> {
+    fn date_math(&self, math: DateMath, operands: &[&str], _of: StoreType) -> Option<String> {
         let call = |function: &str| format!("{function}({})", operands.join(", "));
         Some(match (math, operands) {
             (DateMath::After, _) => call("linqrs_date_add"),
@@ -390,6 +837,176 @@ impl Dialect for MySql {
             DatePart::Date => call("DATE"),
             DatePart::Time => call("TIME"),
         }
+    }
+
+    fn sum(&self, argument: &str, of: StoreType) -> String {
+        match of {
+            StoreType::Int16 | StoreType::Int32 | StoreType::Int64 | StoreType::Duration => format!("CAST(SUM({argument}) AS SIGNED)"),
+            _ => format!("SUM({argument})"),
+        }
+    }
+
+    fn function(&self, function: Function, operands: &[&str], _of: StoreType) -> Option<String> {
+        match (function, operands) {
+            (Function::Truncate, [number]) => Some(format!("TRUNCATE({number}, 0)")),
+            _ => None,
+        }
+    }
+
+    fn join_text(&self, text: &str, separator: &str) -> String {
+        let separator = if separator == "0x" { "''" } else { separator };
+        format!("GROUP_CONCAT({text} SEPARATOR {separator})")
+    }
+
+    fn average(&self, argument: &str) -> String {
+        // The average of integers has only four digits after the point.
+        format!("AVG(CAST({argument} AS DOUBLE))")
+    }
+
+    fn date_math(&self, math: DateMath, operands: &[&str], of: StoreType) -> Option<String> {
+        let moved = |date: &str, sign: &str, by: &str| match of {
+            // Rust counts whole days.
+            StoreType::Date => format!("DATE_ADD({date}, INTERVAL {sign}(({by}) DIV {DAY}) DAY)"),
+            StoreType::Time => format!("TIME(DATE_ADD(TIMESTAMP('2000-01-01', {date}), INTERVAL {sign}(({by}) MOD {DAY}) MICROSECOND))"),
+            _ if sign.is_empty() => format!("DATE_ADD({date}, INTERVAL {by} MICROSECOND)"),
+            _ => format!("DATE_SUB({date}, INTERVAL {by} MICROSECOND)"),
+        };
+        let units = |unit: DurationUnit| unit.ticks() / 10;
+        Some(match (math, operands) {
+            (DateMath::After, [date, by]) => moved(date, "", by),
+            (DateMath::Before, [date, by]) => moved(date, "-", by),
+            (DateMath::Between, [end, start]) => match of {
+                StoreType::Date => format!("(DATEDIFF({end}, {start}) * {DAY})"),
+                StoreType::Time => format!("TIMESTAMPDIFF(MICROSECOND, TIMESTAMP('2000-01-01', {start}), TIMESTAMP('2000-01-01', {end}))"),
+                _ => format!("TIMESTAMPDIFF(MICROSECOND, {start}, {end})"),
+            },
+            (DateMath::AddMonths, [date, months]) => format!("DATE_ADD({date}, INTERVAL {months} MONTH)"),
+            (DateMath::AddDurations, [left, right]) => format!("({left} + {right})"),
+            (DateMath::SubtractDurations, [left, right]) => format!("({left} - {right})"),
+            (DateMath::Of(unit), [number]) => format!("(({number}) * {})", units(unit)),
+            (DateMath::Whole(unit), [duration]) => format!("(({duration}) DIV {})", units(unit)),
+            (DateMath::Seconds, [duration]) => format!("CAST(({duration}) * 0.000001 AS DOUBLE)"),
+            _ => return None,
+        })
+    }
+
+    fn parameter(&self, value: Value, of: StoreType) -> Value {
+        let Value::Text(text) = &value else {
+            return value;
+        };
+        let text = match of {
+            StoreType::Duration => parse_interval(text).map(|length| {
+                let (sign, length) = (if length < 0 { "-" } else { "" }, length.unsigned_abs());
+                let (seconds, fraction) = (length / 1_000_000, length % 1_000_000);
+                let fraction = if fraction == 0 { String::new() } else { format!(".{fraction:06}") };
+                format!("{sign}{:02}:{:02}:{:02}{fraction}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+            }),
+            StoreType::Instant => parse_date_time(text).map(|(time, offset)| date_time_text(time - offset.unwrap_or(0))),
+            _ => None,
+        };
+        text.map_or(value, Value::Text)
+    }
+
+    fn typed_placeholder(&self, placeholder: &str, of: StoreType) -> String {
+        let name = match of {
+            StoreType::Decimal => "DECIMAL(65, 30)",
+            StoreType::Json => "JSON",
+            StoreType::Date => "DATE",
+            // MySQL takes the parameter of such a cast for a date and time.
+            StoreType::Time | StoreType::Duration => return format!("CAST(CAST({placeholder} AS CHAR) AS TIME(6))"),
+            StoreType::DateTime | StoreType::Instant => "DATETIME(6)",
+            _ => return placeholder.to_owned(),
+        };
+        format!("CAST({placeholder} AS {name})")
+    }
+
+    fn json_elements(&self, list: &str, value: &str) -> Option<String> {
+        Some(format!("JSON_TABLE({list}, '$[*]' COLUMNS ({value} JSON PATH '$'))"))
+    }
+
+    fn json_with_parts(&self, document: &str, parts: &[(&str, &str)], whole: &str) -> Option<String> {
+        let paths: Vec<&str> = parts.iter().map(|(path, _)| *path).collect();
+        let set: String = parts.iter().map(|(path, value)| format!(", {path}, CAST({value} AS JSON)")).collect();
+        Some(format!("CASE WHEN JSON_CONTAINS_PATH({document}, 'all', {}) THEN JSON_SET({document}{set}) ELSE CAST({whole} AS JSON) END", paths.join(", ")))
+    }
+
+    /// MySQL 8.4 reads the function before the row whose list it is when it makes a semijoin of `EXISTS`.
+    fn hint_for_elements(&self) -> &'static str {
+        "/*+ NO_SEMIJOIN() */ "
+    }
+
+    fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
+        Some(match (function, operands) {
+            (JsonFunction::Element, [element]) => return self.json(JsonFunction::Value, &[element, "'$'"], of),
+            (JsonFunction::Contains, [list, element]) => format!("JSON_CONTAINS({list}, {element})"),
+            (JsonFunction::Length, [list]) => format!("JSON_LENGTH({list})"),
+            (JsonFunction::Value, [document, path]) => {
+                if of == StoreType::Json {
+                    // What `NULLIF` returns is no document any more, but its bytes.
+                    let found = format!("JSON_EXTRACT({document}, {path})");
+                    return Some(format!("CASE WHEN JSON_TYPE({found}) <> 'NULL' THEN {found} END"));
+                }
+                // A `null` in the document is a value there.
+                let found = format!("NULLIF(JSON_EXTRACT({document}, {path}), CAST('null' AS JSON))");
+                match of {
+                    StoreType::Bool => format!("({found} = CAST('true' AS JSON))"),
+                    StoreType::Int16 | StoreType::Int32 | StoreType::Int64 => format!("CAST({found} AS SIGNED)"),
+                    StoreType::Float32 | StoreType::Float64 => format!("CAST({found} AS DOUBLE)"),
+                    StoreType::Decimal => format!("CAST({found} AS DECIMAL(65, 30))"),
+                    StoreType::Date => format!("CAST(JSON_UNQUOTE({found}) AS DATE)"),
+                    StoreType::Time => format!("CAST(JSON_UNQUOTE({found}) AS TIME(6))"),
+                    StoreType::DateTime | StoreType::Instant => format!("CAST(JSON_UNQUOTE({found}) AS DATETIME(6))"),
+                    _ => format!("CONVERT(JSON_UNQUOTE({found}) USING utf8mb4)"),
+                }
+            }
+            (JsonFunction::Set, [document, path, value]) => {
+                let value = match of {
+                    StoreType::Json => format!("CAST({value} AS JSON)"),
+                    StoreType::Bool => format!("CAST(CASE {value} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END AS JSON)"),
+                    StoreType::Decimal | StoreType::Uuid => format!("CAST({value} AS CHAR)"),
+                    _ => (*value).to_owned(),
+                };
+                format!("JSON_SET({document}, {path}, {value})")
+            }
+            _ => return None,
+        })
+    }
+
+    fn literal(&self, value: &Value) -> Option<String> {
+        Some(match value {
+            Value::Null => "NULL".to_owned(),
+            Value::Bool(flag) => i32::from(*flag).to_string(),
+            Value::Int(number) => number.to_string(),
+            Value::Float(number) => format!("{number:e}"),
+            // Whatever is in it, this is no other SQL.
+            Value::Text(text) if text.is_empty() => "''".to_owned(),
+            Value::Text(text) => format!("CONVERT(0x{} USING utf8mb4)", hex(text.as_bytes())),
+            Value::Blob(bytes) => format!("x'{}'", hex(bytes)),
+        })
+    }
+
+    fn microseconds(&self, operand: &str) -> Option<String> {
+        Some(format!("TIMESTAMPDIFF(MICROSECOND, '2000-01-01', TIMESTAMP('2000-01-01', {operand}))"))
+    }
+
+    fn duration(&self, microseconds: &str) -> String {
+        format!("SEC_TO_TIME(({microseconds}) * 0.000001)")
+    }
+
+    fn integer_division(&self) -> &'static str {
+        "DIV"
+    }
+
+    fn reads_changed_table(&self) -> bool {
+        false
+    }
+
+    fn reads_before_update(&self) -> bool {
+        false
+    }
+
+    fn default_values(&self) -> &'static str {
+        "() VALUES ()"
     }
 
     fn length_function(&self) -> &'static str {

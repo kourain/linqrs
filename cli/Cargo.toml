@@ -10,4 +10,12 @@ description = "Generates migrations from the entities of a linqrs context, like 
 name = "cargo-linqrs"
 path = "src/main.rs"
 
+[features]
+default = ["scaffold"]
+# `dbcontext scaffold`, which needs the drivers of all databases.
+scaffold = ["dep:linqrs", "dep:sqlx"]
+
 [dependencies]
+linqrs = { path = "..", optional = true, features = ["dbctx", "db-sqlite", "db-postgres", "db-mysql"] }
+# Encryption for servers that ask for it.
+sqlx = { version = "0.9.1", optional = true, default-features = false, features = ["mysql-rsa", "tls-rustls"] }

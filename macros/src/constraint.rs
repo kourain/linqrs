@@ -85,16 +85,19 @@ impl Index {
 pub struct ForeignKey {
     columns: Vec<Ident>,
     pub principal: Type,
+    /// The fields of the principal to which it refers, or none for its key.
+    principal_key: Vec<Ident>,
     on_delete: Option<Ident>,
     name: Option<LitStr>,
 }
 
 impl ForeignKey {
     /// The foreign key of `field` alone, for `foreign_key = ...` on it.
-    pub fn of(field: &Ident, principal: Type, on_delete: Option<Ident>) -> Self {
+    pub fn of(field: &Ident, principal: Type, principal_key: Option<Ident>, on_delete: Option<Ident>) -> Self {
         ForeignKey {
             columns: vec![field.clone()],
             principal,
+            principal_key: principal_key.into_iter().collect(),
             on_delete,
             name: None,
         }
@@ -102,9 +105,14 @@ impl ForeignKey {
 
     /// Reads what is in the parentheses of `foreign_key(...)` on the struct.
     pub fn parse(meta: &ParseNestedMeta<'_>) -> syn::Result<Self> {
-        let (mut columns, mut principal, mut on_delete, mut name) = (Vec::new(), None, None, None);
+        let (mut columns, mut principal, mut principal_key, mut on_delete, mut name) = (Vec::new(), None, Vec::new(), None, None);
         meta.parse_nested_meta(|meta| {
-            if !meta.input.peek(Token![=]) {
+            if meta.path.is_ident("principal_key") && meta.input.peek(token::Paren) {
+                meta.parse_nested_meta(|meta| {
+                    principal_key.push(field(&meta)?);
+                    Ok(())
+                })?;
+            } else if !meta.input.peek(Token![=]) {
                 columns.push(field(&meta)?);
             } else if meta.path.is_ident("references") {
                 principal = Some(meta.value()?.parse()?);
@@ -113,14 +121,17 @@ impl ForeignKey {
             } else if meta.path.is_ident("name") {
                 name = Some(meta.value()?.parse()?);
             } else {
-                return Err(meta.error("expected `references = ...`, `on_delete = ...` or `name = \"...\"`"));
+                return Err(meta.error("expected `references = ...`, `principal_key(...)`, `on_delete = ...` or `name = \"...\"`"));
             }
             Ok(())
         })?;
         let Some(principal) = principal.filter(|_| !columns.is_empty()) else {
             return Err(meta.error("expected the names of the fields and `references = ...`, the entity whose key they hold"));
         };
-        Ok(ForeignKey { columns, principal, on_delete, name })
+        if !principal_key.is_empty() && principal_key.len() != columns.len() {
+            return Err(meta.error("a foreign key has as many fields as its `principal_key(...)`"));
+        }
+        Ok(ForeignKey { columns, principal, principal_key, on_delete, name })
     }
 
     fn expand(&self, fields: &Fields<'_>) -> syn::Result<TokenStream> {
@@ -128,8 +139,17 @@ impl ForeignKey {
         let principal = &self.principal;
         let on_delete = self.on_delete.iter();
         let name = self.name.iter();
+        let to = if self.principal_key.is_empty() {
+            quote!(::linqrs::query::ForeignKey::to::<#principal>(&[#(#columns),*]))
+        } else {
+            let (names, count) = (self.principal_key.iter().map(|field| field.unraw().to_string()), self.principal_key.len());
+            quote!({
+                const KEY: [usize; #count] = ::linqrs::query::macro_support::positions::<#principal, #count>([#(#names),*]);
+                ::linqrs::query::ForeignKey::to_columns::<#principal>(&[#(#columns),*], &KEY)
+            })
+        };
         Ok(quote! {
-            ::linqrs::query::ForeignKey::to::<#principal>(&[#(#columns),*]) #(.on_delete(::linqrs::query::DeleteBehavior::#on_delete))* #(.name(#name))*
+            #to #(.on_delete(::linqrs::query::DeleteBehavior::#on_delete))* #(.name(#name))*
         })
     }
 
@@ -137,6 +157,18 @@ impl ForeignKey {
     fn check(&self, fields: &Fields<'_>) -> syn::Result<TokenStream> {
         let types: Vec<&Type> = fields.positions(&self.columns)?.into_iter().map(|position| fields.types[position]).collect();
         let principal = &self.principal;
+        if !self.principal_key.is_empty() {
+            let keys = &self.principal_key;
+            // The types of the fields of another struct are only known where they are used.
+            return Ok(quote_spanned! {principal.span()=>
+                const _: fn(&#principal) = |principal| {
+                    #(::linqrs::query::macro_support::refers_to_field::<#types, _>(&principal.#keys);)*
+                };
+            }
+            .into_iter()
+            .chain(self.check_set_null(&types))
+            .collect());
+        }
         let columns = match types.as_slice() {
             [ty] => quote!(#ty),
             _ => quote_spanned!(principal.span()=> ::linqrs::query::macro_support::Fields<(#(#types,)*)>),
@@ -144,12 +176,18 @@ impl ForeignKey {
         let mut check = quote_spanned! {principal.span()=>
             const _: () = ::linqrs::query::macro_support::assert_refers_to::<#columns, <#principal as ::linqrs::query::EntityValues>::Key>();
         };
+        check.extend(self.check_set_null(&types));
+        Ok(check)
+    }
+
+    fn check_set_null(&self, types: &[&Type]) -> TokenStream {
+        let mut check = TokenStream::new();
         if let Some(on_delete) = self.on_delete.as_ref().filter(|on_delete| *on_delete == "SetNull") {
             check.extend(quote_spanned! {on_delete.span()=>
                 const _: () = assert!(#(<#types as ::linqrs::query::FromRow>::NULLABLE)&&*, "`SetNull` needs an `Option`, or the column cannot be `NULL`");
             });
         }
-        Ok(check)
+        check
     }
 }
 
@@ -234,6 +272,19 @@ pub fn expand(fields: &Fields<'_>, indexes: &[Index], foreign_keys: &[ForeignKey
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_principal_key_names_the_fields_of_the_other_entity() {
+        let expanded = |input: syn::DeriveInput| crate::entity::expand(&input).map(|tokens| tokens.to_string().replace(' ', "")).map_err(|error| error.to_string());
+        let one = expanded(syn::parse_quote!(struct City { id: i64, #[entity(foreign_key = Country, principal_key = r#type)] country: String })).unwrap();
+        assert!(one.contains(r#"positions::<Country,1usize>(["type"])"#) && one.contains("to_columns::<Country>(&[1usize],&KEY)") && one.contains("refers_to_field::<String,_>(&principal.r#type)"), "{one}");
+        let two = expanded(syn::parse_quote!(#[entity(foreign_key(land, part, references = Region, principal_key(code, number)))] struct Place { id: i64, land: String, part: i32 })).unwrap();
+        assert!(two.contains(r#"positions::<Region,2usize>(["code","number"])"#), "{two}");
+        let few = expanded(syn::parse_quote!(#[entity(foreign_key(land, part, references = Region, principal_key(code)))] struct Place { id: i64, land: String, part: i32 })).unwrap_err();
+        assert_eq!(few, "a foreign key has as many fields as its `principal_key(...)`");
+        let alone = expanded(syn::parse_quote!(struct City { id: i64, #[entity(principal_key = code)] country: String })).unwrap_err();
+        assert_eq!(alone, "`principal_key` needs a `foreign_key = ...` on the same field");
+    }
+
     use syn::{DeriveInput, parse_quote};
 
     use crate::entity::expand;
@@ -292,8 +343,9 @@ mod tests {
 
     #[test]
     fn options_that_do_nothing_are_errors() {
+        assert_eq!(error(parse_quote!(#[entity(view = "a", index(b))] struct A { id: i64, b: i64 })), "a view has no indexes and checks: they belong to the tables that it reads");
         assert_eq!(error(parse_quote!(#[entity(index(id, where = "id > 0"))] struct Post { id: i64 })), "expected `name = \"...\"` or `filter = \"...\"`");
-        assert_eq!(error(parse_quote!(#[entity(foreign_key(id, references = Blog, on_update = Cascade))] struct Post { id: i64 })), "expected `references = ...`, `on_delete = ...` or `name = \"...\"`");
+        assert_eq!(error(parse_quote!(#[entity(foreign_key(id, references = Blog, on_update = Cascade))] struct Post { id: i64 })), "expected `references = ...`, `principal_key(...)`, `on_delete = ...` or `name = \"...\"`");
         let behaviors = "expected `Cascade`, `SetNull`, `Restrict` or `NoAction`";
         assert_eq!(error(parse_quote!(#[entity(foreign_key(id, references = Blog, on_delete = Nothing))] struct Post { id: i64 })), behaviors);
         assert_eq!(error(parse_quote!(struct Post { id: i64, #[entity(foreign_key = Blog, on_delete = ClientSetNull)] blog_id: i64 })), behaviors);
@@ -301,8 +353,8 @@ mod tests {
             error(parse_quote!(struct Post { id: i64, #[entity(foreign_key = Blog, foreign_key = Post)] blog_id: i64 })),
             "a field has one `foreign_key`; `foreign_key(...)` on the struct declares another one"
         );
-        assert_eq!(error(parse_quote!(#[entity(indexes(id))] struct Post { id: i64 })), "expected `table = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`");
-        assert!(error(parse_quote!(struct Post { id: i64, #[entity(uniqe)] slug: String })).contains("`index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `default = ...`"));
+        assert_eq!(error(parse_quote!(#[entity(indexes(id))] struct Post { id: i64 })), "expected `table = \"...\"`, `view = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`");
+        assert!(error(parse_quote!(struct Post { id: i64, #[entity(uniqe)] slug: String })).contains("`index`, `unique`, `foreign_key = ...`, `principal_key = ...`, `on_delete = ...`, `default = ...`"));
     }
 
     #[test]

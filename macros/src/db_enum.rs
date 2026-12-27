@@ -37,6 +37,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let positions = 0..variants.len();
     let numbers = quote!(&[#(Self::#variants as i128),*]);
 
+    let store = if is_text { quote!(::linqrs::query::StoreType::Text) } else { quote!(::linqrs::query::macro_support::enum_store(#numbers)) };
     let (sql_type, values, position, conversion) = if is_text {
         let values: Vec<_> = names.iter().map(|name| quote!(Text(::std::string::String::from(#name)))).collect();
         ("TEXT", values, quote!(variant_of_text(&value, #numbers, &[#(#names),*])), quote!())
@@ -67,6 +68,8 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
         impl ::linqrs::query::FromValue for #ident {
             const SQL_TYPE: &'static str = #sql_type;
+            #[allow(deprecated)]
+            const STORE: ::linqrs::query::StoreType = #store;
 
             fn from_value(value: ::linqrs::query::Value) -> ::core::result::Result<Self, ::linqrs::query::Value> {
                 match ::linqrs::query::macro_support::#position {

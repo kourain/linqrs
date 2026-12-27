@@ -27,12 +27,18 @@
 //! a subquery. What a closure cannot express is SQL written by hand with [`sql!`](macro@crate::sql):
 //! see [`RawSql`].
 
+#[cfg(all(feature = "_async", feature = "dbctx"))]
+mod async_connection;
+#[cfg(all(any(feature = "db-postgres", feature = "db-mysql"), feature = "dbctx"))]
+mod blocking;
 #[cfg(feature = "sql")]
 mod dialect;
 #[cfg(feature = "dbctx")]
 mod dbctx;
 #[cfg(feature = "dbctx")]
 mod change;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
+mod changes;
 #[cfg(feature = "dbctx")]
 mod compiled;
 mod constraint;
@@ -58,6 +64,10 @@ mod group;
 #[cfg(feature = "dbctx")]
 mod interceptor;
 mod joins;
+#[cfg(feature = "json")]
+mod json;
+#[cfg(feature = "dbctx")]
+mod layout;
 #[cfg(feature = "dbctx")]
 mod loading;
 #[cfg(feature = "dbctx")]
@@ -65,6 +75,8 @@ mod matching;
 #[doc(hidden)]
 pub mod macro_support;
 mod many_to_many;
+#[cfg(feature = "sql")]
+mod mark;
 mod model;
 #[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
 mod model_diff;
@@ -82,8 +94,12 @@ mod row;
 #[cfg(any(feature = "sql", feature = "sea-query"))]
 mod scope;
 mod semantics;
-#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
+mod reverse;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
 mod scaffold;
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
+mod server_diff;
 #[cfg(feature = "dbctx")]
 mod schema;
 #[cfg(feature = "dbctx")]
@@ -99,7 +115,7 @@ mod sql;
 mod snapshot;
 #[cfg(feature = "db-sqlite")]
 mod sqlite;
-#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+#[cfg(any(feature = "db-sqlite", feature = "_async"))]
 mod strategy;
 #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
 mod sqlite_functions;
@@ -107,6 +123,16 @@ mod sqlite_functions;
 mod types;
 #[cfg(feature = "db-sqlite-async")]
 mod sqlx_sqlite;
+#[cfg(feature = "db-mysql")]
+mod mysql_values;
+#[cfg(feature = "db-mysql")]
+mod sqlx_mysql;
+#[cfg(feature = "sql")]
+mod stored_times;
+#[cfg(feature = "db-postgres")]
+mod postgres_values;
+#[cfg(feature = "db-postgres")]
+mod sqlx_postgres;
 mod value;
 
 #[cfg(feature = "sql")]
@@ -117,16 +143,21 @@ pub use batch::{Batch, BatchItem};
 pub use change::{Added, Change, EntityState, TemporaryKey, Updated};
 #[cfg(feature = "dbctx")]
 pub use dbctx::{AsyncContext, AsyncDatabase, BlockingContext, BlockingDatabase, ChangeQueue, DataSource, DbContext, OnModelCreating, Table};
-#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "db-sqlite-async")))]
+#[cfg(all(feature = "dbctx", any(feature = "db-sqlite", feature = "_async")))]
 pub use scaffold::NewMigration;
 #[cfg(feature = "dbctx")]
-pub use schema::{Migration, TableSchema};
+pub use schema::{Database, Migration, TableSchema};
 #[cfg(feature = "dbctx")]
 pub use compiled::{CompiledQuery, Param, Params};
 #[cfg(feature = "dbctx")]
 pub use interceptor::Interceptor;
-#[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
+#[cfg(any(feature = "db-sqlite", feature = "_async"))]
 pub use strategy::ExecutionStrategy;
+#[cfg(all(feature = "_async", feature = "dbctx"))]
+#[doc(hidden)]
+pub use async_connection::{AsyncDriver, DriverCell};
+#[cfg(all(any(feature = "db-postgres", feature = "db-mysql"), feature = "dbctx"))]
+pub use blocking::{BlockingConnection, BlockingTransaction};
 #[cfg(feature = "dbctx")]
 pub use shared::{SharedConnection, SharedDriver, SharedTransaction};
 pub use constraint::{DeleteBehavior, ForeignKey, Index};
@@ -137,11 +168,11 @@ pub use entry::{EntityEntry, Lookup, NavigationEntry};
 pub use execute::{AsyncExecutor, Executor};
 #[cfg(feature = "sql")]
 pub use include::{Include, IncludeScalar};
-#[cfg(feature = "db-sqlite-async")]
+#[cfg(feature = "_async")]
 pub use execute::AsyncStreamExecutor;
-#[cfg(feature = "db-sqlite-async")]
+#[cfg(feature = "_async")]
 pub use futures_core::Stream;
-pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, DateMath, DatePart, DurationUnit, Expr, Function, IntoExpr, LikeKind, Node, Number, NumberType, Setters};
+pub use expr::{AggregateFunction, Assignment, Assignments, BinaryOp, Column, DateMath, DatePart, DurationUnit, Expr, Function, IntoExpr, JsonFunction, LikeKind, Node, Number, NumberType, Setters};
 pub use group::{Group, GroupedQueryable};
 pub use joins::Hop;
 pub use linqrs_macros::{DbEnum, Entity, Owned};
@@ -154,7 +185,11 @@ pub use projection::Projection;
 pub use queryable::{JoinOperand, Ordered, QueryOperand, Queryable, Scalar, Unordered};
 pub use raw::{RawSql, SqlPart, SqlRow, SqlRows};
 pub use required::Required;
-pub use row::{FromRow, FromValue, QueryError, RowReader};
+#[cfg(feature = "json")]
+pub use json::{Json, JsonType};
+#[cfg(feature = "json")]
+pub use linqrs_macros::JsonType;
+pub use row::{ColumnDefault, FromRow, FromValue, QueryError, RowReader, StoreType};
 #[cfg(feature = "sea-query")]
 pub use sea::SeaQuery;
 pub use snapshot::Snapshot;
@@ -167,5 +202,5 @@ pub use value::{SqlValue, Value, ValueKind};
 #[cfg(feature = "db-sqlite")]
 pub use rusqlite;
 /// The `sqlx` crate that [`AsyncExecutor`] is implemented for, version 0.9.
-#[cfg(feature = "db-sqlite-async")]
+#[cfg(feature = "_async")]
 pub use sqlx;

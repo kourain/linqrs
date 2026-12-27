@@ -1,12 +1,136 @@
 //! Tables created from entities, like `Database.EnsureCreated()`, and SQL migrations applied
 //! once each, like `Database.Migrate()`.
 
-// Only the database drivers use the crate-private parts.
+// Only the drivers and generated migrations of SQLite use all of the crate-private parts.
 #![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
 
 use super::entity::HISTORY_TABLE;
+use super::layout::Layout;
 use super::macro_support::check_table_name;
-use super::{DeleteBehavior, Dialect, EntityValues, ForeignKey, Index, QueryError, SqlQuery, Sqlite, Value};
+use super::{ColumnDefault, DeleteBehavior, Dialect, EntityValues, ForeignKey, Index, QueryError, SqlQuery, Sqlite, StoreType, Value};
+
+/// A database for whose SQL a [`TableSchema`] is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Database {
+    Sqlite,
+    Postgres,
+    MySql,
+}
+
+impl Database {
+    /// The statement that creates the history of the migrations where there is none.
+    #[cfg(any(feature = "db-sqlite", feature = "_async"))]
+    pub(crate) fn create_history(self) -> &'static str {
+        match self {
+            Database::Sqlite => r#"CREATE TABLE IF NOT EXISTS "__linqrs_migrations" ("id" TEXT NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#,
+            Database::Postgres => {
+                r#"CREATE TABLE IF NOT EXISTS "__linqrs_migrations" ("id" text NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "position" bigint GENERATED ALWAYS AS IDENTITY, "applied_at" timestamp with time zone NOT NULL DEFAULT now())"#
+            }
+            Database::MySql => {
+                "CREATE TABLE IF NOT EXISTS `__linqrs_migrations` (`id` varchar(255) NOT NULL, `position` bigint NOT NULL AUTO_INCREMENT UNIQUE, `applied_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), PRIMARY KEY (`id`))"
+            }
+        }
+    }
+
+    /// The database whose driver in `sqlx` has this name.
+    #[cfg(feature = "_async")]
+    pub(crate) const fn named(name: &str) -> Self {
+        match name.as_bytes() {
+            [b'P', ..] => Database::Postgres,
+            [b'M', ..] => Database::MySql,
+            _ => Database::Sqlite,
+        }
+    }
+
+    /// The type of a column whose values are `store`, or that SQLite calls `sql_type`.
+    pub(crate) fn column_type(self, store: StoreType, sql_type: &'static str) -> &'static str {
+        match (self, store) {
+            (Database::Sqlite, _) => sql_type,
+            (Database::Postgres, StoreType::Unknown) => match sql_type {
+                "INTEGER" => "bigint",
+                "REAL" => "double precision",
+                "BLOB" => "bytea",
+                "NUMERIC" => "numeric",
+                _ => "text",
+            },
+            (Database::MySql, StoreType::Unknown) => match sql_type {
+                "INTEGER" => "bigint",
+                "REAL" => "double",
+                "BLOB" => "longblob",
+                "NUMERIC" => "decimal(65,30)",
+                _ => "longtext",
+            },
+            (Database::MySql, StoreType::Bool) => "tinyint(1)",
+            (Database::MySql, StoreType::Int16) => "smallint",
+            (Database::MySql, StoreType::Int32) => "int",
+            (Database::MySql, StoreType::Int64) => "bigint",
+            (Database::MySql, StoreType::Float32) => "float",
+            (Database::MySql, StoreType::Float64) => "double",
+            (Database::MySql, StoreType::Text) => "longtext",
+            (Database::MySql, StoreType::Blob) => "longblob",
+            (Database::MySql, StoreType::Date) => "date",
+            (Database::MySql, StoreType::Time | StoreType::Duration) => "time(6)",
+            (Database::MySql, StoreType::DateTime | StoreType::Instant) => "datetime(6)",
+            (Database::MySql, StoreType::Uuid) => "char(36)",
+            (Database::MySql, StoreType::Decimal) => "decimal(65,30)",
+            (Database::MySql, StoreType::Json) => "json",
+            (Database::Postgres, StoreType::Json) => "jsonb",
+            (Database::Postgres, StoreType::Bool) => "boolean",
+            (Database::Postgres, StoreType::Int16) => "smallint",
+            (Database::Postgres, StoreType::Int32) => "integer",
+            (Database::Postgres, StoreType::Int64) => "bigint",
+            (Database::Postgres, StoreType::Float32) => "real",
+            (Database::Postgres, StoreType::Float64) => "double precision",
+            (Database::Postgres, StoreType::Text) => "text",
+            (Database::Postgres, StoreType::Blob) => "bytea",
+            (Database::Postgres, StoreType::Date) => "date",
+            (Database::Postgres, StoreType::Time) => "time without time zone",
+            (Database::Postgres, StoreType::DateTime) => "timestamp without time zone",
+            (Database::Postgres, StoreType::Instant) => "timestamp with time zone",
+            (Database::Postgres, StoreType::Duration) => "interval",
+            (Database::Postgres, StoreType::Uuid) => "uuid",
+            (Database::Postgres, StoreType::Decimal) => "numeric",
+        }
+    }
+
+    /// The value `zero`, as SQLite writes it, of a column whose values are `store`.
+    fn zero(self, store: StoreType, zero: &'static str) -> &'static str {
+        match (self, store) {
+            (Database::Postgres, StoreType::Bool) => "FALSE",
+            (Database::Postgres, StoreType::Blob) => "''",
+            _ => zero,
+        }
+    }
+
+    /// The SQL of a default, as it stands after `DEFAULT`.
+    pub(crate) fn default_sql(self, default: &ColumnDefault) -> String {
+        match (default, self) {
+            (ColumnDefault::Sql(sql), _) => format!("({sql})"),
+            (ColumnDefault::Value(Value::Bool(flag)), Database::Postgres) => if *flag { "TRUE" } else { "FALSE" }.to_owned(),
+            (ColumnDefault::Value(Value::Blob(bytes)), Database::Postgres) => format!("'\\x{}'", hex(bytes)),
+            // A default in parentheses may be of any type, also a `longtext`.
+            (ColumnDefault::Value(value), Database::MySql) => format!("({})", literal(value).replace('\\', "\\\\")),
+            (ColumnDefault::Value(value), _) => literal(value),
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+/// The SQL of `value`.
+fn literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Bool(flag) => i32::from(*flag).to_string(),
+        Value::Int(number) => number.to_string(),
+        Value::Float(number) => format!("{number:?}"),
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Blob(bytes) => format!("X'{}'", hex(bytes)),
+    }
+}
 
 /// The table of an entity with its indexes and foreign keys, for `ensure_created`.
 #[derive(Debug, Clone)]
@@ -17,7 +141,7 @@ pub struct TableSchema {
     /// keys in their order.
     parts: Vec<String>,
     /// What rows that exist get in each column, for a type that has such a value.
-    zeros: &'static [Option<&'static str>],
+    zeros: Vec<Option<&'static str>>,
     column_count: usize,
     /// The SQL of the default of each column that has one.
     defaults: Vec<Option<String>>,
@@ -25,6 +149,13 @@ pub struct TableSchema {
     foreign_keys: &'static [ForeignKey],
     /// The tables between this one and others.
     between: &'static [fn() -> TableSchema],
+    is_view: bool,
+    /// The statements that add the foreign keys once all tables are there, where the table is created without them.
+    constraints: Vec<String>,
+    /// What the table consists of, on a database other than SQLite.
+    pub(crate) layout: Layout,
+    /// The same table for another database.
+    remake: fn(Database) -> TableSchema,
 }
 
 /// Two tables are equal when the statements that create them are.
@@ -56,8 +187,37 @@ impl TableSchema {
     /// );
     /// ```
     pub fn of<E: EntityValues>() -> Self {
+        Self::on::<E>(Database::Sqlite)
+    }
+
+    /// The same table for another database, as Entity Framework creates it there: with `bigint GENERATED BY DEFAULT AS
+    /// IDENTITY`, `timestamp with time zone` and so on in PostgreSQL. A type that `#[entity(sql_type = "...")]` gives stays
+    /// as it is.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// use linqrs::query::{Database, TableSchema};
+    ///
+    /// assert_eq!(
+    ///     TableSchema::of::<User>().for_database(Database::Postgres).create_sql(),
+    ///     r#"CREATE TABLE IF NOT EXISTS "users" ("id" bigint NOT NULL GENERATED BY DEFAULT AS IDENTITY CONSTRAINT "PK_users" PRIMARY KEY, "name" text NOT NULL, "age" integer NOT NULL, "email" text)"#
+    /// );
+    /// ```
+    pub fn for_database(&self, database: Database) -> Self {
+        (self.remake)(database)
+    }
+
+    fn on<E: EntityValues>(database: Database) -> Self {
         // For an entity written by hand: the derive has checked its own.
         const { check_table_name(E::TABLE) };
+        if database != Database::Sqlite {
+            return Self::on_server::<E>(database);
+        }
+        let default = |position| E::column_default(position).map(|default| database.default_sql(&default));
         let primary_key = format!("CONSTRAINT {} PRIMARY KEY", quote(&format!("PK_{}", E::TABLE)));
         let columns = E::COLUMNS.iter().enumerate().map(|(position, name)| {
             let (sql_type, nullable) = column_type::<E>(position);
@@ -69,7 +229,7 @@ impl TableSchema {
             if !nullable {
                 column.push_str(" NOT NULL");
             }
-            if let Some(sql) = E::default_sql(position) {
+            if let Some(sql) = default(position) {
                 column.push_str(" DEFAULT ");
                 column.push_str(&sql);
             }
@@ -94,13 +254,48 @@ impl TableSchema {
             name: E::TABLE,
             create: format!("CREATE TABLE IF NOT EXISTS {} ({})", quote(E::TABLE), parts.join(", ")),
             parts,
-            zeros: E::COLUMN_ZEROS,
+            zeros: E::COLUMN_ZEROS.to_vec(),
             column_count: E::COLUMNS.len(),
-            defaults: (0..E::COLUMNS.len()).map(E::default_sql).collect(),
+            defaults: (0..E::COLUMNS.len()).map(default).collect(),
             indexes: indexes::<E>().iter().map(create_index::<E>).collect(),
             foreign_keys: E::FOREIGN_KEYS,
             between: E::TABLES_BETWEEN,
+            is_view: E::IS_VIEW,
+            constraints: Vec::new(),
+            layout: Layout::default(),
+            remake: Self::on::<E>,
         }
+    }
+
+    fn on_server<E: EntityValues>(database: Database) -> Self {
+        let layout = Layout::of::<E>(database);
+        let parts = layout.parts(database);
+        let zero = |(position, zero): (usize, &Option<&'static str>)| zero.map(|zero| database.zero(E::COLUMN_STORES.get(position).copied().unwrap_or_default().0, zero));
+        TableSchema {
+            name: E::TABLE,
+            create: format!("CREATE TABLE IF NOT EXISTS {} ({})", database.quote(E::TABLE), parts.join(", ")),
+            zeros: E::COLUMN_ZEROS.iter().enumerate().map(zero).collect(),
+            column_count: E::COLUMNS.len(),
+            defaults: layout.columns.iter().map(|column| column.default.clone()).collect(),
+            indexes: layout.indexes.iter().map(|index| database.create_index(E::TABLE, index)).collect(),
+            foreign_keys: E::FOREIGN_KEYS,
+            between: E::TABLES_BETWEEN,
+            is_view: E::IS_VIEW,
+            constraints: layout.foreign_keys.iter().map(|key| database.add_foreign_key(E::TABLE, key)).collect(),
+            layout,
+            parts,
+            remake: Self::on::<E>,
+        }
+    }
+
+    /// The statements that add the foreign keys once every table is there, for a database other than SQLite, which has
+    /// them in [`create_sql`](Self::create_sql).
+    ///
+    /// ```ignore
+    /// let statements = TableSchema::of::<Post>().for_database(Database::Postgres).constraint_sql();
+    /// ```
+    pub fn constraint_sql(&self) -> &[String] {
+        &self.constraints
     }
 
     /// The table's name.
@@ -132,21 +327,13 @@ impl TableSchema {
         &self.indexes
     }
 
-    /// The statement that creates the table as `name`, one line for each column and key, where
-    /// `default` tells the SQL of the default of the column at a position.
-    pub(crate) fn script(&self, name: &str, default: impl Fn(usize) -> Option<String>) -> String {
-        let columns = self.column_count;
-        let part = |(position, part): (usize, &String)| match (position < columns).then(|| default(position)).flatten() {
-            Some(default) => format!("    {part} DEFAULT ({default})"),
-            None => format!("    {part}"),
-        };
-        let parts: Vec<String> = self.parts.iter().enumerate().map(part).collect();
-        format!("CREATE TABLE {} (\n{}\n);", quote(name), parts.join(",\n"))
+    /// What the statement says of the columns, and then of the key, the checks and the foreign keys.
+    pub(crate) fn parts(&self) -> &[String] {
+        &self.parts
     }
 
-    /// What the statement says of the column at `position`.
-    pub(crate) fn column_sql(&self, position: usize) -> &str {
-        &self.parts[position]
+    pub(crate) fn column_count(&self) -> usize {
+        self.column_count
     }
 
     /// The default of the column at `position`.
@@ -209,20 +396,29 @@ fn joined(columns: &[&str], positions: &[usize]) -> String {
 }
 
 /// The type of the column at `position` and whether it can be `NULL`.
-fn column_type<E: EntityValues>(position: usize) -> (&'static str, bool) {
+pub(crate) fn column_type<E: EntityValues>(position: usize) -> (&'static str, bool) {
     E::COLUMN_TYPES.get(position).copied().unwrap_or(("", true))
+}
+
+pub(crate) fn foreign_key_name<E: EntityValues>(key: &ForeignKey) -> String {
+    key.name.map_or_else(|| format!("FK_{}_{}_{}", E::TABLE, key.principal.table, joined(E::COLUMNS, key.columns)), str::to_owned)
+}
+
+pub(crate) fn on_delete<E: EntityValues>(key: &ForeignKey) -> DeleteBehavior {
+    // A row that refers to no other one is not to be deleted with it.
+    let optional = key.columns.iter().any(|&position| column_type::<E>(position).1);
+    key.on_delete.unwrap_or(if optional { DeleteBehavior::NoAction } else { DeleteBehavior::Cascade })
+}
+
+pub(crate) fn index_name<E: EntityValues>(index: &Index) -> String {
+    index.name.map_or_else(|| format!("IX_{}_{}", E::TABLE, joined(E::COLUMNS, index.columns)), str::to_owned)
 }
 
 /// The constraint of a foreign key.
 fn foreign_key<E: EntityValues>(key: &ForeignKey) -> String {
     let principal = &key.principal;
-    let name = match key.name {
-        Some(name) => name.to_owned(),
-        None => format!("FK_{}_{}_{}", E::TABLE, principal.table, joined(E::COLUMNS, key.columns)),
-    };
-    // A row that refers to no other one is not to be deleted with it.
-    let optional = key.columns.iter().any(|&position| column_type::<E>(position).1);
-    let on_delete = match key.on_delete.unwrap_or(if optional { DeleteBehavior::NoAction } else { DeleteBehavior::Cascade }) {
+    let name = foreign_key_name::<E>(key);
+    let on_delete = match on_delete::<E>(key) {
         DeleteBehavior::Cascade => " ON DELETE CASCADE",
         DeleteBehavior::SetNull => " ON DELETE SET NULL",
         DeleteBehavior::Restrict => " ON DELETE RESTRICT",
@@ -240,7 +436,7 @@ fn foreign_key<E: EntityValues>(key: &ForeignKey) -> String {
 /// The indexes that `E` declares, and one for each foreign key, with which the database finds the
 /// rows that refer to a deleted one, unless its columns are the first ones of the key or of
 /// another index.
-fn indexes<E: EntityValues>() -> Vec<Index> {
+pub(crate) fn indexes<E: EntityValues>() -> Vec<Index> {
     let mut indexes = E::INDEXES.to_vec();
     for (position, key) in E::FOREIGN_KEYS.iter().enumerate() {
         let is_covered = |columns: &[usize]| columns.starts_with(key.columns);
@@ -259,10 +455,7 @@ fn create_index<E: EntityValues>(index: &Index) -> String {
         .iter()
         .map(|position| quote(E::COLUMNS[*position]) + if index.descending.contains(position) { " DESC" } else { "" })
         .collect();
-    let name = match index.name {
-        Some(name) => name.to_owned(),
-        None => format!("IX_{}_{}", E::TABLE, joined(E::COLUMNS, index.columns)),
-    };
+    let name = index_name::<E>(index);
     let unique = if index.unique { "UNIQUE " } else { "" };
     let filter = index.filter.map_or_else(String::new, |condition| format!(" WHERE {condition}"));
     format!("CREATE {unique}INDEX {} ON {} ({}){filter}", quote(&name), quote(E::TABLE), columns.join(", "))
@@ -295,6 +488,9 @@ pub fn context_tables(own: Vec<TableSchema>) -> Vec<TableSchema> {
         }
         next += 1;
     }
+
+    // Someone else creates a view, and it may read any of the tables.
+    tables.retain(|table| !table.is_view);
 
     fn place(position: usize, principals: &[Vec<usize>], placed: &mut Vec<usize>, seen: &mut [bool]) {
         if !std::mem::replace(&mut seen[position], true) {
@@ -338,6 +534,7 @@ pub fn context_tables(own: Vec<TableSchema>) -> Vec<TableSchema> {
 pub struct Migration {
     id: &'static str,
     sql: &'static str,
+    down: Option<&'static str>,
 }
 
 impl Migration {
@@ -350,7 +547,19 @@ impl Migration {
     /// assert_eq!(CREATE_USERS.id(), "20240301_create_users");
     /// ```
     pub const fn new(id: &'static str, sql: &'static str) -> Self {
-        Migration { id, sql }
+        Migration { id, sql, down: None }
+    }
+
+    /// The same migration with the SQL that takes it back, like the method `Down` in Entity Framework. `migrate_to` runs it.
+    ///
+    /// ```no_run
+    /// use linqrs::query::Migration;
+    ///
+    /// const ADD_EMAIL: Migration = Migration::new("20240302_add_email", "ALTER TABLE users ADD email TEXT").with_down("ALTER TABLE users DROP COLUMN email");
+    /// assert_eq!(ADD_EMAIL.down(), Some("ALTER TABLE users DROP COLUMN email"));
+    /// ```
+    pub const fn with_down(self, sql: &'static str) -> Self {
+        Migration { down: Some(sql), ..self }
     }
 
     /// The name of the migration in the history.
@@ -363,6 +572,16 @@ impl Migration {
         self.sql
     }
 
+    /// The SQL that takes the migration back.
+    pub fn down(&self) -> Option<&'static str> {
+        self.down
+    }
+
+    /// Whether `name` is the id, or what stands in it after the time.
+    pub(crate) fn is_named(&self, name: &str) -> bool {
+        self.id == name || self.id.split_once('_').is_some_and(|(_, own)| own.eq_ignore_ascii_case(name))
+    }
+
     /// The error of the migration when it fails because of `source`.
     pub(crate) fn failed(&self, source: QueryError) -> QueryError {
         QueryError::Migration {
@@ -371,26 +590,11 @@ impl Migration {
         }
     }
 
-    /// Finds the record of the migration in the history.
-    pub(crate) fn find_record(&self) -> SqlQuery {
-        self.query(format!(r#"SELECT 1 FROM "{HISTORY_TABLE}" WHERE "id" = ?"#))
-    }
+}
 
-    /// Records the migration as applied.
-    pub(crate) fn record(&self) -> SqlQuery {
-        self.query(format!(r#"INSERT INTO "{HISTORY_TABLE}" ("id", "applied_at") VALUES (?, datetime('now'))"#))
-    }
-
-    fn query(&self, sql: String) -> SqlQuery {
-        SqlQuery {
-            sql,
-            params: vec![Value::Text(self.id.to_owned())],
-        }
-    }
-
-    /// Whether the script has a statement such as `PRAGMA foreign_keys = OFF`.
-    pub(crate) fn turns_foreign_keys_off(&self) -> bool {
-        tokens(self.sql).split(|token| *token == Token::Symbol(';')).any(|statement| {
+/// Whether `script` has a statement such as `PRAGMA foreign_keys = OFF`.
+fn turns_foreign_keys_off(script: &str) -> bool {
+    tokens(script).split(|token| *token == Token::Symbol(';')).any(|statement| {
             let [Token::Word(pragma), rest @ ..] = statement else {
                 return false;
             };
@@ -402,6 +606,77 @@ impl Migration {
             matches!(rest, [Token::Word(name), Token::Symbol('=' | '('), Token::Word(value), ..]
                 if pragma == "pragma" && name == "foreign_keys" && ["off", "no", "false", "0"].contains(&value.as_str()))
         })
+}
+
+/// A migration that is applied, or taken back.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct Step<'m> {
+    pub(crate) migration: &'m Migration,
+    pub(crate) is_back: bool,
+}
+
+impl<'m> Step<'m> {
+    pub(crate) fn apply(migration: &'m Migration) -> Self {
+        Step { migration, is_back: false }
+    }
+
+    /// The script to run.
+    pub(crate) fn sql(&self) -> &'static str {
+        if self.is_back { self.migration.down.unwrap_or_default() } else { self.migration.sql }
+    }
+
+    pub(crate) fn turns_foreign_keys_off(&self) -> bool {
+        turns_foreign_keys_off(self.sql())
+    }
+
+    /// Finds the record of the migration in the history. One that is applied has none before, and one that is taken back has it.
+    pub(crate) fn find_record(&self, database: Database) -> SqlQuery {
+        self.query(format!("SELECT 1 FROM {} WHERE {} = {}", database.quote(HISTORY_TABLE), database.quote("id"), if database == Database::Postgres { "$1" } else { "?" }))
+    }
+
+    /// Records the migration as applied, or forgets it.
+    pub(crate) fn record(&self, database: Database) -> SqlQuery {
+        self.query(self.record_sql(database, if database == Database::Postgres { "$1" } else { "?" }))
+    }
+
+    /// The same, with `id` for the id.
+    pub(crate) fn record_sql(&self, database: Database, id: &str) -> String {
+        let (history, column) = (database.quote(HISTORY_TABLE), database.quote("id"));
+        match database {
+            _ if self.is_back => format!("DELETE FROM {history} WHERE {column} = {id}"),
+            Database::Sqlite => format!("INSERT INTO {history} ({column}, \"applied_at\") VALUES ({id}, datetime('now'))"),
+            _ => format!("INSERT INTO {history} ({column}) VALUES ({id})"),
+        }
+    }
+
+    fn query(&self, sql: String) -> SqlQuery {
+        SqlQuery { sql, params: vec![Value::Text(self.migration.id.to_owned())] }
+    }
+}
+
+/// The number of the migrations up to the one named `name`, where `0` is before the first one.
+pub(crate) fn place_of(migrations: &[Migration], name: &str) -> Result<usize, QueryError> {
+    let place = migrations.iter().position(|migration| migration.is_named(name)).map(|position| position + 1);
+    place.or((name == "0").then_some(0)).ok_or_else(|| QueryError::database(format!("there is no migration `{name}`")))
+}
+
+/// What leads from the `applied` migrations to the one named `target`: those after it are taken back, the last one first,
+/// and then the others are applied.
+pub(crate) fn steps<'m>(migrations: &'m [Migration], applied: &[String], target: &str) -> Result<Vec<Step<'m>>, QueryError> {
+    let (before, after) = migrations.split_at(place_of(migrations, target)?);
+    let is_applied = |migration: &&Migration| applied.iter().any(|id| id == migration.id);
+    let back = after.iter().rev().filter(is_applied).map(|migration| Step { migration, is_back: true });
+    let steps: Vec<Step<'m>> = back.chain(before.iter().filter(|migration| !is_applied(migration)).map(Step::apply)).collect();
+    check_way_back(&steps)?;
+    Ok(steps)
+}
+
+/// Nothing is taken back when one of the migrations cannot be.
+pub(crate) fn check_way_back(steps: &[Step<'_>]) -> Result<(), QueryError> {
+    match steps.iter().find(|step| step.is_back && step.migration.down.is_none()) {
+        Some(step) => Err(step.migration.failed(QueryError::database(format!("it has no script that takes it back, which is `{}.down.sql` beside it", step.migration.id)))),
+        None => Ok(()),
     }
 }
 
@@ -470,10 +745,9 @@ pub(crate) fn find_history() -> SqlQuery {
 }
 
 /// Creates the history.
+#[cfg(any(feature = "db-sqlite", feature = "_async"))]
 pub(crate) fn create_history() -> SqlQuery {
-    plain(&format!(
-        r#"CREATE TABLE IF NOT EXISTS "{HISTORY_TABLE}" ("id" TEXT NOT NULL CONSTRAINT "PK_{HISTORY_TABLE}" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#
-    ))
+    plain(Database::Sqlite.create_history())
 }
 
 /// Reads the ids of the applied migrations, in the order they were applied.
@@ -499,11 +773,12 @@ pub(crate) fn find_table(name: &str) -> SqlQuery {
 }
 
 /// A change of the schema that takes effect as a whole or not at all.
-pub(crate) enum SchemaChange<'a> {
+#[doc(hidden)]
+pub enum SchemaChange<'a> {
     /// Creates those of the tables that do not exist, with their indexes.
     Create(&'a [TableSchema]),
-    /// Applies a migration that the history does not have.
-    Migrate(&'a Migration),
+    /// Applies a migration that the history does not have, or takes one back that it has.
+    Migrate(Step<'a>),
     /// Drops every table and view.
     DropAll,
 }
@@ -514,7 +789,7 @@ impl SchemaChange<'_> {
     pub(crate) fn turns_foreign_keys_off(&self, nested: bool) -> bool {
         match self {
             SchemaChange::Create(_) => false,
-            SchemaChange::Migrate(migration) => migration.turns_foreign_keys_off(),
+            SchemaChange::Migrate(step) => step.turns_foreign_keys_off(),
             SchemaChange::DropAll => !nested,
         }
     }

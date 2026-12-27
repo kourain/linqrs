@@ -41,17 +41,18 @@ fn list(prefix: &str, owned: TokenStream, optional: bool) -> TokenStream {
             names: #owned::COLUMNS,
             types: #owned::COLUMN_TYPES,
             zeros: #owned::COLUMN_ZEROS,
+            stores: #owned::COLUMN_STORES,
             optional: #optional,
         }
     }
 }
 
 /// The columns of the struct itself, and then those of its owned fields.
-pub fn lists(names: &[String], types: &[TokenStream], zeros: &[TokenStream], owned: &[OwnedField<'_>]) -> TokenStream {
+pub fn lists(names: &[String], types: &[TokenStream], zeros: &[TokenStream], stores: &[TokenStream], owned: &[OwnedField<'_>]) -> TokenStream {
     let owned = owned.iter().map(OwnedField::list);
     quote! {
         &[
-            ::linqrs::query::macro_support::Columns { prefix: "", names: &[#(#names),*], types: &[#(#types),*], zeros: &[#(#zeros),*], optional: false },
+            ::linqrs::query::macro_support::Columns { prefix: "", names: &[#(#names),*], types: &[#(#types),*], zeros: &[#(#zeros),*], stores: &[#(#stores),*], optional: false },
             #(#owned),*
         ]
     }
@@ -82,11 +83,18 @@ fn constants(lists: &TokenStream) -> TokenStream {
     let names = names_of(lists);
     let types = others_of(lists, "types", quote!((&'static str, bool)));
     let zeros = others_of(lists, "zeros", quote!(::core::option::Option<&'static str>));
+    let stores = others_of(lists, "stores", quote!((::linqrs::query::StoreType, bool)));
     quote! {
+        const COLUMN_STORES: &'static [(::linqrs::query::StoreType, bool)] = #stores;
         const COLUMNS: &'static [&'static str] = #names;
         const COLUMN_TYPES: &'static [(&'static str, bool)] = #types;
         const COLUMN_ZEROS: &'static [::core::option::Option<&'static str>] = #zeros;
     }
+}
+
+/// What the column of a field holds, and whether its SQL type is `given`.
+pub fn store_of(given: bool, ty: &Type) -> TokenStream {
+    quote!((<#ty as ::linqrs::query::FromRow>::STORE, #given))
 }
 
 /// The options of `#[owned(...)]`.
@@ -128,12 +136,13 @@ struct Parts<'a> {
     columns: Vec<String>,
     sql_types: Vec<TokenStream>,
     zeros: Vec<TokenStream>,
+    stores: Vec<TokenStream>,
     owned: Vec<OwnedField<'a>>,
 }
 
 impl<'a> Parts<'a> {
     fn of(fields: impl Iterator<Item = &'a Field>) -> syn::Result<Self> {
-        let mut parts = Parts { names: Vec::new(), types: Vec::new(), visibilities: Vec::new(), columns: Vec::new(), sql_types: Vec::new(), zeros: Vec::new(), owned: Vec::new() };
+        let mut parts = Parts { names: Vec::new(), types: Vec::new(), visibilities: Vec::new(), columns: Vec::new(), sql_types: Vec::new(), zeros: Vec::new(), stores: Vec::new(), owned: Vec::new() };
         for field in fields {
             let options = Options::parse(&field.attrs, &["owned", "column", "sql_type"])?;
             let (name, ty) = (field.ident.as_ref().expect("named field"), &field.ty);
@@ -142,6 +151,7 @@ impl<'a> Parts<'a> {
                 parts.owned.push(OwnedField { vis: &field.vis, name, ty, prefix: column });
                 continue;
             }
+            parts.stores.push(store_of(options.sql_type.is_some(), ty));
             let sql_type = options.sql_type.map_or_else(|| quote!(<#ty as ::linqrs::query::FromRow>::SQL_TYPE), |sql_type| quote!(#sql_type));
             parts.sql_types.push(quote!((#sql_type, <#ty as ::linqrs::query::FromRow>::NULLABLE)));
             parts.zeros.push(quote!(<#ty as ::linqrs::query::FromRow>::SQL_ZERO));
@@ -154,7 +164,7 @@ impl<'a> Parts<'a> {
     }
 
     fn lists(&self) -> TokenStream {
-        lists(&self.columns, &self.sql_types, &self.zeros, &self.owned)
+        lists(&self.columns, &self.sql_types, &self.zeros, &self.stores, &self.owned)
     }
 
     /// The struct with the columns, which `vis` tells who sees, and its value for the columns from `first` on of
@@ -355,7 +365,7 @@ fn expand_enum(input: &DeriveInput, variants: &Punctuated<syn::Variant, Token![,
     }
     let lists = quote! {
         &[
-            ::linqrs::query::macro_support::Columns { prefix: "", names: &[""], types: &[("TEXT", false)], zeros: &[::core::option::Option::None], optional: false },
+            ::linqrs::query::macro_support::Columns { prefix: "", names: &[""], types: &[("TEXT", false)], zeros: &[::core::option::Option::None], stores: &[(::linqrs::query::StoreType::Text, false)], optional: false },
             #(#lists),*
         ]
     };
@@ -419,7 +429,8 @@ fn list_of(prefix: &str, lists: &TokenStream) -> TokenStream {
     let names = names_of(lists);
     let types = others_of(lists, "types", quote!((&'static str, bool)));
     let zeros = others_of(lists, "zeros", quote!(::core::option::Option<&'static str>));
-    quote!(::linqrs::query::macro_support::Columns { prefix: #prefix, names: #names, types: #types, zeros: #zeros, optional: true })
+    let stores = others_of(lists, "stores", quote!((::linqrs::query::StoreType, bool)));
+    quote!(::linqrs::query::macro_support::Columns { prefix: #prefix, names: #names, types: #types, zeros: #zeros, stores: #stores, optional: true })
 }
 
 #[cfg(test)]

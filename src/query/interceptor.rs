@@ -2,7 +2,7 @@
 //! Entity Framework.
 
 // Only the database drivers run statements.
-#![cfg_attr(not(any(feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
+#![cfg_attr(not(any(feature = "db-sqlite", feature = "_async")), allow(dead_code))]
 
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};

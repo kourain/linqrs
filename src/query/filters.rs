@@ -216,7 +216,7 @@ impl QueryModel {
 impl Source {
     fn ignore_query_filters(&mut self, ignored: &Ignored) {
         match self {
-            Source::Table { .. } | Source::Sql { .. } => {}
+            Source::Table { .. } | Source::Sql { .. } | Source::Elements { .. } => {}
             Source::Subquery { query, alias } => {
                 query.ignore_query_filters(ignored);
                 if let Some(position) = *alias {

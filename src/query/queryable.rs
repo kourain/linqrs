@@ -284,7 +284,7 @@ pub(crate) fn and(left: Option<Node>, right: Option<Node>) -> Option<Node> {
 pub(crate) fn join_operand(mut state: QueryModel, position: u8) -> Source {
     let is_bare = state.is_bare();
     match &mut state.source {
-        Source::Table { alias, .. } | Source::Sql { alias, .. } if is_bare => {
+        Source::Table { alias, .. } | Source::Sql { alias, .. } | Source::Elements { alias, .. } if is_bare => {
             *alias = Some(position);
             state.source
         }
@@ -1250,7 +1250,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
     /// # #[entity(table = "orders")]
     /// # struct Order { id: i64, user_id: i64, total: f64 }
     /// let sql = query!(User::query().average(|u| u.age)).to_sql(&Postgres);
-    /// assert_eq!(sql.sql, r#"SELECT AVG("age") FROM "users""#);
+    /// assert_eq!(sql.sql, r#"SELECT CAST(AVG("age") AS DOUBLE PRECISION) FROM "users""#);
     /// ```
     #[track_caller]
     pub fn average<T, F>(&self, selector: F) -> Scalar<Option<f64>, S>

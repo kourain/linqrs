@@ -124,6 +124,7 @@ pub struct ForeignKey {
 pub(crate) struct Principal {
     pub(crate) table: &'static str,
     pub(crate) columns: &'static [&'static str],
+    /// The positions of the columns to which it refers: the primary key, or others that are unique.
     pub(crate) key: &'static [usize],
     /// The positions of the columns that the database generates.
     pub(crate) generated: &'static [usize],
@@ -140,13 +141,25 @@ impl ForeignKey {
     /// it does not compile when they are not as many.
     pub const fn to<P: EntityValues>(columns: &'static [usize]) -> Self {
         assert_key::<P>();
-        assert!(columns.len() == P::KEY.len(), "a foreign key has as many fields as the key that it refers to");
+        Self::to_columns::<P>(columns, P::KEY)
+    }
+
+    /// The columns refer to those of `P` at the positions `key`, which have a unique index without a filter with the same
+    /// columns in the same order, like `HasPrincipalKey()`. In a constant, it does not compile without one.
+    pub const fn to_columns<P: EntityValues>(columns: &'static [usize], key: &'static [usize]) -> Self {
+        assert!(columns.len() == key.len(), "a foreign key has as many fields as the key that it refers to");
+        assert!(is_same(key, P::KEY) || is_unique::<P>(key), "`principal_key` needs a unique index on the same fields in the same order: mark the field with `#[entity(unique)]`");
+        let mut index = 0;
+        while index < key.len() {
+            assert!(key[index] >= P::COLUMN_TYPES.len() || !P::COLUMN_TYPES[key[index]].1, "`principal_key` cannot name an `Option`: a row without a value is none to refer to");
+            index += 1;
+        }
         ForeignKey {
             columns,
             principal: Principal {
                 table: P::TABLE,
                 columns: P::COLUMNS,
-                key: P::KEY,
+                key,
                 generated: P::GENERATED,
                 foreign_keys: || P::FOREIGN_KEYS,
                 #[cfg(feature = "dbctx")]
@@ -172,6 +185,27 @@ impl ForeignKey {
     pub const fn name(self, name: &'static str) -> Self {
         ForeignKey { name: Some(name), ..self }
     }
+}
+
+const fn is_same(left: &[usize], right: &[usize]) -> bool {
+    let mut index = 0;
+    while index < left.len() && index < right.len() && left[index] == right[index] {
+        index += 1;
+    }
+    index == left.len() && index == right.len()
+}
+
+/// Whether a value of the columns belongs to one row.
+const fn is_unique<P: EntityValues>(columns: &[usize]) -> bool {
+    let mut index = 0;
+    while index < P::INDEXES.len() {
+        let found = &P::INDEXES[index];
+        if found.unique && found.filter.is_none() && is_same(found.columns, columns) {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// What the database does with the rows that refer to a row that is deleted, like

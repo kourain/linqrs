@@ -78,7 +78,7 @@ pub trait Executor {
 /// An [`AsyncExecutor`] that returns rows as the database reads them, for
 /// [`as_stream`](Queryable::as_stream_on). The `db-sqlite-async` feature implements it for the
 /// same types as `AsyncExecutor`.
-#[cfg(feature = "db-sqlite-async")]
+#[cfg(feature = "_async")]
 pub trait AsyncStreamExecutor: AsyncExecutor {
     /// Runs `query` and returns its rows as a stream, one at a time.
     ///
@@ -90,7 +90,7 @@ pub trait AsyncStreamExecutor: AsyncExecutor {
 }
 
 /// The next item of `stream`, without a dependency on a stream library.
-#[cfg(feature = "db-sqlite-async")]
+#[cfg(feature = "_async")]
 pub(crate) async fn next_item<S: futures_core::Stream + ?Sized>(mut stream: std::pin::Pin<&mut S>) -> Option<S::Item> {
     std::future::poll_fn(|context| stream.as_mut().poll_next(context)).await
 }
@@ -206,7 +206,7 @@ impl<E: QuerySource, R: FromRow, O, S: Clone> Queryable<E, R, O, S> {
     ///     println!("{}", user?.name);
     /// }
     /// ```
-    #[cfg(feature = "db-sqlite-async")]
+    #[cfg(feature = "_async")]
     pub fn as_stream_on<X: AsyncStreamExecutor + Send>(&self, executor: X) -> impl futures_core::Stream<Item = Result<R, QueryError>> + Send + use<E, R, O, S, X>
     where
         R: Send,

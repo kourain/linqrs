@@ -5,7 +5,7 @@ use sea_query::{
     TableRef, UnionType,
 };
 
-use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, NO_DATE_MATH, Node};
+use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, NO_DATE_MATH, NO_JSON, Node};
 use super::joins::UNJOINED;
 use super::scope::Scopes;
 use super::{DatePart, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, semantics};
@@ -124,6 +124,7 @@ impl Builder {
             Source::Sql { sql, columns, named, alias } => {
                 query.from(written(sql, columns, *named, *alias, self.table_name(*alias)));
             }
+            Source::Elements { .. } => panic!("{NO_JSON}"),
         }
     }
 
@@ -153,6 +154,7 @@ impl Builder {
                 let table = written(sql, columns, *named, *alias, self.table_name(*alias));
                 query.join(join_type, table, condition(self));
             }
+            Source::Elements { .. } => panic!("{NO_JSON}"),
             Source::Join { .. } | Source::Compound { .. } => unreachable!("the right side of a join has an alias"),
         }
     }
@@ -178,7 +180,7 @@ impl Builder {
                 }
             }
             Source::Subquery { alias, .. } => self.all_of(query, *alias),
-            Source::Compound { .. } | Source::Join { .. } => self.all_of(query, None),
+            Source::Compound { .. } | Source::Join { .. } | Source::Elements { .. } => self.all_of(query, None),
         }
     }
 
@@ -258,7 +260,28 @@ impl Builder {
             Function::Length => return Func::char_length(args.next().expect("one argument")).into(),
             Function::Abs => return Func::abs(args.next().expect("one argument")).into(),
             Function::Random => return Func::random().into(),
-            Function::DateMath(_) => panic!("{NO_DATE_MATH}"),
+            Function::DateMath(..) => panic!("{NO_DATE_MATH}"),
+            Function::Json(..) => panic!("{NO_JSON}"),
+            Function::Find => {
+                let (text, part) = (args.next().expect("a text"), args.next().expect("another one"));
+                let found = Func::cust(Alias::new("INSTR")).args([text, part]);
+                return SeaExpr::from(Func::cust(Alias::new("NULLIF")).args([SeaExpr::from(found), SeaExpr::val(0)])).sub(1);
+            }
+            Function::Truncate => "TRUNC",
+            Function::Sign => "SIGN",
+            Function::Exp => "EXP",
+            Function::Ln => "LN",
+            Function::Log10 => "LOG10",
+            Function::Sin => "SIN",
+            Function::Cos => "COS",
+            Function::Tan => "TAN",
+            Function::Asin => "ASIN",
+            Function::Acos => "ACOS",
+            Function::Atan => "ATAN",
+            Function::Atan2 => "ATAN2",
+            Function::Least => "LEAST",
+            Function::Greatest => "GREATEST",
+            Function::Separated => unreachable!("only `join_text` has it"),
             Function::DatePart(part) => return date_part(part, args.next().expect("one argument")),
             Function::Trim => "TRIM",
             Function::TrimStart => "LTRIM",
@@ -284,6 +307,7 @@ impl Builder {
             AggregateFunction::Min => Func::min(argument),
             AggregateFunction::Max => Func::max(argument),
             AggregateFunction::Average => Func::avg(argument),
+            AggregateFunction::Join => panic!("join_text is not translated for sea-query, which has no function for all databases"),
         }
         .into()
     }
