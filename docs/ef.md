@@ -403,6 +403,7 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. |
 | `[Index(nameof(Name))]`, `HasIndex(...).IsUnique()` | `#[entity(index)]`, `#[entity(unique)]` | On a field, or on the struct for several fields: `#[entity(index(blog_id, descending(stars)))]`. |
 | `HasOne<Blog>().WithMany().HasForeignKey(p => p.BlogId)` | `#[entity(foreign_key = Blog)]` | On the field. The type is checked when the program is compiled. |
+| `HasForeignKey(c => c.CountryCode).HasPrincipalKey(c => c.Code)`, `HasAlternateKey(c => c.Code)` | `#[entity(foreign_key = Country, principal_key = code)]`, and `#[entity(unique)]` on `code` | The alternate key is a unique index and not a unique constraint, `IX_countries_code` and not `AK_countries_code`. Entity Framework refuses to change its value. Here it can change, and the database refuses that while a row refers to it. |
 | `HasDefaultValue(3)`, `HasDefaultValueSql("...")`, `HasSentinel(-1)` | `#[entity(default = 3)]`, `default_sql = "..."`, `sentinel = -1` | `add` leaves the column out while the field has its `Default`, as Entity Framework does for `default(T)`. An empty text is "not set" too, where Entity Framework takes `null`. A key cannot have one. |
 | `HasComputedColumnSql("price * 2", stored: true)` | `#[entity(computed = "price * 2", stored)]` | The column has the type of the field, so that decimals compare. |
 | `HasCheckConstraint("CK_price", "price >= 0")` | `#[entity(check("CK_price", "price >= 0"))]`, or `check = "price >= 0"` on the field | The one of a field is named after the table and the column. |
@@ -473,6 +474,5 @@ After a save fails, its changes stay queued. Correct the entity and pass it to `
 | `migrations bundle`, `migrations script --idempotent` | The program itself, which calls `migrate`, or `cargo linqrs database update`. |
 | `HasData(...)` | [`use_seeding`](../README.md#seeding), or `INSERT` in a migration. |
 | `OwnsMany(...)` | `Json<Vec<Item>>`, or an entity with a foreign key. |
-| `HasAlternateKey(...)`, a foreign key to other columns than the primary key | A foreign key to the primary key, and `#[entity(unique)]`. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |
 

@@ -227,6 +227,7 @@ impl<'a> Unwritten<'a> {
                 life.changes.push((position, change.is_insert()));
             }
         }
+        self.order_unique_keys(&lives);
         if lives.values().all(|life| life.changes.is_empty()) {
             return;
         }
@@ -252,6 +253,42 @@ impl<'a> Unwritten<'a> {
                 }
                 if lives[row].deleted(None).is_some() {
                     since.insert((own, row), position);
+                }
+            }
+        }
+    }
+
+    /// Orders the changes of rows that refer to others by values in a unique index, those among `lives` whose changes do not
+    /// tell. Another row may take such a value in the same save after one has given it up, and updates do both.
+    fn order_unique_keys(&mut self, lives: &HashMap<&RowId, Life>) {
+        let changes = self.changes;
+        // By which changes each of them goes and comes.
+        let mut keys: HashMap<&RowId, (Vec<usize>, Vec<usize>)> = HashMap::new();
+        for (position, ties) in changes.iter().enumerate().filter_map(|(position, change)| Some((position, change.ties()?))) {
+            let is_key = |row: &RowId| lives.get(row).is_some_and(|life| life.changes.is_empty());
+            for value in ties.gives_up.iter().filter(|value| is_key(&value.row)) {
+                keys.entry(&value.row).or_default().0.push(position);
+            }
+            for (value, _) in ties.takes.iter().filter(|(value, is_new)| *is_new && is_key(&value.row)) {
+                keys.entry(&value.row).or_default().1.push(position);
+            }
+        }
+        if keys.is_empty() {
+            return;
+        }
+        for (position, change) in changes.iter().enumerate() {
+            let Some(ties) = change.ties() else {
+                continue;
+            };
+            // What refers to a value until now does so no more before that goes.
+            for (gone, _) in ties.referred_to.iter().filter_map(|row| keys.get(row)) {
+                gone.iter().for_each(|&gone| self.follow(position, gone, true));
+            }
+            for (gone, come) in ties.refers_to.iter().filter_map(|row| keys.get(row)) {
+                match come.last() {
+                    Some(&come) => self.follow(come, position, true),
+                    // It goes for good, and the database decides what becomes of the row.
+                    None => gone.iter().for_each(|&gone| self.follow(position, gone, true)),
                 }
             }
         }
@@ -306,6 +343,10 @@ impl<'a> Unwritten<'a> {
 
     /// `later` waits for `earlier`.
     fn follow(&mut self, earlier: usize, later: usize, is_certain: bool) {
+        // A row may refer to itself.
+        if earlier == later {
+            return;
+        }
         self.followers[earlier].push((later, is_certain));
         *self.waits[later].count(is_certain) += 1;
     }

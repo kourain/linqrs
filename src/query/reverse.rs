@@ -370,6 +370,14 @@ pub(crate) fn program(found: &[Found], database: Database, context: &str, tables
     Ok(program)
 }
 
+/// Whether an entity can declare the foreign `key` to the table `principal`: it refers to the primary key, or to columns
+/// without `NULL` that have a unique index.
+fn is_declared(principal: &Layout, key: &Reference) -> bool {
+    let is_whole = |index: &&Indexed| index.is_unique && index.filter.is_none() && index.columns.iter().map(|(name, _)| name).eq(&key.principal);
+    let is_required = || key.principal.iter().all(|name| principal.columns.iter().any(|column| column.name == *name && column.is_required));
+    key.on_delete != "SET DEFAULT" && (principal.key == key.principal || (is_required() && principal.indexes.iter().any(|index| is_whole(&index))))
+}
+
 /// The struct of one table.
 fn entity(table: &Written<'_>, position: usize, all: &[Written<'_>], database: Database, contains: &mut Vec<(usize, usize)>, names: &mut Vec<&'static str>) -> String {
     let layout = &table.found.layout;
@@ -399,9 +407,15 @@ fn entity(table: &Written<'_>, position: usize, all: &[Written<'_>], database: D
     let mut navigations = Vec::new();
     let mut declared: Vec<&Reference> = Vec::new();
     for key in &layout.foreign_keys {
-        let Some((principal, target)) = all.iter().enumerate().find(|(_, other)| other.found.layout.name == key.table).filter(|(_, other)| other.found.layout.key == key.principal && key.on_delete != "SET DEFAULT") else {
-            notes.push(format!("// The foreign key `{}` to `{}` is left out: it needs an entity whose key it holds.\n", key.name, key.table));
+        let Some((principal, target)) = all.iter().enumerate().find(|(_, other)| other.found.layout.name == key.table).filter(|(_, other)| is_declared(&other.found.layout, key)) else {
+            notes.push(format!("// The foreign key `{}` to `{}` is left out: it needs an entity with its columns as the key, or as a unique index without an `Option`.\n", key.name, key.table));
             continue;
+        };
+        let principal_fields: Vec<String> = if target.found.layout.key == key.principal {
+            Vec::new()
+        } else {
+            let field = |column: &String| target.found.layout.columns.iter().zip(&target.fields).find(|(other, _)| other.name == *column).map(|(_, field)| field.clone());
+            key.principal.iter().filter_map(field).collect()
         };
         declared.push(key);
         let is_optional = key.columns.iter().any(|column| place(column).is_some_and(|position| !layout.columns[position].is_required));
@@ -414,16 +428,22 @@ fn entity(table: &Written<'_>, position: usize, all: &[Written<'_>], database: D
         };
         let is_named = key.name != format!("FK_{}_{}_{}", layout.name, key.table, key.columns.join("_"));
         match key.columns.as_slice() {
-            [column] if !is_named => of_field[place(column).unwrap_or(0)].push(format!("foreign_key = {}{on_delete}", target.name)),
+            [column] if !is_named => {
+                let principal_key = principal_fields.first().map(|field| format!(", principal_key = {}", ident(field))).unwrap_or_default();
+                of_field[place(column).unwrap_or(0)].push(format!("foreign_key = {}{principal_key}{on_delete}", target.name));
+            }
             columns => {
                 let name = if is_named { format!(", name = {}", quoted(&key.name)) } else { String::new() };
-                options.push(format!("foreign_key({}, references = {}{on_delete}{name})", fields_of(columns).join(", "), target.name));
+                let fields: Vec<String> = principal_fields.iter().map(|field| ident(field)).collect();
+                let principal_key = if fields.is_empty() { String::new() } else { format!(", principal_key({})", fields.join(", ")) };
+                options.push(format!("foreign_key({}, references = {}{principal_key}{on_delete}{name})", fields_of(columns).join(", "), target.name));
             }
         }
         // Between two entities with two foreign keys, a navigation would not tell which one it follows.
         let is_only = layout.foreign_keys.iter().filter(|other| other.table == key.table).count() == 1;
         if let ([column], true) = (key.columns.as_slice(), is_only && principal != position) {
-            let name = field_of(column).strip_suffix("_id").unwrap_or_default().to_owned();
+            let end = format!("_{}", principal_fields.first().map_or("id", String::as_str));
+            let name = field_of(column).strip_suffix(&end).unwrap_or_default().to_owned();
             if !name.is_empty() && !table.fields.contains(&name) && !reaches(contains, principal, position) {
                 contains.push((position, principal));
                 navigations.push(format!("    pub {}: Option<{}>,\n", ident(&name), target.name));
@@ -438,8 +458,7 @@ fn entity(table: &Written<'_>, position: usize, all: &[Written<'_>], database: D
         let other_layout = &other.found.layout;
         let is_one = other_layout.key == key.columns || other_layout.indexes.iter().any(|index| index.is_unique && index.columns.iter().map(|(name, _)| name).eq(&key.columns));
         let name = snake_case(&other_layout.name);
-        let is_declared = layout.key == key.principal && key.on_delete != "SET DEFAULT";
-        if is_declared && !is_one && !table.found.is_view && !table.fields.contains(&name) && name != snake_case(&other.name) && other_position != position {
+        if is_declared(layout, key) && !is_one && !table.found.is_view && !table.fields.contains(&name) && name != snake_case(&other.name) && other_position != position {
             navigations.push(format!("    pub {}: Vec<{}>,\n", ident(&name), other.name));
         }
     }

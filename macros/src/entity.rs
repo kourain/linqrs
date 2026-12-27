@@ -97,7 +97,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         }
         indexes.extend(attributes.index.then(|| Index::of(name, false)));
         indexes.extend(attributes.unique.then(|| Index::of(name, true)));
-        foreign_keys.extend(attributes.foreign_key.clone().map(|principal| ForeignKey::of(name, principal, attributes.on_delete.clone())));
+        foreign_keys.extend(attributes.foreign_key.clone().map(|principal| ForeignKey::of(name, principal, attributes.principal_key.clone(), attributes.on_delete.clone())));
         if name.unraw() == "id" {
             id_field = Some(position);
         } else if name.unraw() == type_id {
@@ -511,6 +511,7 @@ struct FieldAttributes {
     index: bool,
     unique: bool,
     foreign_key: Option<Type>,
+    principal_key: Option<Ident>,
     on_delete: Option<Ident>,
     navigation: navigation::Options,
     /// An option that is about a column.
@@ -529,6 +530,7 @@ impl FieldAttributes {
 fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
     let mut found = FieldAttributes::default();
     let mut on_delete = None;
+    let mut principal_key = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("entity")) {
         attr.parse_nested_meta(|meta| {
             if found.navigation.parse(&meta)? {
@@ -585,19 +587,24 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
                     return Err(meta.error("a field has one `foreign_key`; `foreign_key(...)` on the struct declares another one"));
                 }
                 Ok(())
+            } else if meta.path.is_ident("principal_key") {
+                principal_key = Some(meta.path.span());
+                found.principal_key = Some(meta.value()?.parse()?);
+                Ok(())
             } else if meta.path.is_ident("on_delete") {
                 on_delete = Some(meta.path.span());
                 found.on_delete = Some(constraint::delete_behavior(&meta)?);
                 Ok(())
             } else {
                 Err(meta.error(
-                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...`, `on_delete = ...`, `default = ...`, `default_sql = \"...\"`, `sentinel = ...`, `computed = \"...\"`, `stored`, `check = \"...\"`, `owned`, `navigation` or `auto_include`",
+                    "expected `column = \"...\"`, `key`, `concurrency_token`, `row_version`, `sql_type = \"...\"`, `index`, `unique`, `foreign_key = ...`, `principal_key = ...`, `on_delete = ...`, `default = ...`, `default_sql = \"...\"`, `sentinel = ...`, `computed = \"...\"`, `stored`, `check = \"...\"`, `owned`, `navigation` or `auto_include`",
                 ))
             }
         })?;
     }
-    match on_delete {
-        Some(place) if found.foreign_key.is_none() => Err(syn::Error::new(place, "`on_delete` needs a `foreign_key = ...` on the same field")),
+    match (on_delete, principal_key) {
+        (Some(place), _) if found.foreign_key.is_none() => Err(syn::Error::new(place, "`on_delete` needs a `foreign_key = ...` on the same field")),
+        (_, Some(place)) if found.foreign_key.is_none() => Err(syn::Error::new(place, "`principal_key` needs a `foreign_key = ...` on the same field")),
         _ => Ok(found),
     }
 }

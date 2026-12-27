@@ -724,6 +724,11 @@ impl<'a> Comparison<'a> {
             // A foreign key needs an index, and keeps it from being dropped.
             let gone = old.indexes.iter().filter(|index| !model.indexes.contains(index));
             self.suspended.extend(gone.flat_map(|index| &index.columns).map(|(column, _)| (name.clone(), column.clone())));
+        } else {
+            // Nor can a unique index go to whose columns a foreign key refers.
+            let keys: Vec<&Reference> = self.old.iter().flat_map(|table| &table.foreign_keys).filter(|key| same(&key.table, name)).collect();
+            let gone = old.indexes.iter().filter(|index| index.is_unique && !model.indexes.contains(index) && keys.iter().any(|key| index.columns.iter().map(|(column, _)| column).eq(&key.principal)));
+            self.suspended.extend(gone.flat_map(|index| &index.columns).map(|(column, _)| (name.clone(), column.clone())));
         }
 
         self.compare_items(old, model, |table| &table.checks[..], |table, check| format!("ALTER TABLE {} ADD {}", database.quote(table), database.check(check)), Database::drop_check);

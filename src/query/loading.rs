@@ -85,15 +85,15 @@ impl Tracker {
         let related = || known.shown.iter().flat_map(|shown| &shown.related).filter(|related| related.navigation == position);
         // The foreign key counts when only that has changed, now or when the context last saw the entity. The program
         // need not have received the one of an entity that it has put there.
-        let is_changed = |before: &Before, there: &RowKey| {
+        let is_changed = |before: &Before| {
             let (columns, values) = (held.link.entity, before.values());
-            let referred = columns.iter().zip(there).all(|(&column, key)| is_same(&values[column], &key.0));
+            let referred = columns.iter().zip(held.referred.iter().flatten()).all(|(&column, key)| is_same(&values[column], &key.0));
             let had = |column: usize| if before.is_rolled_back { before.snapshot.had(column, given.own(column)) } else { before.had(column, &given) };
             !referred || columns.iter().any(|&column| !had(column))
         };
         let was_there = |key: &RowKey| related().any(|related| !related.is_earlier && related.snapshot.key() == *key);
         let counts = |there: &RowKey| match &row {
-            Some(_) => was_there(there) && before.as_ref().is_some_and(|before| is_changed(before, there)),
+            Some(_) => was_there(there) && before.as_ref().is_some_and(is_changed),
             None => self.graphs.loaded_into_new.get(&(position, address_of(entity))) == Some(there),
         };
         let key = held.key::<E>(&given.values, counts);

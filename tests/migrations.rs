@@ -701,3 +701,68 @@ mod views {
         assert_eq!(names(&created.source().lock(), "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite%' ORDER BY name"), ["IX_books_writer_id", "books", "writers"]);
     }
 }
+
+model! {
+    plain { country: Country, city: City, }
+    #[entity(table = "alternate_countries")]
+    pub struct Country { id: i64, code: String, part: i32 }
+    #[entity(table = "alternate_cities")]
+    pub struct City { id: i64, country_code: String, part: i32 }
+}
+
+model! {
+    by_code { country: Country, city: City, }
+    #[entity(table = "alternate_countries")]
+    pub struct Country { id: i64, #[entity(unique)] code: String, part: i32 }
+    #[entity(table = "alternate_cities")]
+    pub struct City { id: i64, #[entity(foreign_key = Country, principal_key = code)] country_code: String, part: i32 }
+}
+
+// The foreign key stays, and the unique index is another one.
+model! {
+    renewed { country: Country, city: City, }
+    #[entity(table = "alternate_countries", unique(descending(code), name = "by_code"))]
+    pub struct Country { id: i64, code: String, part: i32 }
+    #[entity(table = "alternate_cities")]
+    pub struct City { id: i64, #[entity(foreign_key = Country, principal_key = code)] country_code: String, part: i32 }
+}
+
+model! {
+    by_both { country: Country, city: City, }
+    #[entity(table = "alternate_countries", unique(code, part))]
+    pub struct Country { id: i64, code: String, part: i32 }
+    #[entity(table = "alternate_cities", foreign_key(country_code, part, references = Country, principal_key(code, part), on_delete = Restrict))]
+    pub struct City { id: i64, country_code: String, part: i32 }
+}
+
+/// Foreign keys to unique columns come after their unique index, and go before it, with the rows in the tables.
+#[test]
+fn foreign_keys_to_unique_columns_are_migrated() {
+    let conn = empty();
+    let folder = Folder::new();
+    let context = plain::Db::new(conn.clone());
+    plain::Db::add_migration(&folder.0, "create").unwrap();
+    context.migrate(&folder.migrations()).unwrap();
+    conn.execute_sql(linqrs::query::RawSql::trusted("INSERT INTO alternate_countries (code, part) VALUES ('vn', 1), ('fr', 2)")).unwrap();
+    conn.execute_sql(linqrs::query::RawSql::trusted("INSERT INTO alternate_cities (country_code, part) VALUES ('vn', 1), ('fr', 2)")).unwrap();
+    let wrong = "INSERT INTO alternate_cities (country_code, part) VALUES ('??', 1)";
+    let steps: [fn(&Path); 5] = [
+        |folder| drop(by_code::Db::add_migration(folder, "a").unwrap()),
+        |folder| drop(renewed::Db::add_migration(folder, "b").unwrap()),
+        |folder| drop(by_both::Db::add_migration(folder, "c").unwrap()),
+        |folder| drop(by_code::Db::add_migration(folder, "d").unwrap()),
+        |folder| drop(plain::Db::add_migration(folder, "e").unwrap()),
+    ];
+    for (position, step) in steps.iter().enumerate() {
+        step(&folder.0);
+        let all = folder.migrations();
+        context.migrate(&all).unwrap_or_else(|error| panic!("{error}: {}", folder.last()));
+        assert_eq!(conn.execute_sql(linqrs::query::RawSql::trusted(wrong)).is_err(), position < 4, "{}", folder.last());
+        // Back, and there again.
+        if position < 4 {
+            context.migrate_to(&all, all[position].id()).unwrap_or_else(|error| panic!("{error}: {:?}", all[position + 1].id()));
+            context.migrate(&all).unwrap();
+        }
+    }
+    assert!(!plain::Db::has_pending_model_changes(&folder.migrations()).unwrap());
+}

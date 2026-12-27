@@ -199,7 +199,7 @@ impl Step<'_> {
             return false;
         };
         let is_other_key = |(&column, &position): (&usize, &usize)| !is_empty(given.own(column)) && !is_same(given.own(column), &holder.values[position]);
-        let mut back = Back(self, holder, self.link.related.iter().zip(holder.entity.key).any(is_other_key));
+        let mut back = Back(self, holder, self.link.related.iter().zip(holder.referred).any(is_other_key));
         entity.visit_related(&mut back);
         back.2
     }
@@ -211,14 +211,22 @@ pub(crate) struct Principal<'a> {
     entity: &'static EntityType,
     values: &'a Arc<[Value]>,
     keys: &'a [Key],
+    /// The positions of the columns to which the foreign key refers.
+    referred: &'static [usize],
 }
 
 impl<'a> Principal<'a> {
+    /// The same for a foreign key that refers to the columns at the positions `referred`.
+    fn by(self, referred: &'static [usize]) -> Self {
+        Principal { referred, ..self }
+    }
+
     fn new<E: EntityValues>(values: &'a Arc<[Value]>, keys: &'a [Key]) -> Self {
         Principal {
             entity: EntityType::of::<E>(),
             values,
             keys,
+            referred: E::KEY,
         }
     }
 
@@ -227,6 +235,7 @@ impl<'a> Principal<'a> {
             entity: snapshot.entity,
             values: &snapshot.values,
             keys: &snapshot.keys,
+            referred: snapshot.entity.key,
         }
     }
 
@@ -236,7 +245,7 @@ impl<'a> Principal<'a> {
         if columns.iter().any(|column| given.holder_key.contains(column)) {
             given.holder_key = &[];
         }
-        for (&column, &position) in columns.iter().zip(self.entity.key) {
+        for (&column, &position) in columns.iter().zip(self.referred) {
             let generated = self.keys.iter().find(|key| key.position == position).and_then(|key| key.generated.clone());
             if let Some(generated) = &generated {
                 generated.slot.share();
@@ -245,19 +254,19 @@ impl<'a> Principal<'a> {
         }
     }
 
-    /// Whether an entity with `values` has the same key.
+    /// Whether an entity with `values` has the same primary key.
     fn has_key(&self, values: &[Value]) -> bool {
-        self.is_key(self.entity.key, values)
+        self.entity.key.iter().all(|&position| is_same(&self.values[position], &values[position]))
     }
 
-    /// Whether `values` have its key in the columns at the positions `columns`.
+    /// Whether `values` refer to it with the columns at the positions `columns`.
     pub(crate) fn is_key(&self, columns: &[usize], values: &[Value]) -> bool {
-        columns.iter().zip(self.entity.key).all(|(&column, &position)| is_same(&self.values[position], &values[column]))
+        columns.iter().zip(self.referred).all(|(&column, &position)| is_same(&self.values[position], &values[column]))
     }
 
-    /// Its key.
+    /// The values to which the foreign key refers.
     fn key(&self) -> Vec<Value> {
-        self.entity.key.iter().map(|&position| self.values[position].clone()).collect()
+        self.referred.iter().map(|&position| self.values[position].clone()).collect()
     }
 
     /// The snapshot of a `T` with the values `given` that stands for this one, and gets the same keys when
@@ -422,7 +431,7 @@ fn has_moved<T: EntityValues>(columns: &'static [usize], entity: &T, given: &Giv
                 && let Some(other) = entities.next()
             {
                 let values = other.values();
-                self.2 |= self.0.iter().zip(T::KEY).any(|(&column, &key)| !is_same(self.1.own(column), &values[key]));
+                self.2 |= self.0.iter().zip(link.related).any(|(&column, &key)| !is_same(self.1.own(column), &values[key]));
             }
         }
     }
@@ -1223,14 +1232,14 @@ impl RelatedVisitor for Principals<'_, '_> {
             // Nor has it changed when it was not there but the foreign key said so, as after `load` into a new one. The
             // context must know the entity, which would be another one for Entity Framework otherwise. Beside an empty
             // foreign key, an entity counts that `load` has not surely put there.
-            let referred = |had: &Arc<[Value]>| link.entity.iter().zip(T::KEY).all(|(&column, &key)| is_same(&had[column], &given.values[key]));
+            let referred = |had: &Arc<[Value]>| link.entity.iter().zip(link.related).all(|(&column, &key)| is_same(&had[column], &given.values[key]));
             let is_known = || RowId::of::<T>(&given.values).is_some_and(|row| pass.tracker.has_row(&row));
             let is_loaded = || pass.tracker.graphs.loaded_into_new.get(&(position, address)).is_some_and(|key| T::KEY.iter().zip(key).all(|(&column, key)| is_same(&given.values[column], &key.0)));
             let said_so = || if has_foreign_key() { had.as_ref().is_some_and(referred) } else { is_loaded() };
             let is_same_one = matches!(found, Found::Elsewhere) && said_so() && is_known();
             let before = before.filter(|_| was_here || is_same_one);
             let snapshot = pass.related(entity, given, found, &step, false);
-            let principal = Principal::of(&snapshot);
+            let principal = Principal::of(&snapshot).by(link.related);
             match before.filter(|before| !before.is_undone(link.entity, &principal, own)) {
                 Some(before) => before.keep(link.entity, own),
                 None if is_same_one => {}
@@ -1269,6 +1278,7 @@ impl RelatedVisitor for Dependents<'_, '_> {
         }
         let was_loaded = self.before.and_then(|before| before.snapshot.place_in(position, memory)).is_some_and(|place| place.is_loaded);
         let Dependents { pass, stop, principal, before, related, whole, places, lists, taken } = self;
+        let principal = &principal.by(link.entity);
         let step = Step {
             holder: stop,
             navigation: position,

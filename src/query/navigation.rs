@@ -42,8 +42,8 @@ impl Link {
     /// it does not compile without exactly one.
     pub const fn to_many<E: EntityValues, T: EntityValues>(field: Option<&str>) -> Self {
         match foreign_key::<T, E>(field) {
-            Some(columns) => Link {
-                entity: E::KEY,
+            Some((columns, key)) => Link {
+                entity: key,
                 related: columns,
                 single: false,
                 on_dependent: false,
@@ -61,16 +61,16 @@ impl Link {
     /// `E`, for a row that refers to this one.
     pub const fn to_one<E: EntityValues, T: EntityValues>(field: Option<&str>) -> Self {
         match (foreign_key::<E, T>(field), foreign_key::<T, E>(field)) {
-            (Some(columns), _) => Link {
+            (Some((columns, key)), _) => Link {
                 entity: columns,
-                related: T::KEY,
+                related: key,
                 single: true,
                 on_dependent: true,
                 required: false,
                 between: None,
             },
-            (None, Some(columns)) => Link {
-                entity: E::KEY,
+            (None, Some((columns, key))) => Link {
+                entity: key,
                 related: columns,
                 single: true,
                 on_dependent: false,
@@ -85,7 +85,7 @@ impl Link {
     /// The link of a `T` without `Option` in `E`, which every `E` needs: a foreign key of `E` that
     /// cannot be `NULL` leads to it.
     pub const fn to_required<E: EntityValues, T: EntityValues>(field: Option<&str>) -> Self {
-        let Some(columns) = foreign_key::<E, T>(field) else {
+        let Some((columns, key)) = foreign_key::<E, T>(field) else {
             assert!(field.is_none(), "{}", OTHER_FIELD);
             panic!("no foreign key leads from the entity to the one of this navigation, so there may be none: make it an `Option`, or declare the key with `#[entity(foreign_key = ...)]`");
         };
@@ -99,7 +99,7 @@ impl Link {
         }
         Link {
             entity: columns,
-            related: T::KEY,
+            related: key,
             single: true,
             on_dependent: true,
             required: true,
@@ -168,7 +168,7 @@ pub trait RelatedVisitorMut {
 }
 
 /// The columns of the foreign key of `D` to `P`, the one with `field` when it is given.
-const fn foreign_key<D: EntityValues, P: EntityValues>(field: Option<&str>) -> Option<&'static [usize]> {
+const fn foreign_key<D: EntityValues, P: EntityValues>(field: Option<&str>) -> Option<(&'static [usize], &'static [usize])> {
     let keys = D::FOREIGN_KEYS;
     let mut found = None;
     let mut index = 0;
@@ -183,7 +183,7 @@ const fn foreign_key<D: EntityValues, P: EntityValues>(field: Option<&str>) -> O
                 found.is_none(),
                 "more than one foreign key relates the two entities of this navigation: name a field of the right one, as in `#[entity(navigation = author_id)]`"
             );
-            found = Some(columns);
+            found = Some((columns, keys[index].principal.key));
         }
         index += 1;
     }
@@ -202,7 +202,7 @@ const fn is_among<E: EntityValues>(field: &str, columns: &[usize]) -> bool {
     false
 }
 
-const fn is_same(left: &str, right: &str) -> bool {
+pub(crate) const fn is_same(left: &str, right: &str) -> bool {
     let (left, right) = (left.as_bytes(), right.as_bytes());
     if left.len() != right.len() {
         return false;

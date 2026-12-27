@@ -8,6 +8,7 @@ pub struct ShopDb<S: DataSource> {
     pub blog: Table<Blog, S>,
     pub blog_tag: Table<BlogTag, S>,
     pub node: Table<Node, S>,
+    pub review: Table<Review, S>,
     pub blog_title: Table<BlogTitle, S>,
 }
 
@@ -25,6 +26,7 @@ pub struct Author {
     #[entity(column = "Joined", sql_type = "DATETIME")]
     pub joined: Option<PlainDateTime>,
     pub blogs: Vec<Blog>,
+    pub reviews: Vec<Review>,
 }
 
 // Left out: the index `odd`.
@@ -63,6 +65,15 @@ pub struct Node {
     pub id: i64,
     #[entity(foreign_key = Node, on_delete = SetNull)]
     pub parent_id: Option<i64>,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "reviews")]
+pub struct Review {
+    pub id: i64,
+    #[entity(foreign_key = Author, principal_key = full_name)]
+    pub author_full_name: String,
+    pub author: Option<Author>,
 }
 
 #[derive(Entity, Debug, Clone, PartialEq)]

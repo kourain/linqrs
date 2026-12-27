@@ -10,6 +10,7 @@ pub struct ShopDb<S: DataSource> {
     pub order_note: Table<OrderNote, S>,
     pub order: Table<Order, S>,
     pub product: Table<Product, S>,
+    pub review: Table<Review, S>,
 }
 
 #[derive(Entity, Debug, Clone, PartialEq)]
@@ -26,6 +27,7 @@ pub struct Customer {
     #[entity(sql_type = "enum('good','bad')", default = "good")]
     pub mood: String,
     pub orders: Vec<Order>,
+    pub reviews: Vec<Review>,
 }
 
 #[derive(Entity, Debug, Clone, PartialEq)]
@@ -89,4 +91,13 @@ pub struct Product {
     #[entity(sql_type = "varchar(300)", computed = "concat(_utf8mb4'it\\'s ',`small`)")]
     pub loud: Option<String>,
     pub orders: Vec<Order>,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "reviews")]
+pub struct Review {
+    pub id: i64,
+    #[entity(foreign_key = Customer, principal_key = full_name, sql_type = "varchar(100)")]
+    pub customer_full_name: String,
+    pub customer: Option<Customer>,
 }

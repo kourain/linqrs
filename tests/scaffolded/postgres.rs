@@ -10,6 +10,9 @@ pub struct ShopDb<S: DataSource> {
     pub order_note: Table<OrderNote, S>,
     pub order: Table<Order, S>,
     pub product: Table<Product, S>,
+    pub review: Table<Review, S>,
+    pub seat: Table<Seat, S>,
+    pub tour: Table<Tour, S>,
 }
 
 #[derive(Entity, Debug, Clone, PartialEq)]
@@ -26,6 +29,7 @@ pub struct Customer {
     #[entity(column = "Mood", sql_type = "mood", default = "good")]
     pub mood: String,
     pub orders: Vec<Order>,
+    pub reviews: Vec<Review>,
 }
 
 #[derive(Entity, Debug, Clone, PartialEq)]
@@ -87,4 +91,34 @@ pub struct Product {
     #[entity(computed = "price * (2)::numeric", stored)]
     pub doubled: Option<Decimal>,
     pub orders: Vec<Order>,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "reviews", foreign_key(seat_row, seat_type, references = Seat, principal_key(row, r#type), on_delete = SetNull, name = "to_seat"))]
+pub struct Review {
+    pub id: i64,
+    #[entity(foreign_key = Customer, principal_key = full_name, sql_type = "character varying(100)")]
+    pub customer_full_name: String,
+    pub seat_row: Option<i32>,
+    pub seat_type: Option<String>,
+    pub customer: Option<Customer>,
+}
+
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "seats", unique(row, type))]
+pub struct Seat {
+    pub id: i64,
+    pub row: i32,
+    pub r#type: String,
+    #[entity(unique)]
+    pub area: Option<String>,
+    pub reviews: Vec<Review>,
+}
+
+// The foreign key `to_area` to `seats` is left out: it needs an entity with its columns as the key, or as a unique index without an `Option`.
+#[derive(Entity, Debug, Clone, PartialEq)]
+#[entity(table = "tours")]
+pub struct Tour {
+    pub id: i64,
+    pub area: Option<String>,
 }

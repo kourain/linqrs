@@ -320,6 +320,8 @@ pub(crate) struct Held {
     pub(crate) columns: Vec<usize>,
     /// The values in these, of each entity.
     pub(crate) keys: Vec<RowKey>,
+    /// The values of the first one to which a foreign key refers, when the navigation has one entity.
+    pub(crate) referred: Option<RowKey>,
     /// Whether the database has yet to generate the key of one of them.
     has_new: bool,
 }
@@ -344,7 +346,7 @@ impl Held {
         let is_wanted = match self.keys.first().filter(|_| self.link.single) {
             None if self.link.on_dependent => key.iter().all(|value| value.0 != Value::Null),
             None => !is_unnumbered::<E>(values),
-            Some(there) => self.link.on_dependent && !self.has_new && *there != key && counts(there),
+            Some(there) => self.link.on_dependent && !self.has_new && self.referred.as_ref() != Some(&key) && counts(there),
         };
         is_wanted.then_some(key)
     }
@@ -368,6 +370,7 @@ impl<R: Reader> RelatedVisitor for Holding<'_, R> {
             memory,
             columns,
             keys: Vec::new(),
+            referred: None,
             has_new: false,
         };
         for entity in entities {
@@ -375,6 +378,9 @@ impl<R: Reader> RelatedVisitor for Holding<'_, R> {
             // One that only fills a field without `Option` is as good as none.
             if !(link.required && is_blank(entity, &values)) {
                 held.has_new |= is_unnumbered::<T>(&values);
+                if link.single && held.keys.is_empty() {
+                    held.referred = Some(key_of(&values, 0, link.related));
+                }
                 held.keys.push(key_of(&values, 0, &held.columns));
             }
         }
