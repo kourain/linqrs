@@ -49,7 +49,9 @@ fn row(row: &MySqlRow) -> Result<Vec<Value>, QueryError> {
             if raw.is_null() {
                 return Ok(Value::Null);
             }
-            let name = raw.type_info().name().to_owned();
+            // The driver calls every text with a collation such as `utf8mb4_bin` binary, by its name. On Linux, the names of
+            // the tables in the catalog are some.
+            let name = if <str as Type<Driver>>::compatible(&raw.type_info()) { "VARCHAR".to_owned() } else { raw.type_info().name().to_owned() };
             decode(<&[u8] as Decode<'_, Driver>>::decode(raw).map_err(QueryError::database)?, &name)
         })
         .collect()

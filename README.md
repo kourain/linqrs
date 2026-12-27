@@ -1363,6 +1363,7 @@ What differs from SQLite:
 - A `TimeSpan` of Entity Framework is a `time`, which has no sign and less than a day. A `Duration` has both, so it is a number here. For a `time` column, use `Time`.
 - Texts are equal without regard to case, and to spaces at the end, with the default collation: `"ann" == "Ann "`. A `sql_type` with a `COLLATE` changes that for a column. `len` counts UTF-16 units.
 - A table cannot be reached by two foreign keys that delete, or by a circle of them: the server refuses to create the second one. Say `on_delete = NoAction` for one, as in Entity Framework.
+- A query waits for the transaction of another connection that has written what it reads, unless the database has `READ_COMMITTED_SNAPSHOT`. Entity Framework turns that on when it creates a database. Do so for yours: `ALTER DATABASE shop SET READ_COMMITTED_SNAPSHOT ON`.
 - A unique index leaves the rows out that have `NULL`, of which there could be only one otherwise. `Restrict` is `NoAction` there.
 - A key of your own in a column that the server numbers is written with `IDENTITY_INSERT`, which Entity Framework leaves to you. New rows that are saved together go in one `MERGE`, as there.
 - An error such as a deadlock or a text that is no number ends the whole transaction. Whatever the program does in it from then on is an error, until it is rolled back, so that nothing is written on its own.

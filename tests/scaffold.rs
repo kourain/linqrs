@@ -171,7 +171,7 @@ GO
             return;
         };
         let server = SharedConnection::connect_sqlserver(&url).await.unwrap();
-        server.execute_sql_async(RawSql::trusted("IF DB_ID(N'linqrs_scaffold') IS NULL CREATE DATABASE linqrs_scaffold")).await.unwrap();
+        server.execute_sql_async(RawSql::trusted("IF DB_ID(N'linqrs_scaffold') IS NULL BEGIN CREATE DATABASE linqrs_scaffold; ALTER DATABASE linqrs_scaffold SET READ_COMMITTED_SNAPSHOT ON END")).await.unwrap();
         let conn = SharedConnection::connect_sqlserver(&format!("{};Database=linqrs_scaffold", url.trim_end_matches(';'))).await.unwrap();
         generated::ShopDb::new(conn.clone()).ensure_deleted_async().await.unwrap();
         conn.execute_sql_async(RawSql::trusted(TABLES)).await.unwrap();

@@ -60,6 +60,12 @@ struct Document {
     size: String,
     #[entity(sql_type = "time(3)")]
     span: Duration,
+    #[entity(sql_type = "varchar(20) COLLATE utf8mb4_bin")]
+    exact: String,
+    #[entity(sql_type = "longtext COLLATE utf8mb4_0900_bin")]
+    long: Option<String>,
+    #[entity(sql_type = "varbinary(20)")]
+    bytes: Vec<u8>,
 }
 
 #[derive(DbContext)]
@@ -75,11 +81,15 @@ async fn types_and_texts_of_mysql() {
     let db = Documents::new(conn);
     db.ensure_deleted_async().await.unwrap();
     db.ensure_created_async().await.unwrap();
-    let mut document = Document { code: "Ab".into(), data: r#"{"a": [1, "ế"]}"#.into(), price: Decimal::new(12345, 2), big: 1 << 50, at: datetime!(2024-03-10 03:30:00.000007 UTC).to_utc(), size: "large".into(), span: Duration::hours(30) };
+    let mut document = Document { code: "Ab".into(), data: r#"{"a": [1, "ế"]}"#.into(), price: Decimal::new(12345, 2), big: 1 << 50, at: datetime!(2024-03-10 03:30:00.000007 UTC).to_utc(), size: "large".into(), span: Duration::hours(30), exact: "Huế".into(), long: Some("é".into()), bytes: b"abc".to_vec() };
     db.document.add(&document);
     db.save_changes_async().await.unwrap();
     // The collation of the database has no case, as in Entity Framework.
     assert_eq!(query!(db.document.as_no_tracking().where_(|d| d.code == "aB" && d.price == Decimal::new(12345, 2))).first_async().await.unwrap(), document);
+    // One with a collation of its own tells them apart, and is a text all the same.
+    for (text, count) in [("Huế", 1), ("huế", 0)] {
+        assert_eq!(query!(db.document.where_(|d| d.exact == text)).count_async().await.unwrap(), count);
+    }
     document.data = "[]".into();
     document.price = Decimal::ONE;
     document.span = -Duration::days(3);

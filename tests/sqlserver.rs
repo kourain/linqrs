@@ -17,7 +17,7 @@ fn urls(name: &str) -> Option<(String, String)> {
 }
 
 fn create(name: &str) -> RawSql {
-    RawSql::trusted(format!("IF DB_ID(N'linqrs_{name}') IS NULL CREATE DATABASE linqrs_{name}"))
+    RawSql::trusted(format!("IF DB_ID(N'linqrs_{name}') IS NULL BEGIN CREATE DATABASE linqrs_{name}; ALTER DATABASE linqrs_{name} SET READ_COMMITTED_SNAPSHOT ON END"))
 }
 
 async fn connect(name: &str) -> Option<Shared> {

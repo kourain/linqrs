@@ -54,7 +54,7 @@ mod sqlserver {
     async fn connect(name: &str) -> Option<Shared> {
         let url = std::env::var("LINQRS_SQLSERVER_URL").ok()?;
         let server = SharedConnection::connect_sqlserver(&url).await.expect("the server answers");
-        server.execute_sql_async(RawSql::trusted(format!("IF DB_ID(N'linqrs_{name}') IS NULL CREATE DATABASE linqrs_{name}"))).await.unwrap();
+        server.execute_sql_async(RawSql::trusted(format!("IF DB_ID(N'linqrs_{name}') IS NULL BEGIN CREATE DATABASE linqrs_{name}; ALTER DATABASE linqrs_{name} SET READ_COMMITTED_SNAPSHOT ON END"))).await.unwrap();
         Some(SharedConnection::connect_sqlserver(&format!("{};Database=linqrs_{name}", url.trim_end_matches(';'))).await.unwrap())
     }
 
