@@ -3,7 +3,7 @@ name = "linqrs"
 version = "0.1.0"
 edition = "2024"
 authors = ["kourain <maiquyen16503@gmail.com>"]
-license = "MPL-2.0"
+license = "MIT"
 description = "LINQ-style query operators for Rust iterators"
 readme = "README.md"
 
