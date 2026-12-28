@@ -400,6 +400,84 @@ async fn what_reads_a_column_follows_its_new_name() {
     assert_eq!(query!(old.bill.select(|b| (b.total, b.doubled, b.later))).to_list_async().await.unwrap(), [(4, 8, 2)]);
 }
 
+/// What `cargo linqrs` starts: a program that answers the command in its environment. Without one, it is no test.
+#[tokio::test]
+async fn answers_cargo_linqrs() {
+    if let Ok(folder) = std::env::var("LINQRS_TEST_FOLDER") {
+        first::Db::cargo_linqrs_async(folder, async || Ok::<_, QueryError>(first::Db::new(connect("update").await.unwrap()))).await;
+    }
+}
+
+/// Starts such a program for a command.
+fn command(folder: &Folder, command: &[&str]) -> std::process::Child {
+    let mut program = std::process::Command::new(std::env::current_exe().unwrap());
+    program.args(["--exact", "answers_cargo_linqrs", "--nocapture"]).env("LINQRS_TEST_FOLDER", &folder.0).env("LINQRS_COMMAND", command.join("\u{1f}"));
+    program.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+}
+
+/// What it said, and whether it came to its end.
+fn answer(program: std::process::Child) -> (bool, String) {
+    let output = program.wait_with_output().unwrap();
+    (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
+}
+
+/// `database update` runs each migration once by its id, however often and from however many programs it is called.
+#[tokio::test]
+async fn database_update_can_run_again_and_again() {
+    let Some(conn) = connect("update").await else {
+        return;
+    };
+    const UP_TO_DATE: &str = "The database is already up to date.";
+    let folder = Folder::new();
+    let context = first::Db::new(conn.clone());
+    context.ensure_deleted_async().await.unwrap();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    // It would leave a second row if it ran twice.
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('once')");
+    let update = |target: &[&str]| answer(command(&folder, &[&["database", "update"], target].concat()));
+    let rows = async || texts(&conn, "SELECT name FROM authors ORDER BY id".into()).await;
+
+    // Several programs at once: together they apply each one once.
+    let running: Vec<_> = (0..4).map(|_| command(&folder, &["database", "update"])).collect();
+    let answers: Vec<_> = running.into_iter().map(answer).collect();
+    assert!(answers.iter().all(|(is_ok, _)| *is_ok), "{answers:#?}");
+    assert_eq!(answers.iter().map(|(_, text)| text.matches("Applied ").count()).sum::<usize>(), 2, "{answers:#?}");
+    for _ in 0..3 {
+        let (is_ok, text) = update(&[]);
+        assert!(is_ok && text.contains(UP_TO_DATE), "{text}");
+    }
+    assert_eq!(rows().await, ["once"]);
+
+    // One from another branch comes later and has an earlier id: only that one runs.
+    folder.write("30000101000000_merged", "INSERT INTO authors (name) VALUES ('merged')");
+    let (is_ok, text) = update(&[]);
+    assert!(is_ok && text.contains("Applied 30000101000000_merged") && !text.contains("_row"), "{text}");
+
+    // One that fails is no part of the history, and runs once it is right.
+    folder.write("30000101000002_wrong", "INSERT INTO authors (name) VALUES ('lost'); INSERT INTO nowhere (name) VALUES ('x')");
+    for _ in 0..2 {
+        let (is_ok, text) = update(&[]);
+        assert!(!is_ok && text.contains("`30000101000002_wrong` failed"), "{text}");
+        assert_eq!(rows().await, ["once", "merged"]);
+    }
+    folder.write("30000101000002_wrong", "INSERT INTO authors (name) VALUES ('right')");
+    assert!(update(&[]).1.contains("Applied 30000101000002_wrong"));
+    assert!(update(&[]).1.contains(UP_TO_DATE));
+    assert_eq!(rows().await, ["once", "merged", "right"]);
+
+    // To one of them, back and forward, also twice.
+    for (id, row) in [("30000101000000_merged", "merged"), ("30000101000001_row", "once"), ("30000101000002_wrong", "right")] {
+        folder.write(&format!("{id}.down"), &format!("DELETE FROM authors WHERE name = '{row}'"));
+    }
+    assert!(update(&["merged"]).1.contains("Took back 30000101000001_row"));
+    assert!(update(&["merged"]).1.contains(UP_TO_DATE));
+    assert_eq!(rows().await, ["merged"]);
+    assert_eq!(update(&[]).1.matches("Applied ").count(), 2);
+    assert!(update(&[]).1.contains(UP_TO_DATE));
+    assert_eq!(rows().await, ["merged", "once", "right"]);
+    assert_eq!(context.applied_migrations_async().await.unwrap().len(), 4);
+}
+
 /// The script of the migrations does what they do.
 #[tokio::test]
 async fn a_script_applies_and_records_the_migrations() {

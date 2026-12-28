@@ -597,6 +597,56 @@ fn what_reads_a_column_follows_its_new_name() {
     assert_eq!(names(&source.lock(), "SELECT total || ' ' || doubled FROM bills"), ["4 8"]);
 }
 
+/// What `cargo linqrs` starts: a program that answers the command in its environment. Without one, it is no test.
+#[test]
+fn answers_cargo_linqrs() {
+    if let Ok(folder) = std::env::var("LINQRS_TEST_FOLDER") {
+        let path = Path::new(&folder).join("app.db");
+        first::Db::cargo_linqrs(&folder, || SharedConnection::open(&path).map(first::Db::new));
+    }
+}
+
+/// `database update` runs each migration once by its id, however often and from however many programs it is called.
+#[test]
+fn database_update_can_run_again_and_again() {
+    let folder = Folder::new();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('once')");
+    let start = |target: &[&str]| {
+        let mut program = std::process::Command::new(std::env::current_exe().unwrap());
+        program.args(["--exact", "answers_cargo_linqrs", "--nocapture"]).env("LINQRS_TEST_FOLDER", &folder.0).env("LINQRS_COMMAND", [&["database", "update"], target].concat().join("\u{1f}"));
+        program.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let answer = |program: std::process::Child| {
+        let output = program.wait_with_output().unwrap();
+        (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
+    };
+    let rows = || names(&rusqlite::Connection::open(folder.0.join("app.db")).unwrap(), "SELECT name FROM authors ORDER BY id");
+
+    // Several programs at once: together they apply each one once.
+    let running: Vec<_> = (0..4).map(|_| start(&[])).collect();
+    let answers: Vec<_> = running.into_iter().map(answer).collect();
+    assert!(answers.iter().all(|(is_ok, _)| *is_ok), "{answers:#?}");
+    assert_eq!(answers.iter().map(|(_, text)| text.matches("Applied ").count()).sum::<usize>(), 2, "{answers:#?}");
+    for _ in 0..3 {
+        let (is_ok, text) = answer(start(&[]));
+        assert!(is_ok && text.contains("already up to date"), "{text}");
+    }
+    assert_eq!(rows(), ["once"]);
+
+    // One with an earlier id comes later, and one that fails leaves nothing and runs once it is right.
+    folder.write("30000101000000_merged", "INSERT INTO authors (name) VALUES ('merged')");
+    folder.write("30000101000002_wrong", "CREATE TABLE half (id INTEGER); INSERT INTO nowhere (name) VALUES ('x')");
+    for _ in 0..2 {
+        let (is_ok, text) = answer(start(&[]));
+        assert!(!is_ok && text.contains("`30000101000002_wrong` failed"), "{text}");
+        assert_eq!(rows(), ["once", "merged"]);
+    }
+    folder.write("30000101000002_wrong", "CREATE TABLE half (id INTEGER)");
+    assert!(answer(start(&[])).1.contains("Applied 30000101000002_wrong"));
+    assert!(answer(start(&[])).1.contains("already up to date"));
+}
+
 /// A key that a deleted row has had is not given again after a rebuild.
 #[test]
 fn a_rebuild_keeps_the_sequence_of_the_key() {
