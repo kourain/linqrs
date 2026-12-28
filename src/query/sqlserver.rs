@@ -481,7 +481,8 @@ mod shared {
     use crate::query::sqlserver_pool::SqlServerLease;
     use crate::query::async_connection::{AsyncDriver, Cleanup, DriverCell, Group, Lent, end_scope};
     use crate::query::row::read_rows;
-    use crate::query::schema::{SchemaChange, Step, plain};
+    use crate::query::schema::{SchemaChange, Step, creating, plain};
+    use crate::query::table_name::split;
     use crate::query::shared::{Scope, Sealed};
     use crate::query::{BlockingConnection, Database, QueryError, SharedConnection, SharedDriver, SqlQuery, SqlServer, TableSchema, Value};
 
@@ -595,9 +596,11 @@ mod shared {
         }
 
         fn find_table(name: &str) -> SqlQuery {
+            let (schema, table) = split(name);
+            let which = if schema.is_some() { "@P2" } else { "" };
             SqlQuery {
-                sql: "SELECT 1 FROM sys.objects WHERE name = @P1 AND schema_id = SCHEMA_ID() AND type IN ('U', 'V')".to_owned(),
-                params: vec![Value::Text(name.to_owned())],
+                sql: format!("SELECT 1 FROM sys.objects WHERE name = @P1 AND schema_id = SCHEMA_ID({which}) AND type IN ('U', 'V')"),
+                params: [table].into_iter().chain(schema).map(Value::Text).collect(),
             }
         }
     }
@@ -608,7 +611,7 @@ mod shared {
         match change {
             SchemaChange::Create(tables) => create_missing(connection, tables).await,
             SchemaChange::Migrate(step) => run_migration(connection, *step).await,
-            SchemaChange::DropAll => drop_all(connection).await,
+            SchemaChange::DropAll(schemas) => drop_all(connection, schemas).await,
         }
     }
 
@@ -619,8 +622,7 @@ mod shared {
                 missing.push(table.for_database(Database::SqlServer));
             }
         }
-        // Two tables may refer to each other, and a constraint needs the other table.
-        for sql in missing.iter().flat_map(|table| table.statements()).chain(missing.iter().flat_map(|table| table.constraint_sql()).map(String::as_str)) {
+        for sql in creating(&missing) {
             connection.run(sql.to_owned().into()).await?;
         }
         Ok(!missing.is_empty())
@@ -636,11 +638,21 @@ mod shared {
         Ok(true)
     }
 
-    async fn drop_all(connection: &mut SqlServerConnection) -> Result<bool, QueryError> {
-        const KEYS: &str = "SELECT QUOTENAME(OBJECT_NAME(parent_object_id)), QUOTENAME(name) FROM sys.foreign_keys WHERE schema_id = SCHEMA_ID()";
-        const RELATIONS: &str = "SELECT CASE type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END, QUOTENAME(name) FROM sys.objects WHERE schema_id = SCHEMA_ID() AND type IN ('U', 'V') AND is_ms_shipped = 0 ORDER BY type DESC, object_id DESC";
-        let relations: Vec<(String, String)> = read_rows(connection.fetch_rows(plain(RELATIONS)).await?)?;
-        let keys: Vec<(String, String)> = read_rows(connection.fetch_rows(plain(KEYS)).await?)?;
+    async fn drop_all(connection: &mut SqlServerConnection, schemas: &[String]) -> Result<bool, QueryError> {
+        let schemas: String = schemas.iter().map(|schema| format!(", N'{}'", schema.replace('\'', "''"))).collect();
+        let is_of = |schema: &str| format!("{schema} IN (SCHEMA_NAME(){schemas})");
+        // Tables of other schemas may refer to one that goes.
+        let keys = format!(
+            "SELECT CONCAT(QUOTENAME(SCHEMA_NAME(schema_id)), '.', QUOTENAME(OBJECT_NAME(parent_object_id))), QUOTENAME(name) FROM sys.foreign_keys WHERE {} OR {}",
+            is_of("SCHEMA_NAME(schema_id)"),
+            is_of("OBJECT_SCHEMA_NAME(referenced_object_id)")
+        );
+        let relations = format!(
+            "SELECT CASE type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END, CONCAT(QUOTENAME(SCHEMA_NAME(schema_id)), '.', QUOTENAME(name)) FROM sys.objects WHERE {} AND type IN ('U', 'V') AND is_ms_shipped = 0 ORDER BY type DESC, object_id DESC",
+            is_of("SCHEMA_NAME(schema_id)")
+        );
+        let relations: Vec<(String, String)> = read_rows(connection.fetch_rows(plain(&relations)).await?)?;
+        let keys: Vec<(String, String)> = read_rows(connection.fetch_rows(plain(&keys)).await?)?;
         for (table, key) in &keys {
             connection.run(format!("ALTER TABLE {table} DROP CONSTRAINT {key}").into()).await?;
         }

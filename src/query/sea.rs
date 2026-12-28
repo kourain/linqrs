@@ -1,13 +1,14 @@
 //! Translation into [`sea_query`], the query builder behind SeaORM.
 
 use sea_query::{
-    Alias, Asterisk, BinOper, CaseStatement, Expr as SeaExpr, ExprTrait, Func, FunctionCall, IntoIden, JoinType, Keyword, LikeExpr, Order, Query, SelectStatement,
+    Alias, Asterisk, BinOper, CaseStatement, Expr as SeaExpr, ExprTrait, Func, FunctionCall, IntoIden, IntoTableRef, JoinType, Keyword, LikeExpr, Order, Query, SelectStatement,
     TableRef, UnionType,
 };
 
 use super::expr::{AggregateFunction, BinaryOp, Function, LikeKind, NO_DATE_MATH, NO_JSON, Node};
 use super::joins::UNJOINED;
 use super::scope::Scopes;
+use super::table_name::split;
 use super::{DatePart, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, Translator, Value, semantics};
 
 /// Translates queries into [`sea_query::SelectStatement`]. Build the statement with any
@@ -20,6 +21,14 @@ use super::{DatePart, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOp
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SeaQuery;
+
+/// The table `name`, in its schema if it has one: which database this is for is not known yet.
+fn table(name: &str) -> TableRef {
+    match split(name) {
+        (Some(schema), table) => (Alias::new(schema), Alias::new(table)).into_table_ref(),
+        (None, table) => Alias::new(table).into_table_ref(),
+    }
+}
 
 impl Translator for SeaQuery {
     type Output = SelectStatement;
@@ -97,8 +106,8 @@ impl Builder {
         match source {
             Source::Table { name, alias, .. } => {
                 match self.scopes.table(*alias) {
-                    Some(alias) => query.from_as(Alias::new(*name), Alias::new(alias)),
-                    None => query.from(Alias::new(*name)),
+                    Some(alias) => query.from(table(name).alias(Alias::new(alias))),
+                    None => query.from(table(name)),
                 };
             }
             Source::Subquery { query: inner, alias } => {
@@ -140,7 +149,7 @@ impl Builder {
         match right {
             Source::Table { name, alias, .. } => {
                 let alias = self.table_name(*alias);
-                query.join_as(join_type, Alias::new(*name), alias, condition(self));
+                query.join(join_type, table(name).alias(alias), condition(self));
             }
             Source::Subquery { query: inner, alias } => {
                 let inner = self.select(inner, false);

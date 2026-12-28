@@ -11,6 +11,7 @@ pub use super::many_to_many::{ManyToMany, links, links_mut};
 #[cfg(feature = "dbctx")]
 pub use super::many_to_many::table_between;
 pub use super::owned::{Columns, Is, IsSome, Own, OwnedColumns, OwnedField, Part, Reach, bytes, check_names, count, names, size, stores, types, unknown_variant, variant_column, variant_row, zeros};
+pub use super::table_name::{between, length_between};
 pub use super::navigation::{FoundRows, ManyRelated, Memory, OneRelated, RelatedKeys, RelatedVisitor, RelatedVisitorMut, Through};
 #[cfg(feature = "json")]
 pub use super::json::{Elements, JsonColumn, JsonPart, JsonPlace, variant_of_name};

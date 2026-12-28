@@ -7,6 +7,7 @@ use super::required::columns_of;
 use super::mark::{Mark, Use};
 use super::scope::Scopes;
 use super::stored_times::parse_interval;
+use super::table_name::bare;
 use super::{Dialect, Direction, JoinKind, NumberType, QueryModel, RawSql, SetOperator, Source, SqlPart, Statement, StoreType, Translator, Value, ValueKind, semantics};
 
 /// SQL text and the parameters to bind to its placeholders, in order.
@@ -40,7 +41,7 @@ pub(crate) fn raw<D: Dialect + ?Sized>(dialect: &D, sql: &RawSql) -> SqlQuery {
 pub(crate) fn delete<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key: &[&'static str], model: &QueryModel) -> SqlQuery {
     let mut writer = Writer::about(dialect, table);
     writer.sql.push_str("DELETE FROM ");
-    writer.identifier(table);
+    writer.table(table);
     writer.rows_of(table, key, model);
     writer.finish()
 }
@@ -53,7 +54,7 @@ pub(crate) fn update<D: Dialect + ?Sized>(dialect: &D, table: &'static str, key:
     let assignments = in_one_document(assignments).into_iter().map(|assignment| assignment.map(|value| value.with_subqueries(&filters))).collect::<Vec<_>>();
     let mut writer = Writer::about(dialect, table);
     writer.sql.push_str("UPDATE ");
-    writer.identifier(table);
+    writer.table(table);
     writer.sql.push_str(" SET ");
     // SQLite sees the rows that have changed, and MySQL the columns.
     let reads_set = |(position, assignment): (usize, &Assignment)| assignments[..position].iter().any(|earlier| has_column(assignment.value(), earlier.column()));
@@ -493,6 +494,11 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         self.sql.push_str(&quoted);
     }
 
+    fn table(&mut self, name: &str) {
+        let quoted = self.dialect.quote_table(name);
+        self.sql.push_str(&quoted);
+    }
+
     /// `AS` and a new name.
     fn new_name(&mut self) {
         let alias = self.scopes.alias();
@@ -818,7 +824,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
     fn source(&mut self, source: &Source) {
         match source {
             Source::Table { name, alias, .. } => {
-                self.identifier(name);
+                self.table(name);
                 self.table_name(*alias);
             }
             Source::Subquery { query, alias } => {
@@ -920,7 +926,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             self.identifier(&name);
             for (index, column) in key.iter().enumerate() {
                 self.sql.push_str(if index > 0 { " AND " } else { " WHERE " });
-                for (table, end) in [(name.as_str(), " = "), (table, "")] {
+                for (table, end) in [(&name, " = "), (&bare(table), "")] {
                     self.identifier(table);
                     self.sql.push('.');
                     self.identifier(column);
@@ -959,6 +965,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         let is_beside = !self.dialect.reads_changed_table();
         assert!(!key.is_empty() || !is_beside, "execute_update needs a key on MySQL for a value that depends on another one that is set, or that reads the table in a subquery");
         let values = self.scopes.alias();
+        let own_name = bare(table);
         let column = |writer: &mut Self, index: usize| {
             writer.identifier(&values);
             writer.sql.push('.');
@@ -968,7 +975,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             writer.sql.push_str(" SET ");
             writer.list(&assignments.iter().enumerate().collect::<Vec<_>>(), |writer, (index, assignment)| {
                 if is_beside {
-                    writer.identifier(table);
+                    writer.identifier(&own_name);
                     writer.sql.push('.');
                 }
                 writer.identifier(assignment.column());
@@ -976,7 +983,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
                 column(writer, row_key.len() + index);
             });
         };
-        self.identifier(table);
+        self.table(table);
         if is_beside {
             self.sql.push_str(", (SELECT ");
         } else {
@@ -996,7 +1003,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
             writer.identifier(&format!("c{}", row_key.len() + index));
         });
         self.sql.push_str(" FROM ");
-        self.identifier(table);
+        self.table(table);
         self.rows_of(table, key, model);
         if is_beside {
             // Merged into the statement, the subquery could not read the table.
@@ -1009,7 +1016,7 @@ impl<'d, D: Dialect + ?Sized> Writer<'d, D> {
         }
         for (index, name) in row_key.iter().enumerate() {
             self.sql.push_str(if index > 0 { " AND " } else { " WHERE " });
-            self.identifier(table);
+            self.identifier(&own_name);
             self.sql.push('.');
             self.identifier(name);
             self.sql.push_str(" = ");

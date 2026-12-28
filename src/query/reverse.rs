@@ -6,6 +6,7 @@
 use super::layout::{Check, Column, Found, Indexed, Layout, Reference};
 use super::schema::Database;
 use super::server_diff::type_parts;
+use super::table_name::{self, qualified, split};
 use super::{QueryError, StoreType, Value};
 
 fn text(value: Option<&Value>) -> String {
@@ -51,39 +52,40 @@ pub(crate) fn queries(database: Database) -> [&'static str; 3] {
                 COUNT(expression) = 0 AND COUNT(sub_part) = 0 AND MIN(index_type) = 'BTREE' FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name <> 'PRIMARY' GROUP BY table_name, index_name ORDER BY 1, 2",
         ],
         Database::SqlServer => [
-            "SELECT o.name, c.name, \
+            "SELECT CONCAT(SCHEMA_NAME(o.schema_id), NCHAR(31), o.name), c.name, \
                 CASE WHEN y.name IN (N'nvarchar', N'nchar') THEN y.name + CASE c.max_length WHEN -1 THEN N'(max)' ELSE CONCAT(N'(', c.max_length / 2, N')') END \
                     WHEN y.name IN (N'varchar', N'char', N'varbinary', N'binary') THEN y.name + CASE c.max_length WHEN -1 THEN N'(max)' ELSE CONCAT(N'(', c.max_length, N')') END \
                     WHEN y.name IN (N'decimal', N'numeric') THEN CONCAT(y.name, N'(', c.precision, N',', c.scale, N')') \
                     WHEN y.name IN (N'datetime2', N'datetimeoffset', N'time') AND c.scale <> 7 THEN CONCAT(y.name, N'(', c.scale, N')') ELSE y.name END, \
-                IIF(c.is_nullable = 0, 1, 0), c.is_identity, d.definition, k.definition, k.is_persisted, IIF(o.type = 'V', 1, 0) \
+                IIF(c.is_nullable = 0, 1, 0), c.is_identity, d.definition, k.definition, k.is_persisted, IIF(o.type = 'V', 1, 0), SCHEMA_NAME() \
                 FROM sys.objects o JOIN sys.columns c ON c.object_id = o.object_id JOIN sys.types y ON y.user_type_id = c.system_type_id LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id \
-                LEFT JOIN sys.computed_columns k ON k.object_id = c.object_id AND k.column_id = c.column_id WHERE o.schema_id = SCHEMA_ID() AND o.type IN ('U', 'V') AND o.is_ms_shipped = 0 ORDER BY o.name, c.column_id",
-            "SELECT OBJECT_NAME(k.parent_object_id), k.name, 'p', (SELECT STRING_AGG(COL_NAME(x.object_id, x.column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.key_ordinal) FROM sys.index_columns x WHERE x.object_id = k.parent_object_id AND x.index_id = k.unique_index_id AND x.key_ordinal > 0), NULL, NULL, NULL, NULL \
-                FROM sys.key_constraints k WHERE k.type = 'PK' AND k.schema_id = SCHEMA_ID() \
-             UNION ALL SELECT OBJECT_NAME(f.parent_object_id), f.name, 'f', (SELECT STRING_AGG(COL_NAME(x.parent_object_id, x.parent_column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.constraint_column_id) FROM sys.foreign_key_columns x WHERE x.constraint_object_id = f.object_id), \
-                OBJECT_NAME(f.referenced_object_id), (SELECT STRING_AGG(COL_NAME(x.referenced_object_id, x.referenced_column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.constraint_column_id) FROM sys.foreign_key_columns x WHERE x.constraint_object_id = f.object_id), \
-                CASE f.delete_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET NULL' WHEN 3 THEN 'SET DEFAULT' ELSE '' END, NULL FROM sys.foreign_keys f WHERE f.schema_id = SCHEMA_ID() \
-             UNION ALL SELECT OBJECT_NAME(c.parent_object_id), c.name, 'c', NULL, NULL, NULL, NULL, c.definition FROM sys.check_constraints c WHERE c.schema_id = SCHEMA_ID() ORDER BY 1, 3, 2",
-            "SELECT o.name, i.name, i.is_unique, (SELECT STRING_AGG(COL_NAME(x.object_id, x.column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.key_ordinal) FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0), \
+                LEFT JOIN sys.computed_columns k ON k.object_id = c.object_id AND k.column_id = c.column_id WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 ORDER BY IIF(o.schema_id = SCHEMA_ID(), 0, 1), SCHEMA_NAME(o.schema_id), o.name, c.column_id",
+            "SELECT CONCAT(SCHEMA_NAME(k.schema_id), NCHAR(31), OBJECT_NAME(k.parent_object_id)), k.name, 'p', (SELECT STRING_AGG(COL_NAME(x.object_id, x.column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.key_ordinal) FROM sys.index_columns x WHERE x.object_id = k.parent_object_id AND x.index_id = k.unique_index_id AND x.key_ordinal > 0), NULL, NULL, NULL, NULL \
+                FROM sys.key_constraints k WHERE k.type = 'PK' \
+             UNION ALL SELECT CONCAT(SCHEMA_NAME(f.schema_id), NCHAR(31), OBJECT_NAME(f.parent_object_id)), f.name, 'f', (SELECT STRING_AGG(COL_NAME(x.parent_object_id, x.parent_column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.constraint_column_id) FROM sys.foreign_key_columns x WHERE x.constraint_object_id = f.object_id), \
+                CONCAT(OBJECT_SCHEMA_NAME(f.referenced_object_id), NCHAR(31), OBJECT_NAME(f.referenced_object_id)), (SELECT STRING_AGG(COL_NAME(x.referenced_object_id, x.referenced_column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.constraint_column_id) FROM sys.foreign_key_columns x WHERE x.constraint_object_id = f.object_id), \
+                CASE f.delete_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET NULL' WHEN 3 THEN 'SET DEFAULT' ELSE '' END, NULL FROM sys.foreign_keys f \
+             UNION ALL SELECT CONCAT(SCHEMA_NAME(c.schema_id), NCHAR(31), OBJECT_NAME(c.parent_object_id)), c.name, 'c', NULL, NULL, NULL, NULL, c.definition FROM sys.check_constraints c ORDER BY 1, 3, 2",
+            "SELECT CONCAT(SCHEMA_NAME(o.schema_id), NCHAR(31), o.name), i.name, i.is_unique, (SELECT STRING_AGG(COL_NAME(x.object_id, x.column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.key_ordinal) FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0), \
                 (SELECT STRING_AGG(COL_NAME(x.object_id, x.column_id), NCHAR(31)) WITHIN GROUP (ORDER BY x.key_ordinal) FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0 AND x.is_descending_key = 1), \
                 i.filter_definition, IIF(i.type IN (1, 2) AND NOT EXISTS (SELECT 1 FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.is_included_column = 1), 1, 0) \
-                FROM sys.indexes i JOIN sys.objects o ON o.object_id = i.object_id WHERE o.schema_id = SCHEMA_ID() AND o.type = 'U' AND i.is_primary_key = 0 AND i.name IS NOT NULL ORDER BY 1, 2",
+                FROM sys.indexes i JOIN sys.objects o ON o.object_id = i.object_id WHERE o.type = 'U' AND o.is_ms_shipped = 0 AND i.is_primary_key = 0 AND i.name IS NOT NULL ORDER BY 1, 2",
         ],
         _ => [
-            "SELECT c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity <> '' OR COALESCE(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%', \
-                CASE WHEN a.attgenerated = '' AND pg_get_expr(d.adbin, d.adrelid) NOT LIKE 'nextval(%' THEN pg_get_expr(d.adbin, d.adrelid) END, CASE WHEN a.attgenerated <> '' THEN pg_get_expr(d.adbin, d.adrelid) END, a.attgenerated = 's', c.relkind IN ('v', 'm') \
-                FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
-                WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition \
-                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend e WHERE e.classid = 'pg_catalog.pg_class'::regclass AND e.objid = c.oid AND e.deptype = 'e') ORDER BY c.relname, a.attnum",
-            "SELECT c.relname::text, k.conname::text, k.contype::text, (SELECT string_agg(a.attname, chr(31) ORDER BY o.place) FROM unnest(k.conkey) WITH ORDINALITY o(number, place) JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = o.number), \
-                p.relname::text, (SELECT string_agg(a.attname, chr(31) ORDER BY o.place) FROM unnest(k.confkey) WITH ORDINALITY o(number, place) JOIN pg_catalog.pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = o.number), \
+            "SELECT concat(n.nspname, chr(31), c.relname), a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity <> '' OR COALESCE(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%', \
+                CASE WHEN a.attgenerated = '' AND pg_get_expr(d.adbin, d.adrelid) NOT LIKE 'nextval(%' THEN pg_get_expr(d.adbin, d.adrelid) END, CASE WHEN a.attgenerated <> '' THEN pg_get_expr(d.adbin, d.adrelid) END, a.attgenerated = 's', c.relkind IN ('v', 'm'), current_schema()::text \
+                FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
+                WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition \
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend e WHERE e.classid = 'pg_catalog.pg_class'::regclass AND e.objid = c.oid AND e.deptype = 'e') ORDER BY n.nspname <> current_schema(), n.nspname, c.relname, a.attnum",
+            "SELECT concat(n.nspname, chr(31), c.relname), k.conname::text, k.contype::text, (SELECT string_agg(a.attname, chr(31) ORDER BY o.place) FROM unnest(k.conkey) WITH ORDINALITY o(number, place) JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = o.number), \
+                CASE WHEN p.oid IS NOT NULL THEN concat(m.nspname, chr(31), p.relname) END, (SELECT string_agg(a.attname, chr(31) ORDER BY o.place) FROM unnest(k.confkey) WITH ORDINALITY o(number, place) JOIN pg_catalog.pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = o.number), \
                 CASE k.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'r' THEN 'RESTRICT' WHEN 'd' THEN 'SET DEFAULT' ELSE '' END, CASE WHEN k.contype = 'c' THEN pg_get_expr(k.conbin, k.conrelid) END \
-                FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid LEFT JOIN pg_catalog.pg_class p ON p.oid = k.confrelid WHERE c.relnamespace = current_schema()::regnamespace AND k.contype IN ('p', 'f', 'c') ORDER BY 1, 3, 2",
-            "SELECT c.relname::text, i.relname::text, x.indisunique, (SELECT string_agg(a.attname, chr(31) ORDER BY o.place) FROM unnest(x.indkey::int2[]) WITH ORDINALITY o(number, place) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = o.number WHERE o.place <= x.indnkeyatts), \
+                FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_class p ON p.oid = k.confrelid LEFT JOIN pg_catalog.pg_namespace m ON m.oid = p.relnamespace \
+                WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' AND k.contype IN ('p', 'f', 'c') ORDER BY 1, 3, 2",
+            "SELECT concat(n.nspname, chr(31), c.relname), i.relname::text, x.indisunique, (SELECT string_agg(a.attname, chr(31) ORDER BY o.place) FROM unnest(x.indkey::int2[]) WITH ORDINALITY o(number, place) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = o.number WHERE o.place <= x.indnkeyatts), \
                 (SELECT string_agg(a.attname, chr(31) ORDER BY o.place) FROM unnest(x.indkey::int2[], x.indoption::int2[]) WITH ORDINALITY o(number, flags, place) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = o.number WHERE o.flags & 1 = 1), \
                 pg_get_expr(x.indpred, x.indrelid), x.indexprs IS NULL AND x.indnatts = x.indnkeyatts AND m.amname = 'btree' FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class c ON c.oid = x.indrelid JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid \
-                JOIN pg_catalog.pg_am m ON m.oid = i.relam WHERE c.relnamespace = current_schema()::regnamespace AND NOT x.indisprimary ORDER BY 1, 2",
+                JOIN pg_catalog.pg_am m ON m.oid = i.relam JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' AND NOT x.indisprimary ORDER BY 1, 2",
         ],
     }
 }
@@ -103,11 +105,19 @@ pub(crate) fn read(database: Database, rows: [Vec<Vec<Value>>; 3]) -> Vec<Found>
     let [columns, constraints, indexes] = rows;
     // In its catalog, MySQL writes an expression like a text.
     let expression = |sql: String| if database == Database::MySql { unescaped(&sql) } else { sql };
+    // Where there are schemas, their names come first, and only those that the connection does not use are written.
+    let current = if database.has_schemas() { text(columns.first().and_then(|row| row.get(9))) } else { String::new() };
+    let named = |value: Option<&Value>| {
+        let name = text(value);
+        let (schema, table) = name.split_once(SEPARATOR).unwrap_or(("", &name));
+        qualified(Some(schema).filter(|schema| !schema.is_empty() && *schema != current), table)
+    };
     let mut found: Vec<Found> = Vec::new();
     for row in &columns {
-        let name = text(row.first());
+        let name = named(row.first());
         if found.last().is_none_or(|table| table.layout.name != name) {
-            found.push(Found { layout: Layout { name, ..Layout::default() }, is_view: is_set(row.get(8)), left_out: Vec::new() });
+            let schema = split(&name).0.unwrap_or_else(|| current.clone());
+            found.push(Found { layout: Layout { name, ..Layout::default() }, schema, is_view: is_set(row.get(8)), left_out: Vec::new() });
         }
         if let Some(table) = found.last_mut() {
             if database == Database::SqlServer && text(row.get(2)) == "timestamp" {
@@ -125,18 +135,18 @@ pub(crate) fn read(database: Database, rows: [Vec<Vec<Value>>; 3]) -> Vec<Found>
         }
     }
     for row in &constraints {
-        let Some(table) = found.iter_mut().find(|table| table.layout.name == text(row.first())) else {
+        let Some(table) = found.iter_mut().find(|table| table.layout.name == named(row.first())) else {
             continue;
         };
         let name = text(row.get(1));
         match text(row.get(2)).as_str() {
             "p" => table.layout.key = list(row.get(3)),
             "c" => table.layout.checks.push(Check { name, condition: expression(text(row.get(7))) }),
-            _ => table.layout.foreign_keys.push(Reference { name, columns: list(row.get(3)), table: text(row.get(4)), principal: list(row.get(5)), on_delete: text(row.get(6)) }),
+            _ => table.layout.foreign_keys.push(Reference { name, columns: list(row.get(3)), table: named(row.get(4)), principal: list(row.get(5)), on_delete: text(row.get(6)) }),
         }
     }
     for row in &indexes {
-        let Some(table) = found.iter_mut().find(|table| table.layout.name == text(row.first())) else {
+        let Some(table) = found.iter_mut().find(|table| table.layout.name == named(row.first())) else {
             continue;
         };
         let (name, descending) = (text(row.get(1)), list(row.get(4)));
@@ -350,23 +360,34 @@ struct Written<'a> {
     fields: Vec<String>,
 }
 
-/// The program with an entity for each of `found`, and the context `context`.
-pub(crate) fn program(found: &[Found], database: Database, context: &str, tables: &[&str]) -> Result<String, QueryError> {
+/// Whether `wanted` names the table: alone, or after its schema and a dot.
+fn is_named(table: &Found, wanted: &str) -> bool {
+    let name = table_name::bare(&table.layout.name);
+    wanted.eq_ignore_ascii_case(&name) || (!table.schema.is_empty() && wanted.eq_ignore_ascii_case(&format!("{}.{name}", table.schema)))
+}
+
+/// The program with an entity for each of `found` that `schemas` and `tables` name, or for all without any, and the
+/// context `context`.
+pub(crate) fn program(found: &[Found], database: Database, context: &str, schemas: &[&str], tables: &[&str]) -> Result<String, QueryError> {
     let refused = |reason: String| QueryError::database(reason);
     let is_name = |name: &str| name.starts_with(|ch: char| ch.is_alphabetic()) && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
     if !is_name(context) {
         return Err(refused(format!("`{context}` is no name for a context")));
     }
-    if let Some(name) = tables.iter().find(|name| !found.iter().any(|table| table.layout.name.eq_ignore_ascii_case(name))) {
+    if let Some(name) = tables.iter().find(|name| !found.iter().any(|table| is_named(table, name))) {
         return Err(refused(format!("the database has no table `{name}`")));
     }
+    if let Some(name) = schemas.iter().find(|name| !found.iter().any(|table| table.schema.eq_ignore_ascii_case(name))) {
+        return Err(refused(format!("the database has no tables in a schema `{name}`")));
+    }
     let is_wanted = |table: &&Found| {
-        let name = table.layout.name.as_str();
-        !["__linqrs_migrations", "__EFMigrationsHistory"].contains(&name) && (tables.is_empty() || tables.iter().any(|wanted| wanted.eq_ignore_ascii_case(name)))
+        let is_history = ["__linqrs_migrations", "__EFMigrationsHistory"].iter().any(|name| *name == table_name::bare(&table.layout.name));
+        let is_all = schemas.is_empty() && tables.is_empty();
+        !is_history && (is_all || schemas.iter().any(|schema| schema.eq_ignore_ascii_case(&table.schema)) || tables.iter().any(|name| is_named(table, name)))
     };
     let mut written: Vec<Written<'_>> = Vec::new();
     for found in found.iter().filter(is_wanted) {
-        let base = pascal_case(&singular(&snake_case(&found.layout.name)));
+        let base = pascal_case(&singular(&snake_case(&table_name::bare(&found.layout.name))));
         let is_taken = |name: &str| name == context || written.iter().any(|other| other.name == name);
         let name = (1..).map(|number| if number == 1 { base.clone() } else { format!("{base}{number}") }).find(|name| !is_taken(name)).unwrap_or(base);
         let mut fields: Vec<String> = Vec::new();
@@ -426,7 +447,9 @@ fn entity(table: &Written<'_>, position: usize, all: &[Written<'_>], database: D
     let field_of = |column: &String| layout.columns.iter().position(|other| other.name == *column).map_or_else(|| column.clone(), |position| table.fields[position].clone());
     let fields_of = |columns: &[String]| columns.iter().map(&field_of).collect::<Vec<_>>();
     let mut notes: Vec<String> = table.found.left_out.iter().map(|part| format!("// Left out: {part}.\n")).collect();
-    let mut options = vec![format!("{} = {}", if table.found.is_view { "view" } else { "table" }, quoted(&layout.name))];
+    let (schema, own_name) = split(&layout.name);
+    let mut options = vec![format!("{} = {}", if table.found.is_view { "view" } else { "table" }, quoted(&own_name))];
+    options.extend(schema.map(|schema| format!("schema = {}", quoted(&schema))));
     let mut of_field: Vec<Vec<String>> = vec![Vec::new(); layout.columns.len()];
     let place = |column: &str| layout.columns.iter().position(|other| other.name == column);
     let is_indexed = |column: &str| {
@@ -468,7 +491,7 @@ fn entity(table: &Written<'_>, position: usize, all: &[Written<'_>], database: D
             "" if !is_optional => ", on_delete = NoAction",
             _ => "",
         };
-        let is_named = key.name != format!("FK_{}_{}_{}", layout.name, key.table, key.columns.join("_"));
+        let is_named = key.name != format!("FK_{own_name}_{}_{}", table_name::bare(&key.table), key.columns.join("_"));
         match key.columns.as_slice() {
             [column] if !is_named => {
                 let principal_key = principal_fields.first().map(|field| format!(", principal_key = {}", ident(field))).unwrap_or_default();
@@ -499,7 +522,7 @@ fn entity(table: &Written<'_>, position: usize, all: &[Written<'_>], database: D
         };
         let other_layout = &other.found.layout;
         let is_one = other_layout.key == key.columns || other_layout.indexes.iter().any(|index| index.is_unique && index.columns.iter().map(|(name, _)| name).eq(&key.columns));
-        let name = snake_case(&other_layout.name);
+        let name = snake_case(&table_name::bare(&other_layout.name));
         if is_declared(layout, key) && !is_one && !table.found.is_view && !table.fields.contains(&name) && name != snake_case(&other.name) && other_position != position {
             navigations.push(format!("    pub {}: Vec<{}>,\n", ident(&name), other.name));
         }
@@ -507,7 +530,7 @@ fn entity(table: &Written<'_>, position: usize, all: &[Written<'_>], database: D
 
     for index in &layout.indexes {
         let columns: Vec<String> = index.columns.iter().map(|(name, _)| name.clone()).collect();
-        let default_name = format!("IX_{}_{}", layout.name, columns.join("_"));
+        let default_name = format!("IX_{own_name}_{}", columns.join("_"));
         let is_plain = index.name == default_name && index.filter.is_none() && index.columns.iter().all(|(_, descending)| !descending);
         let covers = |others: &[String]| others.starts_with(&columns);
         let is_alone = !covers(&layout.key) && !layout.indexes.iter().any(|other| other.name != index.name && covers(&other.columns.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()));

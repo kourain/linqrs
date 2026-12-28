@@ -113,6 +113,7 @@ mod sea;
 #[cfg(feature = "sql")]
 mod sql;
 mod snapshot;
+mod table_name;
 #[cfg(feature = "db-sqlite")]
 mod sqlite;
 #[cfg(any(feature = "db-sqlite", feature = "_async"))]

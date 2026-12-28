@@ -723,7 +723,7 @@ impl Change {
     /// assert_eq!(sql.params, [Value::Text("Eve".into()), Value::Int(26), Value::Null, Value::Int(7)]);
     /// ```
     pub fn to_sql<D: Dialect + ?Sized>(&self, dialect: &D) -> SqlQuery {
-        let table = dialect.quote_identifier(self.table);
+        let table = dialect.quote_table(self.table);
         let mut params = Vec::new();
         let returned: Vec<String> = self.returning.iter().filter(|_| self.returns() && dialect.supports_returning()).flat_map(Returning::columns).map(|column| dialect.quote_identifier(column)).collect();
         let output = if returned.is_empty() || !dialect.returns_before_rows() {
@@ -859,7 +859,7 @@ impl Change {
                 format!("({})", values.join(", "))
             })
             .collect();
-        let (table, columns, rows) = (dialect.quote_identifier(first.table), names.join(", "), rows.join(", "));
+        let (table, columns, rows) = (dialect.quote_table(first.table), names.join(", "), rows.join(", "));
         let sql = if returns {
             let values: Vec<String> = names.iter().map(|name| format!("i.{name}")).collect();
             let returned: Vec<String> = first.returning.iter().flat_map(Returning::columns).map(|column| format!("INSERTED.{}", dialect.quote_identifier(column))).collect();
@@ -915,7 +915,7 @@ impl Change {
             })
             .collect();
         let columns: Vec<String> = made.iter().map(|(_, column)| dialect.quote_identifier(column)).collect();
-        let sql = format!("SELECT {} FROM {} WHERE {}", columns.join(", "), dialect.quote_identifier(self.table), conditions.join(" AND "));
+        let sql = format!("SELECT {} FROM {} WHERE {}", columns.join(", "), dialect.quote_table(self.table), conditions.join(" AND "));
         Some(SqlQuery { sql, params })
     }
 

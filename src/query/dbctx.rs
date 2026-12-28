@@ -1102,9 +1102,10 @@ pub trait DbContext {
     /// ```
     fn ensure_deleted(&self) -> Result<bool, QueryError>
     where
+        Self: Sized,
         <Self::Source as DataSource>::Target: BlockingDatabase,
     {
-        self.source().target().delete_blocking()
+        self.source().target().delete_blocking(&super::schema::schemas_of(&Self::tables()))
     }
 
     /// Creates the tables of the context that do not exist, asynchronously, like
@@ -1136,9 +1137,10 @@ pub trait DbContext {
     /// ```
     fn ensure_deleted_async(&self) -> impl Future<Output = Result<bool, QueryError>>
     where
+        Self: Sized,
         <Self::Source as DataSource>::Target: AsyncDatabase,
     {
-        self.source().target().delete_async()
+        async { self.source().target().delete_async(&super::schema::schemas_of(&Self::tables())).await }
     }
 
     /// Applies the migrations that were not applied yet, like `Database.Migrate()`. See
@@ -1327,7 +1329,7 @@ pub trait DbContext {
 /// A database that `ensure_deleted` can empty, blocking: a connection of `rusqlite`.
 #[doc(hidden)]
 pub trait BlockingDatabase {
-    fn delete_blocking(&self) -> Result<bool, QueryError>;
+    fn delete_blocking(&self, schemas: &[String]) -> Result<bool, QueryError>;
 }
 
 /// What migrations of the context `C` are to make.
@@ -1339,7 +1341,7 @@ fn model<C: DbContext>() -> super::scaffold::Model {
 /// A database that `ensure_deleted_async` can empty: a pool or a `SharedConnection` of `sqlx`.
 #[doc(hidden)]
 pub trait AsyncDatabase {
-    fn delete_async(&self) -> impl Future<Output = Result<bool, QueryError>>;
+    fn delete_async(&self, schemas: &[String]) -> impl Future<Output = Result<bool, QueryError>>;
 }
 
 /// A source that saves, loads an entity again and starts transactions, blocking: a

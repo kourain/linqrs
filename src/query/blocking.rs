@@ -94,6 +94,16 @@ impl<C: AsyncDriver> BlockingConnection<C> {
         self.wait(self.connection.scaffold_async(context, tables))
     }
 
+    /// The same for all tables of some `schemas`, and for some `tables` of others. See
+    /// [`scaffold_schemas_async`](SharedConnection::scaffold_schemas_async).
+    ///
+    /// ```ignore
+    /// std::fs::write("src/model.rs", conn.scaffold_schemas("ShopDb", &["sales"], &["hr.people"])?)?;
+    /// ```
+    pub fn scaffold_schemas(&self, context: &str, schemas: &[&str], tables: &[&str]) -> Result<String, QueryError> {
+        self.wait(self.connection.scaffold_schemas_async(context, schemas, tables))
+    }
+
     /// Runs several queries together and returns their results, in order. See
     /// [`batch_async`](SharedConnection::batch_async).
     ///
@@ -327,8 +337,8 @@ impl<C: AsyncDriver> Executor for BlockingConnection<C> {
 }
 
 impl<C: AsyncDriver> BlockingDatabase for BlockingConnection<C> {
-    fn delete_blocking(&self) -> Result<bool, QueryError> {
-        self.wait(self.connection.delete_async())
+    fn delete_blocking(&self, schemas: &[String]) -> Result<bool, QueryError> {
+        self.wait(self.connection.delete_async(schemas))
     }
 }
 

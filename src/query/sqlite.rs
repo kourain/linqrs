@@ -406,7 +406,7 @@ mod shared {
     /// returns whether there was anything to change. The first table and the first migration create
     /// the database.
     fn change_schema(connection: &Connection, change: &SchemaChange<'_>) -> Result<bool, QueryError> {
-        if !matches!(change, SchemaChange::DropAll) {
+        if !matches!(change, SchemaChange::DropAll(_)) {
             use_wal(connection)?;
         }
         let nested = !connection.is_autocommit();
@@ -420,7 +420,7 @@ mod shared {
         let changed = scoped(connection, if nested { &Scope::SCHEMA } else { &Scope::TRANSACTION }, || match change {
             SchemaChange::Create(tables) => create_missing(connection, tables),
             SchemaChange::Migrate(step) => run_migration(connection, *step, unchecked),
-            SchemaChange::DropAll => drop_all(connection),
+            SchemaChange::DropAll(_) => drop_all(connection),
         });
         if unchecked {
             run(connection, FOREIGN_KEYS_ON)?;
@@ -430,6 +430,7 @@ mod shared {
 
     /// Creates those of `tables` that do not exist, all or none, and returns whether there was one.
     pub(super) fn create_tables(connection: &Connection, tables: &[TableSchema]) -> Result<bool, QueryError> {
+        schema::check_schemas(tables, Database::Sqlite)?;
         for table in tables {
             // With every table there, it writes nothing, so that it does not wait for a writer.
             if fetch(connection, &find_table(table.name()))?.is_empty() {
@@ -478,20 +479,20 @@ mod shared {
     }
 
     impl BlockingDatabase for Connection {
-        fn delete_blocking(&self) -> Result<bool, QueryError> {
-            change_schema(self, &SchemaChange::DropAll)
+        fn delete_blocking(&self, schemas: &[String]) -> Result<bool, QueryError> {
+            change_schema(self, &SchemaChange::DropAll(schemas))
         }
     }
 
     impl BlockingDatabase for Transaction<'_> {
-        fn delete_blocking(&self) -> Result<bool, QueryError> {
-            change_schema(self, &SchemaChange::DropAll)
+        fn delete_blocking(&self, schemas: &[String]) -> Result<bool, QueryError> {
+            change_schema(self, &SchemaChange::DropAll(schemas))
         }
     }
 
     impl BlockingDatabase for SharedConnection<Connection> {
-        fn delete_blocking(&self) -> Result<bool, QueryError> {
-            self.lock().delete_blocking()
+        fn delete_blocking(&self, schemas: &[String]) -> Result<bool, QueryError> {
+            self.lock().delete_blocking(schemas)
         }
     }
 
@@ -505,7 +506,7 @@ mod shared {
         /// ```
         pub fn scaffold(&self, context: &str, tables: &[&str]) -> Result<String, QueryError> {
             let found = super::super::model_diff::found(&self.lock()).map_err(QueryError::database)?;
-            super::super::reverse::program(&found, super::super::Database::Sqlite, context, tables)
+            super::super::reverse::program(&found, super::super::Database::Sqlite, context, &[], tables)
         }
 
         /// The ids of the migrations `migrate` applied, in the order it applied them, like

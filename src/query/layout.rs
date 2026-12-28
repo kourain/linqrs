@@ -3,6 +3,7 @@
 
 use super::constraint::DeleteBehavior;
 use super::schema::{Database, column_type, index_name, indexes, foreign_key_name, on_delete};
+use super::table_name::{bare, qualified, split};
 use super::{Dialect, EntityValues, MySql, Postgres, SqlServer};
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -20,6 +21,8 @@ pub(crate) struct Layout {
 #[derive(Debug, Clone)]
 pub struct Found {
     pub(crate) layout: Layout,
+    /// The name of its schema also when the connection uses that one, or nothing where there are none.
+    pub(crate) schema: String,
     pub(crate) is_view: bool,
     /// What an entity cannot declare, in words.
     pub(crate) left_out: Vec<String>,
@@ -83,7 +86,7 @@ impl Layout {
         let reference = |key: &super::ForeignKey| Reference {
             name: foreign_key_name::<E>(key),
             columns: named(key.columns),
-            table: key.principal.table.to_owned(),
+            table: database.table(key.principal.table),
             principal: key.principal.key.iter().map(|&position| key.principal.columns[position].to_owned()).collect(),
             on_delete: match on_delete::<E>(key) {
                 DeleteBehavior::Cascade => "CASCADE",
@@ -100,7 +103,7 @@ impl Layout {
             filter: index.filter.map(str::to_owned),
         };
         let mut layout = Layout {
-            name: E::TABLE.to_owned(),
+            name: database.table(E::TABLE),
             columns: E::COLUMNS.iter().enumerate().map(column).collect(),
             key: named(E::KEY),
             foreign_keys: E::FOREIGN_KEYS.iter().map(reference).collect(),
@@ -144,7 +147,7 @@ impl Layout {
 
     /// What `CREATE TABLE` says of each column, and of the key and the checks.
     pub(crate) fn parts(&self, database: Database) -> Vec<String> {
-        let key = format!("{} PRIMARY KEY", database.constraint(&format!("PK_{}", self.name)));
+        let key = format!("{} PRIMARY KEY", database.constraint(&format!("PK_{}", bare(&self.name))));
         let columns = self.columns.iter().map(|column| {
             let sql = database.column(column);
             if self.key == [column.name.as_str()] && database != Database::MySql { format!("{sql} {key}") } else { sql }
@@ -163,6 +166,37 @@ impl Database {
             Database::MySql => MySql.quote_identifier(name),
             Database::SqlServer => SqlServer.quote_identifier(name),
         }
+    }
+
+    pub(crate) fn has_schemas(self) -> bool {
+        matches!(self, Database::Postgres | Database::SqlServer)
+    }
+
+    /// The name of a table as this database tells it apart: without its schema where there are none.
+    pub(crate) fn table(self, name: &str) -> String {
+        if self.has_schemas() { name.to_owned() } else { qualified(None, &bare(name)) }
+    }
+
+    /// Quotes the name of a table, with its schema.
+    pub(crate) fn quote_table(self, name: &str) -> String {
+        match split(name) {
+            (Some(schema), table) if self.has_schemas() => format!("{}.{}", self.quote(&schema), self.quote(&table)),
+            (_, table) => self.quote(&table),
+        }
+    }
+
+    /// The statement that creates the schema of `table` unless it is there, if it has one.
+    pub(crate) fn create_schema(self, table: &str) -> Option<String> {
+        let schema = split(table).0.filter(|_| self.has_schemas())?;
+        let text = |text: &str| text.replace('\'', "''");
+        Some(match self {
+            Database::SqlServer => format!("IF SCHEMA_ID(N'{}') IS NULL EXEC(N'CREATE SCHEMA {}')", text(&schema), text(&self.quote(&schema))),
+            // `IF NOT EXISTS` needs the right to create schemas also when there is nothing to create.
+            _ => {
+                let body = format!("BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = '{}') THEN CREATE SCHEMA {}; END IF; END", text(&schema), self.quote(&schema));
+                format!("DO '{}'", text(&body))
+            }
+        })
     }
 
     /// The names, quoted, with commas.
@@ -214,18 +248,18 @@ impl Database {
 
     #[cfg(any(feature = "db-sqlite", feature = "_async"))]
     pub(crate) fn add_key(self, table: &str, key: &[String]) -> String {
-        format!("ALTER TABLE {} ADD {} PRIMARY KEY ({})", self.quote(table), self.constraint(&format!("PK_{table}")), self.names(key))
+        format!("ALTER TABLE {} ADD {} PRIMARY KEY ({})", self.quote_table(table), self.constraint(&format!("PK_{}", bare(table))), self.names(key))
     }
 
     pub(crate) fn add_foreign_key(self, table: &str, key: &Reference) -> String {
         let on_delete = if key.on_delete.is_empty() { String::new() } else { format!(" ON DELETE {}", key.on_delete) };
         let (name, columns, principal) = (self.constraint(&key.name), self.names(&key.columns), self.names(&key.principal));
-        format!("ALTER TABLE {} ADD {name} FOREIGN KEY ({columns}) REFERENCES {} ({principal}){on_delete}", self.quote(table), self.quote(&key.table))
+        format!("ALTER TABLE {} ADD {name} FOREIGN KEY ({columns}) REFERENCES {} ({principal}){on_delete}", self.quote_table(table), self.quote_table(&key.table))
     }
 
     pub(crate) fn create_index(self, table: &str, index: &Indexed) -> String {
         let columns: Vec<String> = index.columns.iter().map(|(name, descending)| self.quote(name) + if *descending { " DESC" } else { "" }).collect();
         let filter = index.filter.as_ref().map_or_else(String::new, |condition| format!(" WHERE {condition}"));
-        format!("CREATE {}INDEX {} ON {} ({}){filter}", if index.is_unique { "UNIQUE " } else { "" }, self.quote(&index.name), self.quote(table), columns.join(", "))
+        format!("CREATE {}INDEX {} ON {} ({}){filter}", if index.is_unique { "UNIQUE " } else { "" }, self.quote(&index.name), self.quote_table(table), columns.join(", "))
     }
 }

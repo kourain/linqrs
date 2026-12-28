@@ -27,6 +27,7 @@ pub struct Options {
 struct ManyToMany {
     span: Span,
     table: Option<LitStr>,
+    schema: Option<LitStr>,
     /// The column that refers to the entity with the navigation.
     key: Option<LitStr>,
     /// The one that refers to the related entity.
@@ -35,14 +36,15 @@ struct ManyToMany {
 
 impl ManyToMany {
     fn parse(meta: &ParseNestedMeta<'_>) -> syn::Result<Self> {
-        let mut found = ManyToMany { span: meta.path.span(), table: None, key: None, related: None };
+        let mut found = ManyToMany { span: meta.path.span(), table: None, schema: None, key: None, related: None };
         if meta.input.peek(token::Paren) {
             meta.parse_nested_meta(|meta| {
                 let option = match meta.path.get_ident() {
                     Some(name) if name == "table" => &mut found.table,
+                    Some(name) if name == "schema" => &mut found.schema,
                     Some(name) if name == "key" => &mut found.key,
                     Some(name) if name == "related" => &mut found.related,
-                    _ => return Err(meta.error("expected `table = \"...\"`, `key = \"...\"` for the column that refers to this entity, or `related = \"...\"` for the other one")),
+                    _ => return Err(meta.error("expected `table = \"...\"`, `schema = \"...\"`, `key = \"...\"` for the column that refers to this entity, or `related = \"...\"` for the other one")),
                 };
                 *option = Some(meta.value()?.parse()?);
                 Ok(())
@@ -55,6 +57,8 @@ impl ManyToMany {
 /// The table between two entities, for one navigation.
 struct Between {
     table: String,
+    /// Its schema, or `None` for the one that both entities have.
+    schema: Option<String>,
     /// In the order of their names, so that both sides have the same.
     columns: [String; 2],
     /// The position of the column that refers to the related entity.
@@ -213,8 +217,14 @@ impl<'a> Navigation<'a> {
         }
         let is_first = related < key;
         let table = if own < other { format!("{own}_{other}") } else { format!("{other}_{own}") };
+        let table = name(&names.table, table);
+        let schema = names.schema.as_ref().map(LitStr::value);
+        if let (Some(schema), Some(span)) = (&schema, &names.schema) {
+            crate::entity::qualified(schema, &table).map_err(|message| syn::Error::new(span.span(), message))?;
+        }
         Ok(Between {
-            table: name(&names.table, table),
+            table,
+            schema,
             related: usize::from(!is_first),
             columns: if is_first { [related, key] } else { [key, related] },
         })
@@ -312,14 +322,21 @@ pub fn expand(owner: &Ident, key: Option<&Ident>, navigations: &[Navigation<'_>]
         let (name, vis, entity) = (navigation.name, &navigation.field.vis, navigation.shape.entity);
         let link = navigation.link(owner);
         let span = navigation.field.ty.span();
-        if let Some(Between { table, columns: [first, second], related }) = &navigation.between {
+        if let Some(Between { table, schema, columns: [first, second], related }) = &navigation.between {
             // The two ends of a relation of the entity to itself have one table.
             let is_other_end = |other: &Between| other.columns == [first.as_str(), second.as_str()] && other.related != *related;
-            if navigations[..position].iter().filter_map(|other| other.between.as_ref()).any(|other| other.table.eq_ignore_ascii_case(table) && !is_other_end(other)) {
+            if navigations[..position].iter().filter_map(|other| other.between.as_ref()).any(|other| other.table.eq_ignore_ascii_case(table) && other.schema == *schema && !is_other_end(other)) {
                 return Err(syn::Error::new(span, format!("another navigation has the table `{table}` between its entities too: name another one, as in `many_to_many(table = \"...\")`")));
             }
             let marker = navigation.marker(owner);
             let (one, other) = if *related == 0 { (quote!(#entity), quote!(#owner)) } else { (quote!(#owner), quote!(#entity)) };
+            let name = match schema {
+                Some(schema) => crate::entity::qualified(schema, table).map(|name| quote!(#name)).unwrap_or_default(),
+                None => {
+                    let table = table.replace('.', "..");
+                    quote!(::linqrs::__name_between!(#one, #other, #table))
+                }
+            };
             expansion.items.extend(quote_spanned! {span=>
                 #[doc(hidden)]
                 #[allow(non_camel_case_types)]
@@ -328,7 +345,7 @@ pub fn expand(owner: &Ident, key: Option<&Ident>, navigations: &[Navigation<'_>]
                 impl ::linqrs::query::macro_support::ManyToMany for #marker {
                     type First = #one;
                     type Second = #other;
-                    const TABLE: &'static str = #table;
+                    const TABLE: &'static str = #name;
                     const COLUMNS: &'static [&'static str] = &[#first, #second];
                 }
 
@@ -458,12 +475,14 @@ mod many_to_many_tests {
     fn both_sides_name_one_table() {
         let post = expand(parse_quote!(struct BlogPost { id: i64, #[entity(many_to_many)] tags: Vec<models::Tag> })).unwrap();
         let tag = expand(parse_quote!(struct Tag { id: i64, #[entity(many_to_many)] posts: Vec<BlogPost> })).unwrap();
-        let names = "constTABLE:&'staticstr=\"blog_post_tag\";constCOLUMNS:&'static[&'staticstr]=&[\"blog_post_id\",\"tag_id\"];";
+        let names = ",\"blog_post_tag\");constCOLUMNS:&'static[&'staticstr]=&[\"blog_post_id\",\"tag_id\"];";
         assert!(post.contains(names) && tag.contains(names), "{post}");
         assert!(post.contains("typeFirst=BlogPost;typeSecond=models::Tag;") && tag.contains("typeFirst=BlogPost;typeSecond=Tag;"), "{tag}");
         // Names of their own, as those of Entity Framework.
         let post = expand(parse_quote!(struct Post { id: i64, #[entity(many_to_many(table = "PostTag", key = "PostsId", related = "TagsId"))] tags: Vec<Tag> })).unwrap();
-        assert!(post.contains("\"PostTag\";constCOLUMNS:&'static[&'staticstr]=&[\"PostsId\",\"TagsId\"];"), "{post}");
+        assert!(post.contains("::linqrs::__name_between!(Post,Tag,\"PostTag\");constCOLUMNS:&'static[&'staticstr]=&[\"PostsId\",\"TagsId\"];"), "{post}");
+        let post = expand(parse_quote!(struct Post { id: i64, #[entity(many_to_many(table = "a.b", schema = "blog"))] tags: Vec<Tag> })).unwrap();
+        assert!(post.contains("constTABLE:&'staticstr=\"blog.a..b\";"), "{post}");
     }
 
     #[test]
@@ -474,6 +493,8 @@ mod many_to_many_tests {
             (parse_quote!(struct Person { id: i64, #[entity(many_to_many)] friends: Vec<Person> }), "both sides are the same entity"),
             (parse_quote!(struct Post { id: i64, #[entity(many_to_many(key = "a", related = "A"))] tags: Vec<Tag> }), "two names"),
             (parse_quote!(struct Post { id: i64, #[entity(many_to_many(column = "a"))] tags: Vec<Tag> }), "expected `table = \"...\"`"),
+            (parse_quote!(struct Post { id: i64, #[entity(many_to_many(schema = ""))] tags: Vec<Tag> }), "a schema has a name"),
+            (parse_quote!(#[entity(table = ".a", schema = "b")] struct Post { id: i64 }), "cannot begin with a dot"),
             (parse_quote!(struct Post { id: i64, #[entity(many_to_many)] tags: Vec<Tag>, #[entity(many_to_many)] hidden: Vec<Tag> }), "another navigation has the table `post_tag`"),
             (parse_quote!(struct Post { #[entity(key)] a: i64, #[entity(key)] b: i64, #[entity(many_to_many)] tags: Vec<Tag> }), "needs a key of one field"),
         ] {

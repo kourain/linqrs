@@ -353,7 +353,7 @@ mod tests {
             error(parse_quote!(struct Post { id: i64, #[entity(foreign_key = Blog, foreign_key = Post)] blog_id: i64 })),
             "a field has one `foreign_key`; `foreign_key(...)` on the struct declares another one"
         );
-        assert_eq!(error(parse_quote!(#[entity(indexes(id))] struct Post { id: i64 })), "expected `table = \"...\"`, `view = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`");
+        assert_eq!(error(parse_quote!(#[entity(indexes(id))] struct Post { id: i64 })), "expected `table = \"...\"`, `view = \"...\"`, `schema = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`");
         assert!(error(parse_quote!(struct Post { id: i64, #[entity(uniqe)] slug: String })).contains("`index`, `unique`, `foreign_key = ...`, `principal_key = ...`, `on_delete = ...`, `default = ...`"));
     }
 

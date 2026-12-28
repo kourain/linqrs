@@ -19,13 +19,13 @@ Usage:
   cargo linqrs migrations has-pending-model-changes
   cargo linqrs migrations script [<FROM> [<TO>]]
   cargo linqrs database update [<TARGET>]
-  cargo linqrs dbcontext scaffold <URL> [--context <NAME>] [--table <NAME>]... [--output <FILE>]
+  cargo linqrs dbcontext scaffold <URL> [--context <NAME>] [--schema <NAME>]... [--table <NAME>]... [--output <FILE>]
 
 `script` prints the SQL that leads from the migration FROM to TO, or of all. `update` goes forward or back to TARGET.
 `0` is before the first migration.
 
 `scaffold` writes the entities for the tables of a database, whose URL is `postgres://...`, `mysql://...`, `Server=...;Database=...` or the path of an
-SQLite file, and prints them without --output.
+SQLite file, and prints them without --output. --schema takes all tables of a schema, --table one: --table sales.orders
 
 Options of `migrations add`:
   --rename blogs=sites           Renames a table, or a column: --rename blogs.title=name
@@ -45,6 +45,7 @@ The program answers with `AppDb::cargo_linqrs(\"migrations\", open)` as the firs
 struct Scaffold {
     url: String,
     context: String,
+    schemas: Vec<String>,
     tables: Vec<String>,
     output: Option<PathBuf>,
 }
@@ -59,7 +60,7 @@ impl Scaffold {
     }
 
     fn parse_options(arguments: &[String]) -> Result<Self, String> {
-        let (mut url, mut context, mut tables, mut output) = (None, "AppDb".to_owned(), Vec::new(), None);
+        let (mut url, mut context, mut schemas, mut tables, mut output) = (None, "AppDb".to_owned(), Vec::new(), Vec::new(), None);
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             let (option, mut inline) = match argument.split_once('=') {
@@ -69,6 +70,7 @@ impl Scaffold {
             let mut value = || inline.take().or_else(|| arguments.next().cloned()).ok_or(format!("{option} needs a value"));
             match option {
                 "--context" => context = value()?,
+                "--schema" => schemas.push(value()?),
                 "--table" | "-t" => tables.push(value()?),
                 "--output" | "-o" => output = Some(PathBuf::from(value()?)),
                 other if other.starts_with('-') => return Err(format!("unknown option {other}")),
@@ -77,7 +79,7 @@ impl Scaffold {
             }
         }
         let url = url.ok_or("a scaffold needs the URL of a database, as in `cargo linqrs dbcontext scaffold postgres://localhost/shop`")?;
-        Ok(Scaffold { url, context, tables, output })
+        Ok(Scaffold { url, context, schemas, tables, output })
     }
 
     /// Reads the database and returns the program.
@@ -86,16 +88,20 @@ impl Scaffold {
         use linqrs::query::{BlockingConnection, SharedConnection};
 
         let tables: Vec<&str> = self.tables.iter().map(String::as_str).collect();
+        let schemas: Vec<&str> = self.schemas.iter().map(String::as_str).collect();
         let program = if self.url.starts_with("postgres://") || self.url.starts_with("postgresql://") {
-            BlockingConnection::open_postgres(&self.url).and_then(|conn| conn.scaffold(&self.context, &tables))
+            BlockingConnection::open_postgres(&self.url).and_then(|conn| conn.scaffold_schemas(&self.context, &schemas, &tables))
         } else if self.url.starts_with("mysql://") {
-            BlockingConnection::open_mysql(&self.url).and_then(|conn| conn.scaffold(&self.context, &tables))
+            BlockingConnection::open_mysql(&self.url).and_then(|conn| conn.scaffold_schemas(&self.context, &schemas, &tables))
         } else if ["server=", "data source="].iter().any(|key| self.url.to_lowercase().starts_with(key)) {
-            BlockingConnection::open_sqlserver(&self.url).and_then(|conn| conn.scaffold(&self.context, &tables))
+            BlockingConnection::open_sqlserver(&self.url).and_then(|conn| conn.scaffold_schemas(&self.context, &schemas, &tables))
         } else {
             let path = self.url.strip_prefix("sqlite:").unwrap_or(&self.url).trim_start_matches("//");
             if !Path::new(path).is_file() {
                 return Err(format!("there is no database `{path}`: another one than SQLite begins with `postgres://`, `mysql://` or `Server=`"));
+            }
+            if !schemas.is_empty() {
+                return Err("SQLite has no schemas: choose tables with --table".to_owned());
             }
             SharedConnection::open(path).and_then(|conn| conn.scaffold(&self.context, &tables))
         };
@@ -328,8 +334,8 @@ mod tests {
     #[test]
     fn a_scaffold_has_its_own_options() {
         let scaffold = |line: &str| Scaffold::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
-        let expected = Scaffold { url: "app.db".into(), context: "Shop".into(), tables: vec!["a".into(), "b".into()], output: Some("src/model.rs".into()) };
-        assert_eq!(scaffold("dbcontext scaffold --table a app.db --context=Shop -t b --output src/model.rs"), Some(Ok(expected)));
+        let expected = Scaffold { url: "app.db".into(), context: "Shop".into(), schemas: vec!["hr".into()], tables: vec!["a".into(), "b".into()], output: Some("src/model.rs".into()) };
+        assert_eq!(scaffold("dbcontext scaffold --table a app.db --context=Shop --schema hr -t b --output src/model.rs"), Some(Ok(expected)));
         assert!(scaffold("migrations add x").is_none());
         for (line, message) in [("dbcontext scaffold", "needs the URL"), ("dbcontext scaffold a b", "too many"), ("dbcontext scaffold a --force", "unknown option"), ("dbcontext scaffold a --table", "needs a value")] {
             assert!(scaffold(line).unwrap().unwrap_err().contains(message), "{line}");

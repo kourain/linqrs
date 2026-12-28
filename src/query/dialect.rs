@@ -13,6 +13,28 @@ pub trait Dialect {
     /// ```
     fn quote_identifier(&self, name: &str) -> String;
 
+    /// Whether a database has schemas for its tables. If not, the names of tables are written without theirs.
+    fn has_schemas(&self) -> bool {
+        true
+    }
+
+    /// Quotes the name of a table as [`Entity::TABLE`](super::Entity::TABLE) has it, with its schema.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite, SqlServer};
+    ///
+    /// assert_eq!(Postgres.quote_table("sales.orders"), r#""sales"."orders""#);
+    /// assert_eq!(SqlServer.quote_table("orders"), "[orders]");
+    /// assert_eq!(Sqlite.quote_table("sales.orders"), r#""orders""#);
+    /// ```
+    fn quote_table(&self, table: &str) -> String {
+        let (schema, name) = super::table_name::split(table);
+        match schema.filter(|_| self.has_schemas()) {
+            Some(schema) => format!("{}.{}", self.quote_identifier(&schema), self.quote_identifier(&name)),
+            None => self.quote_identifier(&name),
+        }
+    }
+
     /// The placeholder for the parameter at `index`, counted from 1.
     ///
     /// ```no_run
@@ -741,6 +763,10 @@ impl Dialect for Sqlite {
         quote_with(name, '"')
     }
 
+    fn has_schemas(&self) -> bool {
+        false
+    }
+
     fn placeholder(&self, _index: usize) -> String {
         "?".to_owned()
     }
@@ -873,6 +899,11 @@ pub struct MySql;
 impl Dialect for MySql {
     fn quote_identifier(&self, name: &str) -> String {
         quote_with(name, '`')
+    }
+
+    // What is a schema elsewhere is a database there.
+    fn has_schemas(&self) -> bool {
+        false
     }
 
     fn placeholder(&self, _index: usize) -> String {

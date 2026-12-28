@@ -16,7 +16,7 @@ use super::interceptor::{Interceptors, Running};
 use super::row::read_rows;
 use super::layout::Found;
 use super::reverse;
-use super::schema::{SchemaChange, Step, plain, steps};
+use super::schema::{SchemaChange, Step, check_schemas, plain, steps};
 use super::shared::{SavepointStatement, Scope, row_of};
 use super::tracker::{Save, TransactionEnd};
 use super::{
@@ -612,8 +612,18 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// std::fs::write("src/model.rs", conn.scaffold_async("ShopDb", &[]).await?)?;
     /// ```
     pub async fn scaffold_async(&self, context: &str, tables: &[&str]) -> Result<String, QueryError> {
+        self.scaffold_schemas_async(context, &[], tables).await
+    }
+
+    /// The same for all tables of some `schemas`, and for some `tables` of others, like `--schema` and `--table`. A table is
+    /// given by its name, or as `sales.orders`. SQLite and MySQL have no schemas in a database.
+    ///
+    /// ```ignore
+    /// std::fs::write("src/model.rs", conn.scaffold_schemas_async("ShopDb", &["sales"], &["hr.people"]).await?)?;
+    /// ```
+    pub async fn scaffold_schemas_async(&self, context: &str, schemas: &[&str], tables: &[&str]) -> Result<String, QueryError> {
         let found = self.lock().await?.read_tables().await?;
-        reverse::program(&found, C::DATABASE, context, tables)
+        reverse::program(&found, C::DATABASE, context, schemas, tables)
     }
 
     /// Runs SQL written by hand and returns the number of rows it changed, like
@@ -675,9 +685,9 @@ async fn applied<C: AsyncDriver>(connection: &mut C) -> Result<Vec<String>, Quer
 }
 
 impl<C: AsyncDriver> AsyncDatabase for SharedConnection<C> {
-    async fn delete_async(&self) -> Result<bool, QueryError> {
+    async fn delete_async(&self, schemas: &[String]) -> Result<bool, QueryError> {
         let mut connection = self.lock().await?;
-        C::change_schema(self, &mut connection, &SchemaChange::DropAll).await
+        C::change_schema(self, &mut connection, &SchemaChange::DropAll(schemas)).await
     }
 }
 
@@ -685,9 +695,9 @@ impl<DB: sqlx::Database> AsyncDatabase for Pool<DB>
 where
     DB::Connection: AsyncDriver + Connection<Database = DB> + Lent<Lease = PoolConnection<DB>>,
 {
-    async fn delete_async(&self) -> Result<bool, QueryError> {
+    async fn delete_async(&self, schemas: &[String]) -> Result<bool, QueryError> {
         // The transaction needs one connection, which is closed when this is cancelled.
-        SharedConnection::acquire(self).await?.delete_async().await
+        SharedConnection::acquire(self).await?.delete_async(schemas).await
     }
 }
 
@@ -821,6 +831,7 @@ impl<C: AsyncDriver> AsyncExecutor for &SharedConnection<C> {
     }
 
     async fn create_tables(self, tables: Vec<TableSchema>) -> Result<bool, QueryError> {
+        check_schemas(&tables, C::DATABASE)?;
         let mut connection = self.lock().await?;
         for table in &tables {
             // With every table there, it writes nothing, so that it does not wait for a writer.

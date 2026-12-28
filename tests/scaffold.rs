@@ -122,7 +122,7 @@ mod postgres {
         let conn = SharedConnection::connect_postgres(&format!("{url}?options[search_path]=linqrs_scaffold")).await.unwrap();
         conn.execute_sql_async(RawSql::trusted("DROP SCHEMA IF EXISTS linqrs_scaffold CASCADE; CREATE SCHEMA linqrs_scaffold")).await.unwrap();
         conn.execute_sql_async(RawSql::trusted(TABLES)).await.unwrap();
-        let program = conn.scaffold_async("ShopDb", &[]).await.unwrap();
+        let program = conn.scaffold_schemas_async("ShopDb", &["linqrs_scaffold"], &[]).await.unwrap();
         compare("postgres", &program);
         // An entity has no `gin` index, no default for a date that is no `Option`, and no `serial`.
         let program: Vec<&str> = program.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
@@ -131,7 +131,7 @@ mod postgres {
             db.ensure_deleted_async().await.unwrap();
             db.ensure_created_async().await.unwrap();
             db.migrate_async(&[Migration::new("1_view", "CREATE VIEW order_counts AS SELECT customer_id, count(*) AS orders FROM orders GROUP BY customer_id")]).await.unwrap();
-            assert_eq!(conn.scaffold_async("ShopDb", &[]).await.unwrap().lines().collect::<Vec<_>>(), program);
+            assert_eq!(conn.scaffold_schemas_async("ShopDb", &["linqrs_scaffold"], &[]).await.unwrap().lines().collect::<Vec<_>>(), program);
         }
     }
 }

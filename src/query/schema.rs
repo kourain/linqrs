@@ -7,6 +7,7 @@
 use super::entity::HISTORY_TABLE;
 use super::layout::Layout;
 use super::macro_support::check_table_name;
+use super::table_name::{bare, split};
 use super::{ColumnDefault, DeleteBehavior, Dialect, EntityValues, ForeignKey, Index, QueryError, SqlQuery, Sqlite, StoreType, Value};
 
 /// A database for whose SQL a [`TableSchema`] is written.
@@ -184,6 +185,9 @@ fn literal(value: &Value) -> String {
 #[derive(Debug, Clone)]
 pub struct TableSchema {
     name: &'static str,
+    /// Creates the schema of the table unless it is there, for one that has a schema.
+    #[cfg_attr(not(any(feature = "db-postgres", feature = "db-mysql", feature = "db-sqlserver")), allow(dead_code))]
+    schema: Option<String>,
     create: String,
     /// What the statement says of each column, and then of the keys: the last ones are the foreign
     /// keys in their order.
@@ -266,7 +270,7 @@ impl TableSchema {
             return Self::on_server::<E>(database);
         }
         let default = |position| E::column_default(position).map(|default| database.default_sql(&default));
-        let primary_key = format!("CONSTRAINT {} PRIMARY KEY", quote(&format!("PK_{}", E::TABLE)));
+        let primary_key = format!("CONSTRAINT {} PRIMARY KEY", quote(&format!("PK_{}", bare(E::TABLE))));
         let columns = E::COLUMNS.iter().enumerate().map(|(position, name)| {
             let (sql_type, nullable) = column_type::<E>(position);
             let mut column = quote(name);
@@ -300,7 +304,8 @@ impl TableSchema {
         let parts: Vec<String> = columns.chain(key).chain(checks).chain(foreign_keys).collect();
         TableSchema {
             name: E::TABLE,
-            create: format!("CREATE TABLE IF NOT EXISTS {} ({})", quote(E::TABLE), parts.join(", ")),
+            schema: None,
+            create: format!("CREATE TABLE IF NOT EXISTS {} ({})", quote(&bare(E::TABLE)), parts.join(", ")),
             parts,
             zeros: E::COLUMN_ZEROS.to_vec(),
             column_count: E::COLUMNS.len(),
@@ -321,7 +326,8 @@ impl TableSchema {
         let zero = |(position, zero): (usize, &Option<&'static str>)| zero.map(|zero| database.zero(E::COLUMN_STORES.get(position).copied().unwrap_or_default().0, zero));
         TableSchema {
             name: E::TABLE,
-            create: format!("CREATE TABLE {}{} ({})", if database == Database::SqlServer { "" } else { "IF NOT EXISTS " }, database.quote(E::TABLE), parts.join(", ")),
+            schema: database.create_schema(E::TABLE),
+            create: format!("CREATE TABLE {}{} ({})", if database == Database::SqlServer { "" } else { "IF NOT EXISTS " }, database.quote_table(E::TABLE), parts.join(", ")),
             zeros: E::COLUMN_ZEROS.iter().enumerate().map(zero).collect(),
             column_count: E::COLUMNS.len(),
             defaults: layout.columns.iter().map(|column| column.default.clone()).collect(),
@@ -449,7 +455,7 @@ pub(crate) fn column_type<E: EntityValues>(position: usize) -> (&'static str, bo
 }
 
 pub(crate) fn foreign_key_name<E: EntityValues>(key: &ForeignKey) -> String {
-    key.name.map_or_else(|| format!("FK_{}_{}_{}", E::TABLE, key.principal.table, joined(E::COLUMNS, key.columns)), str::to_owned)
+    key.name.map_or_else(|| format!("FK_{}_{}_{}", bare(E::TABLE), bare(key.principal.table), joined(E::COLUMNS, key.columns)), str::to_owned)
 }
 
 pub(crate) fn on_delete<E: EntityValues>(key: &ForeignKey) -> DeleteBehavior {
@@ -459,7 +465,7 @@ pub(crate) fn on_delete<E: EntityValues>(key: &ForeignKey) -> DeleteBehavior {
 }
 
 pub(crate) fn index_name<E: EntityValues>(index: &Index) -> String {
-    index.name.map_or_else(|| format!("IX_{}_{}", E::TABLE, joined(E::COLUMNS, index.columns)), str::to_owned)
+    index.name.map_or_else(|| format!("IX_{}_{}", bare(E::TABLE), joined(E::COLUMNS, index.columns)), str::to_owned)
 }
 
 /// The constraint of a foreign key.
@@ -476,7 +482,7 @@ fn foreign_key<E: EntityValues>(key: &ForeignKey) -> String {
         "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){on_delete}",
         quote(&name),
         quoted(E::COLUMNS, key.columns),
-        quote(principal.table),
+        quote(&bare(principal.table)),
         quoted(principal.columns, principal.key)
     )
 }
@@ -506,7 +512,7 @@ fn create_index<E: EntityValues>(index: &Index) -> String {
     let name = index_name::<E>(index);
     let unique = if index.unique { "UNIQUE " } else { "" };
     let filter = index.filter.map_or_else(String::new, |condition| format!(" WHERE {condition}"));
-    format!("CREATE {unique}INDEX {} ON {} ({}){filter}", quote(&name), quote(E::TABLE), columns.join(", "))
+    format!("CREATE {unique}INDEX {} ON {} ({}){filter}", quote(&name), quote(&bare(E::TABLE)), columns.join(", "))
 }
 
 /// The tables of a context whose `Table` fields have the tables `own`: these, and those that their
@@ -816,8 +822,45 @@ pub(crate) fn plain(sql: &str) -> SqlQuery {
 pub(crate) fn find_table(name: &str) -> SqlQuery {
     SqlQuery {
         sql: "SELECT type FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? COLLATE NOCASE".to_owned(),
-        params: vec![Value::Text(name.to_owned())],
+        params: vec![Value::Text(bare(name))],
     }
+}
+
+/// The statements that create `missing` on a server. Two tables may refer to each other, and a constraint needs the
+/// other table.
+#[cfg(any(feature = "db-postgres", feature = "db-mysql", feature = "db-sqlserver"))]
+pub(crate) fn creating(missing: &[TableSchema]) -> Vec<&str> {
+    let mut statements: Vec<&str> = Vec::new();
+    for schema in missing.iter().filter_map(|table| table.schema.as_deref()) {
+        if !statements.contains(&schema) {
+            statements.push(schema);
+        }
+    }
+    statements.extend(missing.iter().flat_map(TableSchema::statements));
+    statements.extend(missing.iter().flat_map(|table| table.constraint_sql()).map(String::as_str));
+    statements
+}
+
+/// The schemas that `tables` name.
+pub(crate) fn schemas_of(tables: &[TableSchema]) -> Vec<String> {
+    let mut schemas: Vec<String> = tables.iter().filter_map(|table| split(table.name).0).collect();
+    schemas.sort_unstable();
+    schemas.dedup();
+    schemas
+}
+
+/// Refuses two tables that only differ in their schema, for a database that has none.
+#[cfg(any(feature = "db-sqlite", feature = "_async"))]
+pub(crate) fn check_schemas(tables: &[TableSchema], database: Database) -> Result<(), QueryError> {
+    if database.has_schemas() {
+        return Ok(());
+    }
+    for (position, table) in tables.iter().enumerate() {
+        if let Some(other) = tables[..position].iter().find(|other| bare(other.name).eq_ignore_ascii_case(&bare(table.name))) {
+            return Err(QueryError::database(format!("`{}` and `{}` are one table there: SQLite and MySQL have no schemas in a database, and the names of tables are written without theirs", other.name, table.name)));
+        }
+    }
+    Ok(())
 }
 
 /// A change of the schema that takes effect as a whole or not at all.
@@ -827,8 +870,8 @@ pub enum SchemaChange<'a> {
     Create(&'a [TableSchema]),
     /// Applies a migration that the history does not have, or takes one back that it has.
     Migrate(Step<'a>),
-    /// Drops every table and view.
-    DropAll,
+    /// Drops every table and view, of the schema that the connection uses and of those named here.
+    DropAll(#[cfg_attr(not(any(feature = "db-postgres", feature = "db-sqlserver")), allow(dead_code))] &'a [String]),
 }
 
 impl SchemaChange<'_> {
@@ -838,7 +881,7 @@ impl SchemaChange<'_> {
         match self {
             SchemaChange::Create(_) => false,
             SchemaChange::Migrate(step) => step.turns_foreign_keys_off(),
-            SchemaChange::DropAll => !nested,
+            SchemaChange::DropAll(_) => !nested,
         }
     }
 }

@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::changes::{Plan, Wishes, Written};
 #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
 use super::model_diff;
-use super::schema::{Step, Token, check_way_back, pieces, place_of};
+use super::schema::{Step, Token, check_schemas, check_way_back, pieces, place_of};
 use super::{Database, Migration, QueryError, TableSchema, server_diff};
 
 #[cfg(not(any(feature = "db-sqlite", feature = "db-sqlite-async")))]
@@ -44,7 +44,8 @@ impl NewMigration {
         NewMigration { name: name.into(), wishes: Wishes::default() }
     }
 
-    /// Renames a table, or a column that is given as `table.column`, with what is in it. Without it,
+    /// Renames a table, or a column that is given as `table.column`, with what is in it. A table in a schema is given with
+    /// that, `sales.orders`, and moves to another schema when `to` has another one. Without it,
     /// `add_migration` cannot know whether a name that is gone and one that is new are the same.
     /// Entity Framework guesses that they are, when their types are.
     ///
@@ -119,6 +120,7 @@ pub(super) fn check(plan: &Plan, for_command: bool) -> Result<(), QueryError> {
 impl Model {
     /// What `migrations` lack to make the tables of the model, in words.
     pub(super) fn pending(&self, migrations: &[Migration]) -> Result<Vec<String>, QueryError> {
+        check_schemas(&self.tables, self.database)?;
         match self.database {
             #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
             Database::Sqlite => model_diff::pending(self, migrations),
@@ -130,6 +132,7 @@ impl Model {
 
     /// The changes since `migrations`, and the script for them.
     fn changes(&self, migrations: &[Migration], wishes: &Wishes, for_command: bool) -> Result<Written, QueryError> {
+        check_schemas(&self.tables, self.database)?;
         match self.database {
             #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
             Database::Sqlite => model_diff::changes(self, migrations, wishes, for_command),

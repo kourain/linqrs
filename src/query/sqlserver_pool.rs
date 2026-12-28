@@ -177,8 +177,8 @@ mod shared {
     }
 
     impl AsyncDatabase for SqlServerPool {
-        async fn delete_async(&self) -> Result<bool, QueryError> {
-            SharedConnection::acquire_sqlserver(self).await?.delete_async().await
+        async fn delete_async(&self, schemas: &[String]) -> Result<bool, QueryError> {
+            SharedConnection::acquire_sqlserver(self).await?.delete_async(schemas).await
         }
     }
 

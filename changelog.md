@@ -84,6 +84,9 @@
 - `Dialect` gains what SQL Server needs, each with a default that changes nothing for others: `has_booleans`, `has_strict_subqueries`, `compares_tuples`, `binds_null`, `returns_before_rows`, `with_chosen_key`, `top`, `length`, `position`, `contains`, `like_pattern`, `remainder` and `typed_value`.
 - On MySQL, a text with a binary collation such as `utf8mb4_bin` is read as a text and not as bytes. The catalog of a server on Linux has such names, so that `ensure_deleted` and `scaffold` failed there.
 - `tag_with` and `tag_with_call_site` put a comment before the SQL of a query, like `TagWith` and `TagWithCallSite`, also for `include`, `execute_update` and `execute_delete`. `QueryModel` gains `tags`.
+- Tables of several schemas in one context, on PostgreSQL and SQL Server: `#[entity(table = "orders", schema = "sales")]`, like `ToTable("orders", "sales")`, also for a view and in `many_to_many(schema = "...")`. `ensure_created` and migrations create the schemas, and a rename moves a table from one to another. `Entity::TABLE` is `sales.orders` then. In an `Entity` written by hand, a dot that belongs to the name of a table has to be doubled. `Dialect` gains `has_schemas` and `quote_table`.
+- `scaffold` reads the tables of all schemas, as Entity Framework does, and not only of the one that the connection uses. `scaffold_schemas`, `scaffold_schemas_async` and `cargo linqrs dbcontext scaffold --schema` choose some.
+- `ensure_deleted` also drops the tables and views in the schemas that the entities of the context name. On SQL Server, a foreign key of another schema does not keep a table there any more.
 
 ## 0.1.0
 

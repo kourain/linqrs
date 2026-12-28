@@ -8,6 +8,7 @@
 use super::changes::{Plan, Problem, Wishes, Written, is_constant, split};
 use super::layout::{Check, Column, Indexed, Layout, Reference};
 use super::schema::Database;
+use super::table_name::{bare, beside, split as split_schema};
 use super::scaffold::{Model, check, leak, refused};
 use super::{Migration, QueryError, TableSchema};
 
@@ -431,17 +432,23 @@ fn zero_of(database: Database, sql_type: &str) -> &'static str {
 
 /// What takes `old` to the tables of `targets`, without those that are `excluded`.
 fn plan(old: &[Layout], targets: &[Target], excluded: &[&str], wishes: &Wishes, database: Database) -> Plan {
-    let is_excluded = |name: &str| excluded.iter().any(|other| same(other, name));
+    let is_excluded = |name: &str| excluded.iter().any(|other| same(&database.table(other), name));
     let (model, zeros): (Vec<Layout>, Vec<&Vec<Option<String>>>) = targets.iter().filter(|(table, _)| !is_excluded(&table.name)).map(|(table, zeros)| (table.clone(), zeros)).unzip();
     // One that is not managed any more stays as it is.
     let old: Vec<Layout> = old.iter().filter(|table| !is_excluded(&table.name)).cloned().collect();
     let mut comparison = Comparison { database, old: &old, model: &model, wishes, used: vec![false; wishes.defaults.len()], plan: Plan::default(), script: Script::default(), suspended: Vec::new() };
+    let is_new = |sql: &String| !old.iter().any(|table| database.create_schema(&table.name).as_ref() == Some(sql));
+    for sql in model.iter().filter_map(|table| database.create_schema(&table.name)).filter(is_new) {
+        if !comparison.script.create.contains(&sql) {
+            comparison.script.create.push(sql);
+        }
+    }
     for (table, zeros) in model.iter().zip(&zeros) {
         match find(&old, &table.name) {
             Some(before) => comparison.compare(before, table, zeros),
             None => {
                 comparison.plan.changes.push(format!("create table `{}`", table.name));
-                comparison.script.create.push(format!("CREATE TABLE {} (\n    {}\n)", database.quote(&table.name), table.parts(database).join(",\n    ")));
+                comparison.script.create.push(format!("CREATE TABLE {} (\n    {}\n)", database.quote_table(&table.name), table.parts(database).join(",\n    ")));
                 comparison.script.add.extend(table.indexes.iter().map(|index| database.create_index(&table.name, index)));
                 comparison.script.add_foreign_keys.extend(table.foreign_keys.iter().map(|key| database.add_foreign_key(&table.name, key)));
             }
@@ -532,7 +539,7 @@ impl<'a> Comparison<'a> {
             // Two tables that go may refer to each other.
             let others = table.foreign_keys.iter().filter(|key| !same(&key.table, &table.name));
             self.script.drop_foreign_keys.extend(others.map(|key| database.drop_foreign_key(&table.name, &key.name)));
-            self.script.drop_tables.push(format!("DROP TABLE {}", database.quote(&table.name)));
+            self.script.drop_tables.push(format!("DROP TABLE {}", database.quote_table(&table.name)));
         }
     }
 
@@ -555,7 +562,7 @@ impl<'a> Comparison<'a> {
 
     fn compare(&mut self, old: &'a Layout, model: &'a Layout, zeros: &[Option<String>]) {
         let (database, name) = (self.database, &model.name);
-        let table = database.quote(name);
+        let table = database.quote_table(name);
         let is_foreign = |column: &Column| model.foreign_keys.iter().any(|key| contains(&key.columns, &column.name));
         let find_in = |columns: &'a [Column], name: &str| columns.iter().find(|column| same(&column.name, name));
         let added: Vec<String> = model.columns.iter().filter(|column| find_in(&old.columns, &column.name).is_none()).map(|column| column.name.clone()).collect();
@@ -780,7 +787,7 @@ impl<'a> Comparison<'a> {
             self.suspended.extend(gone.flat_map(|index| &index.columns).map(|(column, _)| (name.clone(), column.clone())));
         }
 
-        self.compare_items(old, model, |table| &table.checks[..], |table, check| format!("ALTER TABLE {} ADD {}", database.quote(table), database.check(check)), Database::drop_check);
+        self.compare_items(old, model, |table| &table.checks[..], |table, check| format!("ALTER TABLE {} ADD {}", database.quote_table(table), database.check(check)), Database::drop_check);
         self.compare_items(old, model, |table| &table.indexes[..], |table, index| database.create_index(table, index), Database::drop_index);
         self.compare_items(old, model, |table| &table.foreign_keys[..], |table, key| database.add_foreign_key(table, key), Database::drop_foreign_key);
     }
@@ -897,15 +904,34 @@ fn widens(from: &str, to: &str) -> bool {
 
 impl Database {
     fn rename_table(self, from: &str, to: &str) -> Vec<String> {
-        let key = |table: &str| self.quote(&format!("PK_{table}"));
-        let table = format!("ALTER TABLE {} RENAME TO {}", self.quote(from), self.quote(to));
-        if self == Database::MySql {
-            return vec![table];
+        let ((schema, old), (new_schema, new)) = (split_schema(from), split_schema(to));
+        let (key, new_key) = (format!("PK_{old}"), format!("PK_{new}"));
+        // It first gets its name where it is, and then moves with all that belongs to it.
+        let renamed = beside(from, &new);
+        let mut statements = Vec::new();
+        if old != new && self == Database::SqlServer {
+            statements.extend([self.rename_object(&self.quote_table(from), &new, ""), self.rename_object(&self.quote_table(&beside(from, &key)), &new_key, "")]);
+        } else if old != new {
+            statements.push(format!("ALTER TABLE {} RENAME TO {}", self.quote_table(from), self.quote(&new)));
+            statements.extend((self != Database::MySql).then(|| format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", self.quote_table(&renamed), self.quote(&key), self.quote(&new_key))));
         }
-        if self == Database::SqlServer {
-            return vec![self.rename_object(&self.quote(from), to, ""), self.rename_object(&key(from), &format!("PK_{to}"), "")];
+        if schema != new_schema {
+            statements.extend(self.create_schema(to));
+            statements.push(self.move_table(&renamed, new_schema.as_deref()));
         }
-        vec![table, format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", self.quote(to), key(from), key(to))]
+        statements
+    }
+
+    /// Gives a table another schema: `schema`, or the one that the connection uses.
+    fn move_table(self, table: &str, schema: Option<&str>) -> String {
+        let text = |text: &str| text.replace('\'', "''");
+        let table = self.quote_table(table);
+        match (self, schema) {
+            (Database::SqlServer, Some(schema)) => format!("ALTER SCHEMA {} TRANSFER {table}", self.quote(schema)),
+            (Database::SqlServer, None) => format!("DECLARE @move nvarchar(max) = N'ALTER SCHEMA ' + QUOTENAME(SCHEMA_NAME()) + N' TRANSFER {}'; EXEC(@move)", text(&table)),
+            (_, Some(schema)) => format!("ALTER TABLE {table} SET SCHEMA {}", self.quote(schema)),
+            (_, None) => format!("DO '{}'", text(&format!("BEGIN EXECUTE '{}' || quote_ident(current_schema()); END", text(&format!("ALTER TABLE {table} SET SCHEMA "))))),
+        }
     }
 
     /// Gives a column, an index or another thing of SQL Server the name `to`, which is not quoted there.
@@ -916,15 +942,15 @@ impl Database {
 
     fn rename_column(self, table: &str, from: &str, to: &str) -> String {
         if self == Database::SqlServer {
-            return self.rename_object(&format!("{}.{}", self.quote(table), self.quote(from)), to, "COLUMN");
+            return self.rename_object(&format!("{}.{}", self.quote_table(table), self.quote(from)), to, "COLUMN");
         }
-        format!("ALTER TABLE {} RENAME COLUMN {} TO {}", self.quote(table), self.quote(from), self.quote(to))
+        format!("ALTER TABLE {} RENAME COLUMN {} TO {}", self.quote_table(table), self.quote(from), self.quote(to))
     }
 
     /// Drops the default of a column of SQL Server, whose name the server may have chosen.
     fn drop_default(self, table: &str, column: &str) -> String {
         let text = |text: &str| text.replace('\'', "''");
-        let table = self.quote(table);
+        let table = self.quote_table(table);
         format!(
             "DECLARE @drop nvarchar(max) = (SELECT N'ALTER TABLE {} DROP CONSTRAINT ' + QUOTENAME(name) FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID(N'{0}') AND COL_NAME(parent_object_id, parent_column_id) = N'{}'); IF @drop IS NOT NULL EXEC(@drop)",
             text(&table),
@@ -934,16 +960,16 @@ impl Database {
 
     /// Makes a table of SQL Server anew with the columns of `model` that are not computed, and its rows.
     fn remake(self, model: &Layout) -> Vec<String> {
-        let new = format!("linqrs_new_{}", model.name);
+        let new = beside(&model.name, &format!("linqrs_new_{}", bare(&model.name)));
         let columns: Vec<&Column> = model.columns.iter().filter(|column| column.computed.is_none()).collect();
         let names = columns.iter().map(|column| self.quote(&column.name)).collect::<Vec<_>>().join(", ");
         let definitions = columns.iter().map(|column| self.column(column)).collect::<Vec<_>>().join(",\n    ");
-        let (table, new_table) = (self.quote(&model.name), self.quote(&new));
+        let (table, new_table) = (self.quote_table(&model.name), self.quote_table(&new));
         vec![
             format!("CREATE TABLE {new_table} (\n    {definitions}\n)"),
             format!("SET IDENTITY_INSERT {new_table} ON; INSERT INTO {new_table} ({names}) SELECT {names} FROM {table}; SET IDENTITY_INSERT {new_table} OFF"),
             format!("DROP TABLE {table}"),
-            self.rename_object(&new_table, &model.name, ""),
+            self.rename_object(&new_table, &bare(&model.name), ""),
         ]
     }
 
@@ -951,35 +977,38 @@ impl Database {
     fn rename(self, kind: &str, table: &str, from: &str, to: &str) -> Option<String> {
         if self == Database::SqlServer {
             let is_index = kind == Indexed::KIND;
-            let from = if is_index { format!("{}.{}", self.quote(table), self.quote(from)) } else { self.quote(from) };
+            let from = if is_index { format!("{}.{}", self.quote_table(table), self.quote(from)) } else { self.quote_table(&beside(table, from)) };
             return Some(self.rename_object(&from, to, if is_index { "INDEX" } else { "" }));
+        }
+        if (self, kind) == (Database::Postgres, Indexed::KIND) {
+            return Some(format!("ALTER INDEX {} RENAME TO {}", self.quote_table(&beside(table, from)), self.quote(to)));
         }
         let (from, to) = (self.quote(from), self.quote(to));
         if self == Database::MySql {
-            return (kind == Indexed::KIND).then(|| format!("ALTER TABLE {} RENAME INDEX {from} TO {to}", self.quote(table)));
+            return (kind == Indexed::KIND).then(|| format!("ALTER TABLE {} RENAME INDEX {from} TO {to}", self.quote_table(table)));
         }
-        Some(if kind == Indexed::KIND { format!("ALTER INDEX {from} RENAME TO {to}") } else { format!("ALTER TABLE {} RENAME CONSTRAINT {from} TO {to}", self.quote(table)) })
+        Some(format!("ALTER TABLE {} RENAME CONSTRAINT {from} TO {to}", self.quote_table(table)))
     }
 
     fn drop_foreign_key(self, table: &str, name: &str) -> String {
         let kind = if self == Database::MySql { "FOREIGN KEY" } else { "CONSTRAINT" };
-        format!("ALTER TABLE {} DROP {kind} {}", self.quote(table), self.quote(name))
+        format!("ALTER TABLE {} DROP {kind} {}", self.quote_table(table), self.quote(name))
     }
 
     fn drop_check(self, table: &str, name: &str) -> String {
         let kind = if self == Database::MySql { "CHECK" } else { "CONSTRAINT" };
-        format!("ALTER TABLE {} DROP {kind} {}", self.quote(table), self.quote(name))
+        format!("ALTER TABLE {} DROP {kind} {}", self.quote_table(table), self.quote(name))
     }
 
     fn drop_index(self, table: &str, name: &str) -> String {
-        if matches!(self, Database::MySql | Database::SqlServer) { format!("DROP INDEX {} ON {}", self.quote(name), self.quote(table)) } else { format!("DROP INDEX {}", self.quote(name)) }
+        if matches!(self, Database::MySql | Database::SqlServer) { format!("DROP INDEX {} ON {}", self.quote(name), self.quote_table(table)) } else { format!("DROP INDEX {}", self.quote_table(&beside(table, name))) }
     }
 
     fn drop_key(self, table: &str) -> String {
         if self == Database::MySql {
-            return format!("ALTER TABLE {} DROP PRIMARY KEY", self.quote(table));
+            return format!("ALTER TABLE {} DROP PRIMARY KEY", self.quote_table(table));
         }
-        format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote(table), self.quote(&format!("PK_{table}")))
+        format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote_table(table), self.quote(&format!("PK_{}", bare(table))))
     }
 
     /// Makes a computed column a common one with the values that it has.
@@ -989,7 +1018,7 @@ impl Database {
             return self.replace_column(table, column);
         }
         if self == Database::MySql {
-            let (table, new) = (self.quote(table), Column { name: format!("linqrs_new_{}", column.name), ..column.clone() });
+            let (table, new) = (self.quote_table(table), Column { name: format!("linqrs_new_{}", column.name), ..column.clone() });
             if is_stored {
                 return vec![format!("ALTER TABLE {table} MODIFY COLUMN {}", self.column(column))];
             }
@@ -1003,13 +1032,13 @@ impl Database {
                 format!("ALTER TABLE {table} CHANGE COLUMN {new_name} {}", self.column(column)),
             ];
         }
-        let drop = format!("ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION", self.quote(table), self.quote(&column.name));
+        let drop = format!("ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION", self.quote_table(table), self.quote(&column.name));
         [drop].into_iter().chain(self.alter_column(table, &before, column)).collect()
     }
 
     /// Puts a column of SQL Server in the place of the one of the same name, with the values of that.
     fn replace_column(self, table: &str, column: &Column) -> Vec<String> {
-        let (table_name, name, new) = (self.quote(table), self.quote(&column.name), format!("linqrs_new_{}", column.name));
+        let (table_name, name, new) = (self.quote_table(table), self.quote(&column.name), format!("linqrs_new_{}", column.name));
         let copied = Column { name: new.clone(), is_required: false, is_generated: false, default: None, ..column.clone() };
         let mut statements = vec![
             format!("ALTER TABLE {table_name} ADD {}", self.column(&copied)),
@@ -1025,7 +1054,7 @@ impl Database {
 
     /// The statements that change `old` into `new`, which has the same name.
     fn alter_column(self, table: &str, old: &Column, new: &Column) -> Vec<String> {
-        let (table_name, name) = (self.quote(table), self.quote(&new.name));
+        let (table_name, name) = (self.quote_table(table), self.quote(&new.name));
         if self == Database::SqlServer {
             if old.is_generated && !new.is_generated {
                 return self.replace_column(table, new);

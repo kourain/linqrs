@@ -157,7 +157,8 @@ mod shared {
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::async_connection::{AsyncDriver, Cleanup, DriverCell, Group};
     use crate::query::row::read_rows;
-    use crate::query::schema::{SchemaChange, Step, plain};
+    use crate::query::schema::{SchemaChange, Step, creating, plain};
+    use crate::query::table_name::bare;
     use crate::query::shared::{COMMAND_TIMEOUT, Scope, Sealed};
     use crate::query::{BlockingConnection, Database, MySql, QueryError, SharedConnection, SharedDriver, SqlQuery, TableSchema, Value};
 
@@ -288,7 +289,7 @@ mod shared {
         fn find_table(name: &str) -> SqlQuery {
             SqlQuery {
                 sql: "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?".to_owned(),
-                params: vec![Value::Text(name.to_owned())],
+                params: vec![Value::Text(bare(name))],
             }
         }
     }
@@ -297,7 +298,7 @@ mod shared {
         match change {
             SchemaChange::Create(tables) => create_missing(connection, tables).await,
             SchemaChange::Migrate(step) => run_migration(connection, *step).await,
-            SchemaChange::DropAll => drop_all(connection).await,
+            SchemaChange::DropAll(_) => drop_all(connection).await,
         }
     }
 
@@ -308,8 +309,7 @@ mod shared {
                 missing.push(table.for_database(Database::MySql));
             }
         }
-        // Two tables may refer to each other, and a constraint needs the other table.
-        for sql in missing.iter().flat_map(|table| table.statements()).chain(missing.iter().flat_map(|table| table.constraint_sql()).map(String::as_str)) {
+        for sql in creating(&missing) {
             connection.run(sql.to_owned().into()).await?;
         }
         Ok(!missing.is_empty())

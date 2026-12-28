@@ -397,10 +397,11 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list`, `script` and `has-pending-model-changes`. |
 | `dotnet ef database update` | `cargo linqrs database update` | Also `database update add_stars` and `database update 0`, forward or back. The way back is a file `....down.sql` beside the migration. |
 | `Migrator.Migrate("AddStars")` | `db.migrate_to(MIGRATIONS, "add_stars")`, `migrate_to_async` | On the context. |
-| `dotnet ef dbcontext scaffold "..." Npgsql...` | `cargo linqrs dbcontext scaffold postgres://...` | It writes one file, with attributes on the structs. The URL tells the database. |
+| `dotnet ef dbcontext scaffold "..." Npgsql...` | `cargo linqrs dbcontext scaffold postgres://...` | It writes one file, with attributes on the structs. The URL tells the database. `--schema` and `--table` choose tables, as there. |
 | `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For the databases on a server, comments in the migrations are the snapshot. |
 | A renamed property | `--rename blogs.title=name` | Entity Framework guesses that it is a rename. Here you say so, since a wrong guess puts the values into another column. |
 | A migration that loses data has a warning | It needs `--allow-data-loss` | So that no table is dropped by accident. |
+| `ToTable("orders", "sales")`, `EnsureSchema("sales")` | `#[entity(table = "orders", schema = "sales")]` | For PostgreSQL and SQL Server. SQLite leaves it out in both. MySQL leaves it out here, while Pomelo refuses it unless told otherwise. `--rename orders=sales.orders` moves a table, like `RenameTable(..., newSchema: "sales")`. |
 | `HasNoKey().ToView("writer_pages")` | `#[entity(view = "writer_pages")]` | The view itself is SQL in a migration, as in Entity Framework. |
 | `ExcludeFromMigrations()` | `#[db_context(exclude_from_migrations("audit"))]` | On the context. |
 | `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. |

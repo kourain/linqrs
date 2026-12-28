@@ -175,7 +175,8 @@ mod shared {
     use super::{execute_on, fetch_on, stream_on};
     use crate::query::async_connection::{AsyncDriver, Cleanup, DriverCell, Group, end_scope};
     use crate::query::row::read_rows;
-    use crate::query::schema::{SchemaChange, Step, plain, quote};
+    use crate::query::schema::{SchemaChange, Step, creating, plain};
+    use crate::query::table_name::split;
     use crate::query::shared::{COMMAND_TIMEOUT, Scope, Sealed};
     use crate::query::{BlockingConnection, Database, Postgres, QueryError, SharedConnection, SharedDriver, SqlQuery, TableSchema, Value};
 
@@ -191,8 +192,8 @@ mod shared {
 
     /// The tables, views and materialized views of the schema that the connection uses, without those of an
     /// extension.
-    const RELATIONS: &str = "SELECT CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END, c.relname::text \
-         FROM pg_catalog.pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition \
+    const RELATIONS: &str = "SELECT CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END, format('%I.%I', n.nspname, c.relname) \
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname IN (current_schema()) AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition \
          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') ORDER BY c.relkind DESC, c.oid DESC";
 
     impl Sealed for PgConnection {}
@@ -282,9 +283,11 @@ mod shared {
         }
 
         fn find_table(name: &str) -> SqlQuery {
+            let (schema, table) = split(name);
+            let which = if schema.is_some() { "$2" } else { "current_schema()" };
             SqlQuery {
-                sql: "SELECT 1 FROM pg_catalog.pg_class WHERE relname = $1 AND relnamespace = current_schema()::regnamespace AND relkind IN ('r', 'p', 'v', 'm', 'f')".to_owned(),
-                params: vec![Value::Text(name.to_owned())],
+                sql: format!("SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = $1 AND n.nspname = {which} AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"),
+                params: [table].into_iter().chain(schema).map(Value::Text).collect(),
             }
         }
     }
@@ -295,7 +298,7 @@ mod shared {
         match change {
             SchemaChange::Create(tables) => create_missing(connection, tables).await,
             SchemaChange::Migrate(step) => run_migration(connection, *step).await,
-            SchemaChange::DropAll => drop_all(connection).await,
+            SchemaChange::DropAll(schemas) => drop_all(connection, schemas).await,
         }
     }
 
@@ -306,8 +309,7 @@ mod shared {
                 missing.push(table.for_database(Database::Postgres));
             }
         }
-        // Two tables may refer to each other, and a constraint needs the other table.
-        for sql in missing.iter().flat_map(|table| table.statements()).chain(missing.iter().flat_map(|table| table.constraint_sql()).map(String::as_str)) {
+        for sql in creating(&missing) {
             connection.run(sql.to_owned().into()).await?;
         }
         Ok(!missing.is_empty())
@@ -323,11 +325,13 @@ mod shared {
         Ok(true)
     }
 
-    async fn drop_all(connection: &mut PgConnection) -> Result<bool, QueryError> {
-        let relations: Vec<(String, String)> = read_rows(connection.fetch_rows(plain(RELATIONS)).await?)?;
+    async fn drop_all(connection: &mut PgConnection, schemas: &[String]) -> Result<bool, QueryError> {
+        let schemas: String = schemas.iter().map(|schema| format!(", '{}'", schema.replace('\'', "''"))).collect();
+        let relations = plain(&RELATIONS.replace("current_schema()", &format!("current_schema(){schemas}")));
+        let relations: Vec<(String, String)> = read_rows(connection.fetch_rows(relations).await?)?;
         for (kind, name) in &relations {
             // One that depended on another one is gone with it.
-            connection.run(format!("DROP {kind} IF EXISTS {} CASCADE", quote(name)).into()).await?;
+            connection.run(format!("DROP {kind} IF EXISTS {name} CASCADE").into()).await?;
         }
         Ok(!relations.is_empty())
     }
