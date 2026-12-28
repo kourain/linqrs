@@ -282,9 +282,6 @@ mod shared {
             Self::find_table(super::super::entity::HISTORY_TABLE)
         }
 
-        fn read_history() -> SqlQuery {
-            plain("SELECT `id` FROM `__linqrs_migrations` ORDER BY `position`")
-        }
 
         fn find_table(name: &str) -> SqlQuery {
             SqlQuery {
@@ -298,6 +295,7 @@ mod shared {
         match change {
             SchemaChange::Create(tables) => create_missing(connection, tables).await,
             SchemaChange::Migrate(step) => run_migration(connection, *step).await,
+            SchemaChange::Checksums(migrations) => crate::query::async_connection::record_checksums(connection, migrations).await,
             SchemaChange::DropAll(_) => drop_all(connection).await,
         }
     }

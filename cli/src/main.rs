@@ -18,11 +18,12 @@ Usage:
   cargo linqrs migrations list
   cargo linqrs migrations has-pending-model-changes
   cargo linqrs migrations script [<FROM> [<TO>]]
-  cargo linqrs database update [<TARGET>]
+  cargo linqrs database update [<TARGET>] [--accept-changes]
   cargo linqrs dbcontext scaffold <URL> [--context <NAME>] [--schema <NAME>]... [--table <NAME>]... [--output <FILE>]
 
 `script` prints the SQL that leads from the migration FROM to TO, or of all. `update` goes forward or back to TARGET.
-`0` is before the first migration.
+`0` is before the first migration. `update` can run again: it applies each migration once, by its name. It refuses one whose
+SQL was changed after it was applied, unless --accept-changes records that the database is right.
 
 `scaffold` writes the entities for the tables of a database, whose URL is `postgres://...`, `mysql://...`, `Server=...;Database=...` or the path of an
 SQLite file, and prints them without --output. --schema takes all tables of a schema, --table one: --table sales.orders
@@ -163,7 +164,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
                 }
                 found.command.extend([option, value]);
             }
-            "--allow-data-loss" | "--force" => found.command.push(option),
+            "--allow-data-loss" | "--force" | "--accept-changes" => found.command.push(option),
             "--context" => found.context = Some(value()?),
             "-p" | "--package" | "--bin" | "--example" | "-F" | "--features" | "--manifest-path" | "--profile" | "--target-dir" => {
                 let value = value()?;
@@ -184,7 +185,8 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
         ["migrations", "add", _] => &["--rename", "--default", "--allow-data-loss"],
         ["migrations", "add"] => return Err("a migration needs a name, as in `cargo linqrs migrations add add_stars`".to_owned()),
         ["migrations", "remove"] => &["--force"],
-        ["migrations", "list" | "has-pending-model-changes"] | ["migrations", "script"] | ["migrations", "script", _] | ["migrations", "script", _, _] | ["database", "update"] | ["database", "update", _] => &[],
+        ["migrations", "list" | "has-pending-model-changes"] | ["migrations", "script"] | ["migrations", "script", _] | ["migrations", "script", _, _] => &[],
+        ["database", "update"] | ["database", "update", _] => &["--accept-changes"],
         other => return Err(format!("unknown command `{}`: see `cargo linqrs --help`", other.join(" "))),
     };
     match options.iter().find(|option| !allowed.contains(option)) {
@@ -328,6 +330,8 @@ mod tests {
         assert_eq!(options.cargo, ["--release", "-p", "shop"]);
         assert_eq!(options.context.as_deref(), Some("AppDb"));
         assert_eq!(run("database update").unwrap().command, ["database", "update"]);
+        assert_eq!(run("database update --accept-changes add_stars").unwrap().command, ["database", "update", "add_stars", "--accept-changes"]);
+        assert!(run("migrations list --accept-changes").is_err());
         assert_eq!(run("migrations script 0 add_stars --release").unwrap().command, ["migrations", "script", "0", "add_stars"]);
     }
 

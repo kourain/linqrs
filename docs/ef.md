@@ -404,7 +404,7 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `ToTable("orders", "sales")`, `EnsureSchema("sales")` | `#[entity(table = "orders", schema = "sales")]` | For PostgreSQL and SQL Server. SQLite leaves it out in both. MySQL leaves it out here, while Pomelo refuses it unless told otherwise. `--rename orders=sales.orders` moves a table, like `RenameTable(..., newSchema: "sales")`. |
 | `HasNoKey().ToView("writer_pages")` | `#[entity(view = "writer_pages")]` | The view itself is SQL in a migration, as in Entity Framework. |
 | `ExcludeFromMigrations()` | `#[db_context(exclude_from_migrations("audit"))]` | On the context. |
-| `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. |
+| `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. It also has a checksum: a migration that was changed after it was applied is an error here, and Entity Framework does not notice. `database update --accept-changes` accepts it. |
 | `[Index(nameof(Name))]`, `HasIndex(...).IsUnique()` | `#[entity(index)]`, `#[entity(unique)]` | On a field, or on the struct for several fields: `#[entity(index(blog_id, descending(stars)))]`. |
 | `HasOne<Blog>().WithMany().HasForeignKey(p => p.BlogId)` | `#[entity(foreign_key = Blog)]` | On the field. The type is checked when the program is compiled. |
 | `HasForeignKey(c => c.CountryCode).HasPrincipalKey(c => c.Code)`, `HasAlternateKey(c => c.Code)` | `#[entity(foreign_key = Country, principal_key = code)]`, and `#[entity(unique)]` on `code` | The alternate key is a unique index and not a unique constraint, `IX_countries_code` and not `AK_countries_code`. Entity Framework refuses to change its value. Here it can change, and the database refuses that while a row refers to it. |

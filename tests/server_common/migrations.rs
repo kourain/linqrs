@@ -476,6 +476,47 @@ async fn database_update_can_run_again_and_again() {
     assert!(update(&[]).1.contains(UP_TO_DATE));
     assert_eq!(rows().await, ["merged", "once", "right"]);
     assert_eq!(context.applied_migrations_async().await.unwrap().len(), 4);
+
+    // One that was changed after it was applied stops everything, unless only its lines end in another way.
+    let was = std::fs::read_to_string(folder.0.join("30000101000001_row.sql")).unwrap();
+    folder.write("30000101000001_row", &format!("\u{feff}{was}\r\n"));
+    assert!(update(&[]).1.contains(UP_TO_DATE));
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('changed')");
+    folder.write("30000101000003_new", "INSERT INTO authors (name) VALUES ('new')");
+    for target in [&[][..], &["new"], &["row"]] {
+        let (is_ok, text) = update(target);
+        assert!(!is_ok && text.contains("the SQL of `30000101000001_row` was changed after it was applied"), "{text}");
+    }
+    assert_eq!(rows().await, ["merged", "once", "right"]);
+    let (is_ok, text) = update(&["--accept-changes"]);
+    assert!(is_ok && text.contains("Accepted the changes of 30000101000001_row\nApplied 30000101000003_new"), "{text}");
+    assert_eq!(rows().await, ["merged", "once", "right", "new"]);
+    assert!(update(&["--accept-changes"]).1.contains(UP_TO_DATE));
+
+    // It can also be taken back and applied anew.
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('anew')");
+    folder.write("30000101000001_row.down", "DELETE FROM authors WHERE name = 'once'");
+    folder.write("30000101000003_new.down", "DELETE FROM authors WHERE name = 'new'");
+    assert!(update(&["merged"]).0 && update(&[]).0);
+    assert_eq!(rows().await, ["merged", "anew", "right", "new"]);
+
+    // A history from before there were checksums gets them, also from several programs at once, and is safe from then on.
+    context.execute_sql_async(RawSql::trusted("ALTER TABLE __linqrs_migrations DROP COLUMN checksum")).await.unwrap();
+    assert_eq!(context.applied_migrations_async().await.unwrap().len(), 5);
+    let running: Vec<_> = (0..4).map(|_| command(&folder, &["database", "update"])).collect();
+    let answers: Vec<_> = running.into_iter().map(answer).collect();
+    assert!(answers.iter().all(|(is_ok, text)| *is_ok && text.contains(UP_TO_DATE)), "{answers:#?}");
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('changed again')");
+    assert!(!update(&[]).0);
+
+    // The script records them too.
+    folder.write("30000101000004_scripted", "INSERT INTO authors (name) VALUES ('scripted')");
+    context.accept_changed_migrations_async(&folder.migrations()).await.unwrap();
+    let script = first::Db::migrations_script(&folder.migrations(), Some("new"), None).unwrap();
+    context.execute_sql_async(RawSql::trusted(script)).await.unwrap();
+    assert!(update(&[]).1.contains(UP_TO_DATE));
+    folder.write("30000101000004_scripted", "INSERT INTO authors (name) VALUES ('other')");
+    assert!(!update(&[]).0);
 }
 
 /// The script of the migrations does what they do.

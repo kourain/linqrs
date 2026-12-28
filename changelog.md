@@ -88,6 +88,7 @@
 - `scaffold` reads the tables of all schemas, as Entity Framework does, and not only of the one that the connection uses. `scaffold_schemas`, `scaffold_schemas_async` and `cargo linqrs dbcontext scaffold --schema` choose some.
 - `ensure_deleted` also drops the tables and views in the schemas that the entities of the context name. On SQL Server, a foreign key of another schema does not keep a table there any more.
 - On PostgreSQL, MySQL and SQL Server, a generated migration renames a column that a check, a computed column or the filter of an index reads, and takes it back: they go before the rename and come back after it. An index with another name whose column also changes its type is created anew on SQL Server, and an index or check on a computed column whose SQL changes stays there on PostgreSQL and MySQL.
+- The history of the migrations has a checksum of the SQL of each one, so that `migrate` and `cargo linqrs database update` refuse a migration that was changed after it was applied, with `QueryError::MigrationsChanged`. `accept_changed_migrations`, `accept_changed_migrations_async` and `database update --accept-changes` record that the database is right. A history from before gets the column on the next `migrate`.
 
 ## 0.1.0
 

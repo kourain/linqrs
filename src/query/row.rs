@@ -79,6 +79,11 @@ pub enum QueryError {
         /// Why it failed.
         source: Box<QueryError>,
     },
+    /// The SQL of migrations was changed after they were applied, so that `migrate` did nothing.
+    MigrationsChanged {
+        /// The ids of these migrations.
+        ids: Vec<String>,
+    },
     /// `add_migration` wrote no migration, since it has to be told something about the changes of the
     /// model, or could not read or write the folder.
     MigrationNotAdded {
@@ -140,6 +145,11 @@ impl fmt::Display for QueryError {
             }
             QueryError::NothingToUpdate => f.write_str("execute_update sets no column"),
             QueryError::Migration { id, source } => write!(f, "migration `{id}` failed: {source}"),
+            QueryError::MigrationsChanged { ids } => write!(
+                f,
+                "the SQL of `{}` was changed after it was applied to this database, which does not run it again: take the change back and write a new migration, or let `accept_changed_migrations` or `cargo linqrs database update --accept-changes` record that the database is right",
+                ids.join("`, `")
+            ),
             QueryError::MigrationNotAdded { reason } => write!(f, "no migration was added: {reason}"),
             QueryError::Database(error) => write!(f, "database error: {error}"),
         }

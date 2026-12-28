@@ -16,7 +16,7 @@ use super::interceptor::{Interceptors, Running};
 use super::row::read_rows;
 use super::layout::Found;
 use super::reverse;
-use super::schema::{SchemaChange, Step, check_schemas, plain, steps};
+use super::schema::{History, SchemaChange, check_schemas, plain};
 use super::shared::{SavepointStatement, Scope, row_of};
 use super::tracker::{Save, TransactionEnd};
 use super::{
@@ -125,8 +125,6 @@ pub trait AsyncDriver: Lent + SharedDriver<Cell = Mutex<DriverCell<Self>>> {
     /// Finds the history of the migrations: a row, or none before the first one.
     fn find_history() -> SqlQuery;
 
-    /// Reads the ids in the history, in the order in which they were applied.
-    fn read_history() -> SqlQuery;
 
     /// Finds the table or view `name`: a row, or none.
     fn find_table(name: &str) -> SqlQuery;
@@ -675,13 +673,26 @@ async fn fetch_each<C: AsyncDriver>(interceptors: &Interceptors, connection: &mu
     Ok(results)
 }
 
-/// The ids of the applied migrations, in the order they were applied: none before the first
-/// one, which creates the history.
-async fn applied<C: AsyncDriver>(connection: &mut C) -> Result<Vec<String>, QueryError> {
+/// The applied migrations: none before the first one, which creates the history.
+async fn history<C: AsyncDriver>(connection: &mut C) -> Result<History, QueryError> {
     if connection.fetch_rows(C::find_history()).await?.is_empty() {
-        return Ok(Vec::new());
+        return Ok(History::default());
     }
-    read_rows(connection.fetch_rows(C::read_history()).await?)
+    let lacks_checksums = connection.fetch_rows(C::DATABASE.find_checksums()).await?.is_empty();
+    let rows = read_rows(connection.fetch_rows(C::DATABASE.read_history(!lacks_checksums)).await?)?;
+    Ok(History { rows, lacks_checksums })
+}
+
+/// Records the checksums of applied `migrations` in the transaction that is open.
+pub(super) async fn record_checksums<C: AsyncDriver>(connection: &mut C, migrations: &[&Migration]) -> Result<bool, QueryError> {
+    // Another program may have added the column meanwhile.
+    if connection.fetch_rows(C::DATABASE.find_checksums()).await?.is_empty() {
+        connection.run(C::DATABASE.add_checksums().into()).await?;
+    }
+    for migration in migrations {
+        connection.execute_query(C::DATABASE.record_checksum(migration)).await?;
+    }
+    Ok(true)
 }
 
 impl<C: AsyncDriver> AsyncDatabase for SharedConnection<C> {
@@ -710,7 +721,40 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// ```
     pub async fn applied_migrations_async(&self) -> Result<Vec<String>, QueryError> {
         let mut connection = self.lock().await?;
-        applied(&mut *connection).await
+        Ok(history(&mut *connection).await?.ids())
+    }
+
+    /// Records that the database is right although the SQL of applied migrations was changed since, and returns their ids.
+    /// Without it, [`migrate_async`](Self::migrate_async) refuses them with [`QueryError::MigrationsChanged`]. It runs none
+    /// of them.
+    ///
+    /// ```ignore
+    /// let accepted = conn.accept_changed_migrations_async(MIGRATIONS).await?;
+    /// ```
+    pub async fn accept_changed_migrations_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+        let mut connection = self.lock().await?;
+        let (changed, _) = history(&mut *connection).await?.changed(migrations);
+        if !changed.is_empty() {
+            C::change_schema(self, &mut connection, &SchemaChange::Checksums(&changed)).await?;
+        }
+        Ok(changed.iter().map(|migration| migration.id()).collect())
+    }
+
+    /// Runs what leads to `target`, or to the last one of `migrations`.
+    async fn migrate_along(&self, migrations: &[Migration], target: Option<&str>) -> Result<Vec<&'static str>, QueryError> {
+        let mut connection = self.lock().await?;
+        let history = history(&mut *connection).await?;
+        let (steps, unknown) = history.steps(migrations, target)?;
+        if history.lacks_checksums || !unknown.is_empty() {
+            C::change_schema(self, &mut connection, &SchemaChange::Checksums(&unknown)).await?;
+        }
+        let mut ran = Vec::new();
+        for step in steps {
+            if C::change_schema(self, &mut connection, &SchemaChange::Migrate(step)).await.map_err(|source| step.migration.failed(source))? {
+                ran.push(step.migration.id());
+            }
+        }
+        Ok(ran)
     }
 
     /// Applies the migrations that were not applied yet, in their order, and returns their
@@ -726,15 +770,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// let ran = conn.migrate_async(MIGRATIONS).await?;
     /// ```
     pub async fn migrate_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
-        let mut connection = self.lock().await?;
-        let applied = applied(&mut *connection).await?;
-        let mut ran = Vec::new();
-        for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
-            if C::change_schema(self, &mut connection, &SchemaChange::Migrate(Step::apply(migration))).await.map_err(|source| migration.failed(source))? {
-                ran.push(migration.id());
-            }
-        }
-        Ok(ran)
+        self.migrate_along(migrations, None).await
     }
 
     /// Takes the database to the migration named `target`, like `Migrator.MigrateAsync("AddStars")`, and returns the ids of
@@ -746,15 +782,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// conn.migrate_to_async(MIGRATIONS, "20240301_create_users").await?;
     /// ```
     pub async fn migrate_to_async(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
-        let mut connection = self.lock().await?;
-        let applied = applied(&mut *connection).await?;
-        let mut ran = Vec::new();
-        for step in steps(migrations, &applied, target)? {
-            if C::change_schema(self, &mut connection, &SchemaChange::Migrate(step)).await.map_err(|source| step.migration.failed(source))? {
-                ran.push(step.migration.id());
-            }
-        }
-        Ok(ran)
+        self.migrate_along(migrations, Some(target)).await
     }
 }
 
@@ -783,6 +811,10 @@ impl<C: AsyncDriver> AsyncContext for SharedConnection<C> {
 
     async fn migrate_to_async(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
         SharedConnection::migrate_to_async(self, migrations, target).await
+    }
+
+    async fn accept_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+        self.accept_changed_migrations_async(migrations).await
     }
 
     async fn applied_async(&self) -> Result<Vec<String>, QueryError> {

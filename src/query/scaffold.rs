@@ -241,10 +241,16 @@ pub(super) fn script(steps: &[Step<'_>], database: Database) -> String {
     // The tools of SQL Server send what is before each `GO`, and read it at once.
     let go = if database == Database::SqlServer { "GO\n" } else { "" };
     let mut script = format!("{};\n{go}", database.create_history());
+    // SQLite has no statement for a column that may be there. The next `migrate` records the checksums there.
+    let has_checksums = database != Database::Sqlite;
+    if has_checksums {
+        script += &format!("{};\n{go}", database.add_checksums());
+    }
     for step in steps {
         let off = database == Database::Sqlite && step.turns_foreign_keys_off();
         let id = format!("'{}'", step.migration.id().replace('\'', "''"));
-        let record = step.record_sql(database, &id) + ";";
+        let checksum = format!("'{}'", step.migration.checksum());
+        let record = step.record_sql(database, &id, has_checksums.then_some(&checksum)) + ";";
         let sql = step.sql().trim_end();
         // The last statement needs no semicolon in a file of its own, and may have a comment after it.
         let end = if pieces(sql).last().is_none_or(|piece| piece.token == Token::Symbol(';')) { "" } else { "\n;" };
@@ -274,8 +280,8 @@ pub(super) enum Command {
     HasPendingModelChanges,
     /// The SQL of the migrations after the first one, up to the second.
     Script(Option<String>, Option<String>),
-    /// Applies the migrations up to one, or all.
-    Update(Option<String>),
+    /// Applies the migrations up to one, or all, and may first accept changes of those that are applied.
+    Update { target: Option<String>, accepts_changes: bool },
 }
 
 /// What to print, and the exit code.
@@ -318,8 +324,13 @@ impl Command {
             ["migrations", "list"] => Ok(Command::List),
             ["migrations", "has-pending-model-changes"] => Ok(Command::HasPendingModelChanges),
             ["migrations", "script", names @ ..] if names.len() < 3 => Ok(Command::Script(names.first().map(|name| (*name).to_owned()), names.get(1).map(|name| (*name).to_owned()))),
-            ["database", "update"] => Ok(Command::Update(None)),
-            ["database", "update", target] => Ok(Command::Update(Some((*target).to_owned()))),
+            ["database", "update", rest @ ..] => {
+                let (options, targets): (Vec<&str>, Vec<&str>) = rest.iter().partition(|argument| argument.starts_with("--"));
+                match (options.as_slice(), targets.as_slice()) {
+                    ([] | ["--accept-changes"], [] | [_]) => Ok(Command::Update { target: targets.first().map(|target| (*target).to_owned()), accepts_changes: !options.is_empty() }),
+                    _ => Err(format!("this version of linqrs does not know the command database update {}", rest.join(" "))),
+                }
+            }
             other => Err(format!("this version of linqrs does not know the command {}", other.join(" "))),
         }
     }
@@ -385,7 +396,7 @@ impl Command {
                 let migrations = migrations()?;
                 Ok((script(&between(&migrations, from.as_deref(), to.as_deref()).map_err(text)?, model.database).trim_end().to_owned(), 0))
             }
-            Command::Update(_) => Err("the database is updated by the context".to_owned()),
+            Command::Update { .. } => Err("the database is updated by the context".to_owned()),
         }
     }
 }
@@ -405,11 +416,12 @@ pub(super) fn finish(answer: Answer) -> ! {
     std::process::exit(code)
 }
 
-/// The answer to `database update` that ran the migrations with these `ids` to come to `target`.
-pub(super) fn updated(migrations: &[Migration], ids: &[&str], target: Option<&str>) -> Answer {
+/// The answer to `database update` that `accepted` changes and ran the migrations with these `ids` to come to `target`.
+pub(super) fn updated(migrations: &[Migration], accepted: &[&str], ids: &[&str], target: Option<&str>) -> Answer {
     let place = target.and_then(|target| place_of(migrations, target).ok()).unwrap_or(migrations.len());
     let is_after = |id: &str| migrations[place..].iter().any(|migration| migration.id() == id);
-    let lines: Vec<String> = ids.iter().map(|id| format!("{} {id}", if is_after(id) { "Took back" } else { "Applied" })).collect();
+    let mut lines: Vec<String> = accepted.iter().map(|id| format!("Accepted the changes of {id}")).collect();
+    lines.extend(ids.iter().map(|id| format!("{} {id}", if is_after(id) { "Took back" } else { "Applied" })));
     Ok((if lines.is_empty() { "No migrations were applied. The database is already up to date.".to_owned() } else { lines.join("\n") }, 0))
 }
 

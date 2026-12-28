@@ -138,6 +138,16 @@ impl<C: AsyncDriver> BlockingConnection<C> {
         Ok(BlockingTransaction { transaction: Some(transaction), connection: self.clone() })
     }
 
+    /// Records that the database is right although the SQL of applied migrations was changed since. See
+    /// [`accept_changed_migrations_async`](SharedConnection::accept_changed_migrations_async).
+    ///
+    /// ```ignore
+    /// let accepted = conn.accept_changed_migrations(MIGRATIONS)?;
+    /// ```
+    pub fn accept_changed_migrations(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+        self.wait(self.connection.accept_changed_migrations_async(migrations))
+    }
+
     /// The ids of the applied migrations, like `GetAppliedMigrations()`.
     ///
     /// ```ignore
@@ -363,6 +373,10 @@ impl<C: AsyncDriver> BlockingContext for BlockingConnection<C> {
 
     fn migrate_to_blocking(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
         self.migrate_to(migrations, target)
+    }
+
+    fn accept_blocking(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+        self.accept_changed_migrations(migrations)
     }
 
     fn applied_blocking(&self) -> Result<Vec<String>, QueryError> {

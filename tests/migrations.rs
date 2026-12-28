@@ -601,7 +601,7 @@ fn what_reads_a_column_follows_its_new_name() {
 #[test]
 fn answers_cargo_linqrs() {
     if let Ok(folder) = std::env::var("LINQRS_TEST_FOLDER") {
-        let path = Path::new(&folder).join("app.db");
+        let path = std::env::var("LINQRS_TEST_DATABASE").unwrap();
         first::Db::cargo_linqrs(&folder, || SharedConnection::open(&path).map(first::Db::new));
     }
 }
@@ -609,19 +609,19 @@ fn answers_cargo_linqrs() {
 /// `database update` runs each migration once by its id, however often and from however many programs it is called.
 #[test]
 fn database_update_can_run_again_and_again() {
-    let folder = Folder::new();
+    let (folder, data) = (Folder::new(), Folder::new());
     first::Db::add_migration(&folder.0, "create").unwrap();
     folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('once')");
     let start = |target: &[&str]| {
         let mut program = std::process::Command::new(std::env::current_exe().unwrap());
-        program.args(["--exact", "answers_cargo_linqrs", "--nocapture"]).env("LINQRS_TEST_FOLDER", &folder.0).env("LINQRS_COMMAND", [&["database", "update"], target].concat().join("\u{1f}"));
+        program.args(["--exact", "answers_cargo_linqrs", "--nocapture"]).env("LINQRS_TEST_FOLDER", &folder.0).env("LINQRS_TEST_DATABASE", data.0.join("app.db")).env("LINQRS_COMMAND", [&["database", "update"], target].concat().join("\u{1f}"));
         program.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
     };
     let answer = |program: std::process::Child| {
         let output = program.wait_with_output().unwrap();
         (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
     };
-    let rows = || names(&rusqlite::Connection::open(folder.0.join("app.db")).unwrap(), "SELECT name FROM authors ORDER BY id");
+    let rows = || names(&rusqlite::Connection::open(data.0.join("app.db")).unwrap(), "SELECT name FROM authors ORDER BY id");
 
     // Several programs at once: together they apply each one once.
     let running: Vec<_> = (0..4).map(|_| start(&[])).collect();
@@ -645,6 +645,32 @@ fn database_update_can_run_again_and_again() {
     folder.write("30000101000002_wrong", "CREATE TABLE half (id INTEGER)");
     assert!(answer(start(&[])).1.contains("Applied 30000101000002_wrong"));
     assert!(answer(start(&[])).1.contains("already up to date"));
+
+    // One that was changed after it was applied stops everything, unless only its lines end in another way.
+    folder.write("30000101000001_row", "\u{feff}INSERT INTO authors (name) VALUES ('once')\r\n");
+    assert!(answer(start(&[])).1.contains("already up to date"));
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('changed')");
+    let (is_ok, text) = answer(start(&[]));
+    assert!(!is_ok && text.contains("the SQL of `30000101000001_row` was changed after it was applied"), "{text}");
+    assert!(answer(start(&["--accept-changes"])).1.contains("Accepted the changes of 30000101000001_row"));
+    assert!(answer(start(&[])).0);
+
+    // A history from before there were checksums gets them, for both drivers.
+    let old = || rusqlite::Connection::open(data.0.join("app.db")).unwrap().execute_batch("ALTER TABLE __linqrs_migrations DROP COLUMN checksum").unwrap();
+    old();
+    let running: Vec<_> = (0..4).map(|_| start(&[])).collect();
+    assert!(running.into_iter().map(answer).all(|(is_ok, text)| is_ok && text.contains("already up to date")));
+    let checksums = || names(&rusqlite::Connection::open(data.0.join("app.db")).unwrap(), "SELECT count(checksum) || '' FROM __linqrs_migrations");
+    assert_eq!(checksums(), ["4"]);
+    #[cfg(feature = "db-sqlite-async")]
+    {
+        old();
+        let (path, all) = (data.0.join("app.db"), folder.migrations());
+        let ran = tokio::runtime::Runtime::new().unwrap().block_on(async { SharedConnection::connect(&format!("sqlite:{}", path.display())).await?.migrate_async(&all).await });
+        assert_eq!((ran.unwrap().len(), checksums()), (0, vec!["4".to_owned()]));
+    }
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('changed again')");
+    assert!(matches!(SharedConnection::open(data.0.join("app.db")).unwrap().migrate(&folder.migrations()), Err(QueryError::MigrationsChanged { ids }) if ids == ["30000101000001_row"]));
 }
 
 /// A key that a deleted row has had is not given again after a rebuild.

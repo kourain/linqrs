@@ -971,11 +971,12 @@ pub trait DbContext {
         };
         let text = |error: QueryError| error.to_string();
         finish(command.and_then(|command| match command {
-            Command::Update(target) => {
+            Command::Update { target, accepts_changes } => {
                 let migrations = read_migrations(folder).map_err(text)?;
                 let context = open().map_err(|error| error.to_string())?;
+                let accepted = if accepts_changes { context.accept_changed_migrations(&migrations).map_err(text)? } else { Vec::new() };
                 let ran = target.as_ref().map_or_else(|| context.migrate(&migrations), |target| context.migrate_to(&migrations, target)).map_err(text)?;
-                updated(&migrations, &ran, target.as_deref())
+                updated(&migrations, &accepted, &ran, target.as_deref())
             }
             command => {
                 let applied = command.reads_history().then(|| open().map_err(|error| error.to_string()).and_then(|context| context.applied_migrations().map_err(text)));
@@ -1026,14 +1027,15 @@ pub trait DbContext {
             let text = |error: QueryError| error.to_string();
             let answer = async {
                 match command? {
-                    Command::Update(target) => {
+                    Command::Update { target, accepts_changes } => {
                         let migrations = read_migrations(folder).map_err(text)?;
                         let context = open().await.map_err(|error| error.to_string())?;
+                        let accepted = if accepts_changes { context.accept_changed_migrations_async(&migrations).await.map_err(text)? } else { Vec::new() };
                         let ran = match &target {
                             Some(target) => context.migrate_to_async(&migrations, target).await,
                             None => context.migrate_async(&migrations).await,
                         };
-                        updated(&migrations, &ran.map_err(text)?, target.as_deref())
+                        updated(&migrations, &accepted, &ran.map_err(text)?, target.as_deref())
                     }
                     command => {
                         let applied = if command.reads_history() {
@@ -1144,7 +1146,8 @@ pub trait DbContext {
     }
 
     /// Applies the migrations that were not applied yet, like `Database.Migrate()`. See
-    /// `SharedConnection::migrate`.
+    /// `SharedConnection::migrate`. It can run again: each migration is applied once, by its id, and one whose SQL was changed
+    /// after that is a [`QueryError::MigrationsChanged`].
     ///
     /// ```ignore
     /// db.migrate(MIGRATIONS)?;
@@ -1171,6 +1174,31 @@ pub trait DbContext {
         self.source().migrate_to_blocking(migrations, target)
     }
 
+    /// Records that the database is right although the SQL of applied migrations was changed since, and returns their ids.
+    /// Without it, [`migrate`](Self::migrate) refuses them with [`QueryError::MigrationsChanged`]. It runs none of them.
+    ///
+    /// ```ignore
+    /// let accepted = db.accept_changed_migrations(MIGRATIONS)?;
+    /// ```
+    fn accept_changed_migrations(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError>
+    where
+        Self::Source: BlockingContext,
+    {
+        self.source().accept_blocking(migrations)
+    }
+
+    /// The same, asynchronously. See [`accept_changed_migrations`](Self::accept_changed_migrations).
+    ///
+    /// ```ignore
+    /// let accepted = db.accept_changed_migrations_async(MIGRATIONS).await?;
+    /// ```
+    fn accept_changed_migrations_async(&self, migrations: &[Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>
+    where
+        Self::Source: AsyncContext,
+    {
+        self.source().accept_async(migrations)
+    }
+
     /// The ids of the applied migrations, like `GetAppliedMigrations()`.
     ///
     /// ```ignore
@@ -1184,7 +1212,8 @@ pub trait DbContext {
     }
 
     /// Applies the migrations that were not applied yet, like `Database.MigrateAsync()`. See
-    /// `SharedConnection::migrate_async`.
+    /// `SharedConnection::migrate_async`. It can run again: each migration is applied once, by its id, and one whose SQL was
+    /// changed after that is a [`QueryError::MigrationsChanged`].
     ///
     /// ```ignore
     /// db.migrate_async(MIGRATIONS).await?;
@@ -1360,6 +1389,8 @@ pub trait BlockingContext {
 
     fn migrate_to_blocking(&self, migrations: &[super::Migration], target: &str) -> Result<Vec<&'static str>, QueryError>;
 
+    fn accept_blocking(&self, migrations: &[super::Migration]) -> Result<Vec<&'static str>, QueryError>;
+
     fn applied_blocking(&self) -> Result<Vec<String>, QueryError>;
 }
 
@@ -1378,6 +1409,8 @@ pub trait AsyncContext {
     fn migrate_async(&self, migrations: &[super::Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
 
     fn migrate_to_async(&self, migrations: &[super::Migration], target: &str) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
+
+    fn accept_async(&self, migrations: &[super::Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
 
     fn applied_async(&self) -> impl Future<Output = Result<Vec<String>, QueryError>>;
 }

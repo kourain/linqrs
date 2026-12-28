@@ -159,7 +159,7 @@ mod shared {
     use rusqlite::{Connection, ErrorCode, Transaction};
 
     use super::{each_row, execute, fetch};
-    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, NEW_DATABASE, SchemaChange, Step, USE_WAL, WAL_TRIES, find_table, plain, steps};
+    use crate::query::schema::{self, FOREIGN_KEY_CHECK, FOREIGN_KEYS, FOREIGN_KEYS_OFF, FOREIGN_KEYS_ON, History, NEW_DATABASE, SchemaChange, Step, USE_WAL, WAL_TRIES, find_table, plain};
     use crate::query::execute::rows;
     use crate::query::row::read_rows;
     use crate::query::change::next_number;
@@ -369,13 +369,26 @@ mod shared {
         }
     }
 
-    /// The ids of the applied migrations, in the order they were applied: none before the first
-    /// one, which creates the history.
-    fn applied(connection: &Connection) -> Result<Vec<String>, QueryError> {
+    /// The applied migrations: none before the first one, which creates the history.
+    fn history(connection: &Connection) -> Result<History, QueryError> {
         if fetch(connection, &schema::find_history())?.is_empty() {
-            return Ok(Vec::new());
+            return Ok(History::default());
         }
-        read_rows(fetch(connection, &schema::read_history())?)
+        let lacks_checksums = fetch(connection, &Database::Sqlite.find_checksums())?.is_empty();
+        let rows = read_rows(fetch(connection, &Database::Sqlite.read_history(!lacks_checksums))?)?;
+        Ok(History { rows, lacks_checksums })
+    }
+
+    /// Records the checksums of applied `migrations` in the transaction that is open.
+    fn record_checksums(connection: &Connection, migrations: &[&Migration]) -> Result<bool, QueryError> {
+        // Another program may have added the column meanwhile.
+        if fetch(connection, &Database::Sqlite.find_checksums())?.is_empty() {
+            run(connection, Database::Sqlite.add_checksums())?;
+        }
+        for migration in migrations {
+            execute(connection, &Database::Sqlite.record_checksum(migration))?;
+        }
+        Ok(true)
     }
 
     /// Whether a statement failed because another connection holds a lock.
@@ -420,6 +433,7 @@ mod shared {
         let changed = scoped(connection, if nested { &Scope::SCHEMA } else { &Scope::TRANSACTION }, || match change {
             SchemaChange::Create(tables) => create_missing(connection, tables),
             SchemaChange::Migrate(step) => run_migration(connection, *step, unchecked),
+            SchemaChange::Checksums(migrations) => record_checksums(connection, migrations),
             SchemaChange::DropAll(_) => drop_all(connection),
         });
         if unchecked {
@@ -516,7 +530,40 @@ mod shared {
         /// let applied = conn.applied_migrations()?;
         /// ```
         pub fn applied_migrations(&self) -> Result<Vec<String>, QueryError> {
-            applied(&self.lock())
+            Ok(history(&self.lock())?.ids())
+        }
+
+        /// Records that the database is right although the SQL of applied migrations was changed since, and returns their
+        /// ids. Without it, [`migrate`](Self::migrate) refuses them with [`QueryError::MigrationsChanged`]. It runs none of
+        /// them.
+        ///
+        /// ```ignore
+        /// let accepted = conn.accept_changed_migrations(MIGRATIONS)?;
+        /// ```
+        pub fn accept_changed_migrations(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+            let connection = self.lock();
+            let (changed, _) = history(&connection)?.changed(migrations);
+            if !changed.is_empty() {
+                change_schema(&connection, &SchemaChange::Checksums(&changed))?;
+            }
+            Ok(changed.iter().map(|migration| migration.id()).collect())
+        }
+
+        /// Runs what leads to `target`, or to the last one of `migrations`.
+        fn migrate_along(&self, migrations: &[Migration], target: Option<&str>) -> Result<Vec<&'static str>, QueryError> {
+            let connection = self.lock();
+            let history = history(&connection)?;
+            let (steps, unknown) = history.steps(migrations, target)?;
+            if history.lacks_checksums || !unknown.is_empty() {
+                change_schema(&connection, &SchemaChange::Checksums(&unknown))?;
+            }
+            let mut ran = Vec::new();
+            for step in steps {
+                if change_schema(&connection, &SchemaChange::Migrate(step)).map_err(|source| step.migration.failed(source))? {
+                    ran.push(step.migration.id());
+                }
+            }
+            Ok(ran)
         }
 
         /// Applies the migrations that were not applied yet, in their order, and returns their
@@ -531,15 +578,7 @@ mod shared {
         /// let ran = conn.migrate(MIGRATIONS)?;
         /// ```
         pub fn migrate(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
-            let connection = self.lock();
-            let applied = applied(&connection)?;
-            let mut ran = Vec::new();
-            for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
-                if change_schema(&connection, &SchemaChange::Migrate(Step::apply(migration))).map_err(|source| migration.failed(source))? {
-                    ran.push(migration.id());
-                }
-            }
-            Ok(ran)
+            self.migrate_along(migrations, None)
         }
 
         /// Takes the database to the migration named `target`, like `Migrator.Migrate("AddStars")`, and returns the ids of
@@ -551,14 +590,7 @@ mod shared {
         /// conn.migrate_to(MIGRATIONS, "20240301_create_users")?;
         /// ```
         pub fn migrate_to(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
-            let connection = self.lock();
-            let mut ran = Vec::new();
-            for step in steps(migrations, &applied(&connection)?, target)? {
-                if change_schema(&connection, &SchemaChange::Migrate(step)).map_err(|source| step.migration.failed(source))? {
-                    ran.push(step.migration.id());
-                }
-            }
-            Ok(ran)
+            self.migrate_along(migrations, Some(target))
         }
     }
 
@@ -587,6 +619,10 @@ mod shared {
 
         fn migrate_to_blocking(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
             self.migrate_to(migrations, target)
+        }
+
+        fn accept_blocking(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+            self.accept_changed_migrations(migrations)
         }
 
         fn applied_blocking(&self) -> Result<Vec<String>, QueryError> {

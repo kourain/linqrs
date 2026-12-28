@@ -228,9 +228,6 @@ mod shared {
             schema::find_history()
         }
 
-        fn read_history() -> SqlQuery {
-            schema::read_history()
-        }
 
         fn find_table(name: &str) -> SqlQuery {
             find_table(name)
@@ -329,6 +326,7 @@ mod shared {
         let changed = match change {
             SchemaChange::Create(tables) => create_missing(connection, tables).await,
             SchemaChange::Migrate(step) => run_migration(connection, *step, unchecked).await,
+            SchemaChange::Checksums(migrations) => crate::query::async_connection::record_checksums(connection, migrations).await,
             SchemaChange::DropAll(_) => drop_all(connection).await,
         };
         let changed = end_scope(connection, scope, changed).await;
