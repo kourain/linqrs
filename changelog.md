@@ -87,6 +87,7 @@
 - Tables of several schemas in one context, on PostgreSQL and SQL Server: `#[entity(table = "orders", schema = "sales")]`, like `ToTable("orders", "sales")`, also for a view and in `many_to_many(schema = "...")`. `ensure_created` and migrations create the schemas, and a rename moves a table from one to another. `Entity::TABLE` is `sales.orders` then. In an `Entity` written by hand, a dot that belongs to the name of a table has to be doubled. `Dialect` gains `has_schemas` and `quote_table`.
 - `scaffold` reads the tables of all schemas, as Entity Framework does, and not only of the one that the connection uses. `scaffold_schemas`, `scaffold_schemas_async` and `cargo linqrs dbcontext scaffold --schema` choose some.
 - `ensure_deleted` also drops the tables and views in the schemas that the entities of the context name. On SQL Server, a foreign key of another schema does not keep a table there any more.
+- On PostgreSQL, MySQL and SQL Server, a generated migration renames a column that a check, a computed column or the filter of an index reads, and takes it back: they go before the rename and come back after it. An index with another name whose column also changes its type is created anew on SQL Server, and an index or check on a computed column whose SQL changes stays there on PostgreSQL and MySQL.
 
 ## 0.1.0
 

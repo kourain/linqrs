@@ -200,7 +200,7 @@ mod versions {
         }
 
         #[derive(Entity, Debug, Clone, PartialEq)]
-        #[entity(table = "bills", schema = "linqrs_v1", index(total), check("CK_total", "id >= 0"))]
+        #[entity(table = "bills", schema = "linqrs_v1", index(total, filter = "total > 1"), check("CK_total", "total >= 0"))]
         pub struct Bill {
             pub id: i64,
             #[entity(foreign_key = Buyer)]
@@ -229,12 +229,12 @@ mod versions {
         }
 
         #[derive(Entity, Debug, Clone, PartialEq)]
-        #[entity(table = "bills", index(sum, name = "by_sum"), check("CK_sum", "id >= 1"))]
+        #[entity(table = "bills", index(sum, name = "by_sum", filter = "sum > 1"), check("CK_sum", "sum >= 1"))]
         pub struct Bill {
             pub id: i64,
             #[entity(foreign_key = Customer)]
             pub buyer_id: i64,
-            pub sum: i32,
+            pub sum: i64,
         }
 
         #[derive(Entity, Debug, Clone, PartialEq)]

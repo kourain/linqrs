@@ -357,6 +357,49 @@ async fn names_and_types_change_with_what_is_there() {
     context.migrate_async(&folder.migrations()).await.unwrap();
 }
 
+model! {
+    read { bill: Bill, }
+    #[entity(table = "bills", check("CK_pair", "doubled >= total"))]
+    pub struct Bill { pub id: i64, #[entity(index, check = "total >= 0")] pub total: i32, #[entity(index, computed = "total * 2", stored)] pub doubled: i32, #[entity(check = "note <> 'x'")] pub note: String, pub base: i32, #[entity(index, check = "later > 0", computed = "base + 1", stored)] pub later: i32 }
+}
+
+model! {
+    read_by_its_new_name { bill: Bill, }
+    #[entity(table = "bills", check("CK_pair", "doubled >= amount"))]
+    pub struct Bill { pub id: i64, #[entity(index, check = "amount >= 0")] pub amount: i64, #[entity(index, computed = "amount * 2", stored)] pub doubled: i64, #[entity(check = "note <> 'x'")] pub note: String, pub base: i32, #[entity(index, check = "later > 0", computed = "base + 2", stored)] pub later: i32 }
+}
+
+/// A column gets another name and type although checks, a computed column and indexes have it, and the way back too.
+#[tokio::test]
+async fn what_reads_a_column_follows_its_new_name() {
+    let (Some(source), Some(target)) = (connect("readers_source").await, connect("readers_target").await) else {
+        return;
+    };
+    let folder = Folder::new();
+    let old = read::Db::new(source.clone());
+    old.ensure_deleted_async().await.unwrap();
+    read::Db::add_migration(&folder.0, "create").unwrap();
+    old.migrate_async(&folder.migrations()).await.unwrap();
+    old.bill.add(&read::Bill { id: 0, total: 4, doubled: 0, note: "n".into(), base: 1, later: 0 });
+    old.save_changes_async().await.unwrap();
+    let start = catalog(&source).await;
+
+    read_by_its_new_name::Db::add_migration(&folder.0, NewMigration::new("rename").rename("bills.total", "amount")).unwrap();
+    let all = folder.migrations();
+    assert!(!read_by_its_new_name::Db::has_pending_model_changes(&all).unwrap() && !all[1].sql().contains("CK_bills_note"), "{}", all[1].sql());
+    let (new, other) = (read_by_its_new_name::Db::new(source.clone()), read_by_its_new_name::Db::new(target.clone()));
+    new.migrate_async(&all).await.unwrap_or_else(|error| panic!("{error}\n{}", all[1].sql()));
+    assert_eq!(query!(new.bill.select(|b| (b.amount, b.doubled, b.later))).to_list_async().await.unwrap(), [(4, 8, 3)]);
+    other.ensure_deleted_async().await.unwrap();
+    other.ensure_created_async().await.unwrap();
+    let without_history = |all: Vec<String>| all.into_iter().filter(|line| !line.contains("__linqrs_migrations")).collect::<Vec<_>>();
+    assert_eq!(without_history(catalog(&source).await), without_history(catalog(&target).await), "{}", all[1].sql());
+
+    new.migrate_to_async(&all, all[0].id()).await.unwrap_or_else(|error| panic!("{error}\n{}", all[1].down().unwrap()));
+    assert_eq!(catalog(&source).await, start, "{}", all[1].down().unwrap());
+    assert_eq!(query!(old.bill.select(|b| (b.total, b.doubled, b.later))).to_list_async().await.unwrap(), [(4, 8, 2)]);
+}
+
 /// The script of the migrations does what they do.
 #[tokio::test]
 async fn a_script_applies_and_records_the_migrations() {

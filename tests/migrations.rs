@@ -568,6 +568,35 @@ fn defaults_checks_and_computed_columns_are_migrated() {
     assert_eq!(reason, "`blogs.label` becomes a computed column, which replaces its values. To delete them, use `.allow_data_loss()`.");
 }
 
+model! {
+    read { bill: Bill, }
+    #[entity(table = "bills")]
+    pub struct Bill { id: i64, #[entity(index, check = "total >= 0")] total: i32, #[entity(index, computed = "total * 2")] doubled: i32 }
+}
+
+model! {
+    read_by_its_new_name { bill: Bill, }
+    #[entity(table = "bills")]
+    pub struct Bill { id: i64, #[entity(index, check = "amount >= 0")] amount: i32, #[entity(index, computed = "amount * 2")] doubled: i32 }
+}
+
+#[test]
+fn what_reads_a_column_follows_its_new_name() {
+    let (folder, source) = (Folder::new(), empty());
+    read::Db::add_migration(&folder.0, "create").unwrap();
+    source.migrate(&folder.migrations()).unwrap();
+    source.lock().execute_batch("INSERT INTO bills (total) VALUES (4)").unwrap();
+    let start = schema_of(&source);
+    read_by_its_new_name::Db::add_migration(&folder.0, NewMigration::new("rename").rename("bills.total", "amount")).unwrap();
+    let all = folder.migrations();
+    assert!(!read_by_its_new_name::Db::has_pending_model_changes(&all).unwrap());
+    source.migrate(&all).unwrap();
+    assert_eq!(names(&source.lock(), "SELECT amount || ' ' || doubled FROM bills"), ["4 8"]);
+    source.migrate_to(&all, all[0].id()).unwrap();
+    assert_eq!(schema_of(&source), start);
+    assert_eq!(names(&source.lock(), "SELECT total || ' ' || doubled FROM bills"), ["4 8"]);
+}
+
 /// A key that a deleted row has had is not given again after a rebuild.
 #[test]
 fn a_rebuild_keeps_the_sequence_of_the_key() {
