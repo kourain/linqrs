@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::changes::{Plan, Wishes, Written};
 #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
 use super::model_diff;
-use super::schema::{Step, Token, check_way_back, pieces, place_of};
+use super::entity::HISTORY_TABLE;
+use super::schema::{Step, Token, batches, check_schemas, check_way_back, pieces, place_of};
 use super::{Database, Migration, QueryError, TableSchema, server_diff};
 
 #[cfg(not(any(feature = "db-sqlite", feature = "db-sqlite-async")))]
@@ -44,7 +45,8 @@ impl NewMigration {
         NewMigration { name: name.into(), wishes: Wishes::default() }
     }
 
-    /// Renames a table, or a column that is given as `table.column`, with what is in it. Without it,
+    /// Renames a table, or a column that is given as `table.column`, with what is in it. A table in a schema is given with
+    /// that, `sales.orders`, and moves to another schema when `to` has another one. Without it,
     /// `add_migration` cannot know whether a name that is gone and one that is new are the same.
     /// Entity Framework guesses that they are, when their types are.
     ///
@@ -119,6 +121,7 @@ pub(super) fn check(plan: &Plan, for_command: bool) -> Result<(), QueryError> {
 impl Model {
     /// What `migrations` lack to make the tables of the model, in words.
     pub(super) fn pending(&self, migrations: &[Migration]) -> Result<Vec<String>, QueryError> {
+        check_schemas(&self.tables, self.database)?;
         match self.database {
             #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
             Database::Sqlite => model_diff::pending(self, migrations),
@@ -130,6 +133,7 @@ impl Model {
 
     /// The changes since `migrations`, and the script for them.
     fn changes(&self, migrations: &[Migration], wishes: &Wishes, for_command: bool) -> Result<Written, QueryError> {
+        check_schemas(&self.tables, self.database)?;
         match self.database {
             #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async"))]
             Database::Sqlite => model_diff::changes(self, migrations, wishes, for_command),
@@ -233,19 +237,80 @@ pub(super) fn between<'m>(migrations: &'m [Migration], from: Option<&str>, to: O
     Ok(steps)
 }
 
+/// The SQL that takes the `steps` which the database needs, and records them: each looks into the history first.
+pub(super) fn idempotent_script(steps: &[Step<'_>], database: Database) -> Result<String, QueryError> {
+    if database == Database::Sqlite {
+        return Err(QueryError::database("SQLite has no SQL that looks into the history before it runs a migration: let `migrate` or `cargo linqrs database update` apply them, or make the script from the migration that the database has"));
+    }
+    let go = if database == Database::SqlServer { "GO\n" } else { "" };
+    let mut script = format!("{};\n{go}{};\n{go}", database.create_history(), database.add_checksums());
+    for step in steps {
+        let id = id_literal(step, database);
+        let is_needed = format!("{} (SELECT 1 FROM {} WHERE {} = {id})", if step.is_back { "EXISTS" } else { "NOT EXISTS" }, database.quote(HISTORY_TABLE), database.quote("id"));
+        let record = step.record_sql(database, &id, Some(&format!("'{}'", step.migration.checksum())));
+        let sql = step.sql().trim_start_matches('\u{feff}').trim_end();
+        // What the migration runs has to end before the record.
+        let end = if pieces(sql).last().is_none_or(|piece| piece.token == Token::Symbol(';')) { "" } else { "\n;" };
+        let part = match database {
+            Database::SqlServer => {
+                // Each part is read when the ones before it have run. What fails is taken back, and what comes after it does not run.
+                let parts: String = batches(sql).iter().filter(|part| !part.trim().is_empty()).map(|part| format!("EXEC(N'{}');\n", part.trim_end().replace('\'', "''"))).collect();
+                format!("IF {is_needed}\nBEGIN\nBEGIN TRY\nBEGIN TRANSACTION;\n{parts}{record};\nCOMMIT;\nEND TRY\nBEGIN CATCH\nIF @@TRANCOUNT > 0 ROLLBACK;\nTHROW;\nEND CATCH\nEND;\nGO\n")
+            }
+            Database::MySql => {
+                let delimiter = unused(sql, |number| if number == 0 { "//".to_owned() } else { format!("//{number}") });
+                format!(
+                    "DROP PROCEDURE IF EXISTS `__linqrs_migrate`;\nDELIMITER {delimiter}\nCREATE PROCEDURE `__linqrs_migrate`()\nBEGIN\nDECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;\nIF {is_needed} THEN\nSTART TRANSACTION;\n{sql}{end}\n{record};\nCOMMIT;\nEND IF;\nEND{delimiter}\nDELIMITER ;\nCALL `__linqrs_migrate`();\nDROP PROCEDURE `__linqrs_migrate`;\n"
+                )
+            }
+            _ => {
+                let inner = unused(sql, |number| if number == 0 { "$sql$".to_owned() } else { format!("$sql{number}$") });
+                let outer = unused(sql, |number| if number == 0 { "$linqrs$".to_owned() } else { format!("$linqrs{number}$") });
+                format!("DO {outer}\nBEGIN\nIF {is_needed} THEN\nEXECUTE {inner}\n{sql}\n{inner};\n{record};\nEND IF;\nEND\n{outer};\n")
+            }
+        };
+        script += &format!("\n-- {}{}\n{part}", if step.is_back { "Takes back " } else { "" }, step.migration.id());
+    }
+    Ok(script)
+}
+
+/// The first one of `names` that `sql` does not have.
+fn unused(sql: &str, names: impl Fn(usize) -> String) -> String {
+    (0..).map(names).find(|name| !sql.contains(name.as_str())).unwrap_or_default()
+}
+
+fn id_literal(step: &Step<'_>, database: Database) -> String {
+    // Without `N`, SQL Server would lose letters.
+    format!("{}'{}'", if database == Database::SqlServer { "N" } else { "" }, step.migration.id().replace('\'', "''"))
+}
+
 /// The SQL that takes the `steps` and records them, each in a transaction.
 pub(super) fn script(steps: &[Step<'_>], database: Database) -> String {
-    let mut script = format!("{};\n", database.create_history());
+    // The tools of SQL Server send what is before each `GO`, and read it at once.
+    let go = if database == Database::SqlServer { "GO\n" } else { "" };
+    let mut script = format!("{};\n{go}", database.create_history());
+    // SQLite has no statement for a column that may be there. The next `migrate` records the checksums there.
+    let has_checksums = database != Database::Sqlite;
+    if has_checksums {
+        script += &format!("{};\n{go}", database.add_checksums());
+    }
     for step in steps {
         let off = database == Database::Sqlite && step.turns_foreign_keys_off();
-        let id = format!("'{}'", step.migration.id().replace('\'', "''"));
-        let record = step.record_sql(database, &id) + ";";
+        let id = id_literal(step, database);
+        let checksum = format!("'{}'", step.migration.checksum());
+        let record = step.record_sql(database, &id, has_checksums.then_some(&checksum)) + ";";
         let sql = step.sql().trim_end();
         // The last statement needs no semicolon in a file of its own, and may have a comment after it.
         let end = if pieces(sql).last().is_none_or(|piece| piece.token == Token::Symbol(';')) { "" } else { "\n;" };
-        let begin = if database == Database::MySql { "START TRANSACTION" } else { "BEGIN" };
+        let begin = match database {
+            Database::MySql => "START TRANSACTION",
+            Database::SqlServer => "BEGIN TRANSACTION",
+            _ => "BEGIN",
+        };
+        // `GO` ends a statement, and is no part of the next one.
+        let end = if database == Database::SqlServer { "\nGO" } else { end };
         let (before, after) = if off { ("PRAGMA foreign_keys = OFF;\n", "PRAGMA foreign_keys = ON;\n") } else { ("", "") };
-        script += &format!("\n-- {}{}\n{before}{begin};\n{sql}{end}\n{record}\nCOMMIT;\n{after}", if step.is_back { "Takes back " } else { "" }, step.migration.id());
+        script += &format!("\n-- {}{}\n{before}{begin};\n{go}{sql}{end}\n{record}\n{go}COMMIT;\n{go}{after}", if step.is_back { "Takes back " } else { "" }, step.migration.id());
     }
     script
 }
@@ -261,10 +326,10 @@ pub(super) enum Command {
     Remove { force: bool },
     List,
     HasPendingModelChanges,
-    /// The SQL of the migrations after the first one, up to the second.
-    Script(Option<String>, Option<String>),
-    /// Applies the migrations up to one, or all.
-    Update(Option<String>),
+    /// The SQL of the migrations after the first one, up to the second, and whether it looks which ones the database has.
+    Script(Option<String>, Option<String>, bool),
+    /// Applies the migrations up to one, or all, and may first accept changes of those that are applied.
+    Update { target: Option<String>, accepts_changes: bool },
 }
 
 /// What to print, and the exit code.
@@ -306,9 +371,21 @@ impl Command {
             ["migrations", "remove", "--force"] => Ok(Command::Remove { force: true }),
             ["migrations", "list"] => Ok(Command::List),
             ["migrations", "has-pending-model-changes"] => Ok(Command::HasPendingModelChanges),
-            ["migrations", "script", names @ ..] if names.len() < 3 => Ok(Command::Script(names.first().map(|name| (*name).to_owned()), names.get(1).map(|name| (*name).to_owned()))),
-            ["database", "update"] => Ok(Command::Update(None)),
-            ["database", "update", target] => Ok(Command::Update(Some((*target).to_owned()))),
+            ["migrations", "script", rest @ ..] => {
+                let (options, names): (Vec<&str>, Vec<&str>) = rest.iter().partition(|argument| argument.starts_with("--"));
+                let name = |position: usize| names.get(position).map(|name| (*name).to_owned());
+                match options.as_slice() {
+                    [] | ["--idempotent"] if names.len() < 3 => Ok(Command::Script(name(0), name(1), !options.is_empty())),
+                    _ => Err(format!("this version of linqrs does not know the command migrations script {}", rest.join(" "))),
+                }
+            }
+            ["database", "update", rest @ ..] => {
+                let (options, targets): (Vec<&str>, Vec<&str>) = rest.iter().partition(|argument| argument.starts_with("--"));
+                match (options.as_slice(), targets.as_slice()) {
+                    ([] | ["--accept-changes"], [] | [_]) => Ok(Command::Update { target: targets.first().map(|target| (*target).to_owned()), accepts_changes: !options.is_empty() }),
+                    _ => Err(format!("this version of linqrs does not know the command database update {}", rest.join(" "))),
+                }
+            }
             other => Err(format!("this version of linqrs does not know the command {}", other.join(" "))),
         }
     }
@@ -370,11 +447,13 @@ impl Command {
                 [] => Ok(("No changes have been made to the model since the last migration.".to_owned(), 0)),
                 changes => Ok((format!("Changes have been made to the model since the last migration. Add a new migration.{}", list(changes)), 1)),
             },
-            Command::Script(from, to) => {
+            Command::Script(from, to, is_idempotent) => {
                 let migrations = migrations()?;
-                Ok((script(&between(&migrations, from.as_deref(), to.as_deref()).map_err(text)?, model.database).trim_end().to_owned(), 0))
+                let steps = between(&migrations, from.as_deref(), to.as_deref()).map_err(text)?;
+                let script = if *is_idempotent { idempotent_script(&steps, model.database).map_err(text)? } else { script(&steps, model.database) };
+                Ok((script.trim_end().to_owned(), 0))
             }
-            Command::Update(_) => Err("the database is updated by the context".to_owned()),
+            Command::Update { .. } => Err("the database is updated by the context".to_owned()),
         }
     }
 }
@@ -394,11 +473,12 @@ pub(super) fn finish(answer: Answer) -> ! {
     std::process::exit(code)
 }
 
-/// The answer to `database update` that ran the migrations with these `ids` to come to `target`.
-pub(super) fn updated(migrations: &[Migration], ids: &[&str], target: Option<&str>) -> Answer {
+/// The answer to `database update` that `accepted` changes and ran the migrations with these `ids` to come to `target`.
+pub(super) fn updated(migrations: &[Migration], accepted: &[&str], ids: &[&str], target: Option<&str>) -> Answer {
     let place = target.and_then(|target| place_of(migrations, target).ok()).unwrap_or(migrations.len());
     let is_after = |id: &str| migrations[place..].iter().any(|migration| migration.id() == id);
-    let lines: Vec<String> = ids.iter().map(|id| format!("{} {id}", if is_after(id) { "Took back" } else { "Applied" })).collect();
+    let mut lines: Vec<String> = accepted.iter().map(|id| format!("Accepted the changes of {id}")).collect();
+    lines.extend(ids.iter().map(|id| format!("{} {id}", if is_after(id) { "Took back" } else { "Applied" })));
     Ok((if lines.is_empty() { "No migrations were applied. The database is already up to date.".to_owned() } else { lines.join("\n") }, 0))
 }
 

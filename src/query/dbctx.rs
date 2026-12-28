@@ -971,11 +971,12 @@ pub trait DbContext {
         };
         let text = |error: QueryError| error.to_string();
         finish(command.and_then(|command| match command {
-            Command::Update(target) => {
+            Command::Update { target, accepts_changes } => {
                 let migrations = read_migrations(folder).map_err(text)?;
                 let context = open().map_err(|error| error.to_string())?;
+                let accepted = if accepts_changes { context.accept_changed_migrations(&migrations).map_err(text)? } else { Vec::new() };
                 let ran = target.as_ref().map_or_else(|| context.migrate(&migrations), |target| context.migrate_to(&migrations, target)).map_err(text)?;
-                updated(&migrations, &ran, target.as_deref())
+                updated(&migrations, &accepted, &ran, target.as_deref())
             }
             command => {
                 let applied = command.reads_history().then(|| open().map_err(|error| error.to_string()).and_then(|context| context.applied_migrations().map_err(text)));
@@ -987,7 +988,8 @@ pub trait DbContext {
     /// The SQL that applies `migrations` and records them in the history, for a database that the program does not reach,
     /// like `IMigrator.GenerateScript()` and `dotnet ef migrations script`. It begins after the migration `from`, or at the
     /// first one without it, and ends with the migration `to`, or with the last one. When `to` comes before `from`, it takes
-    /// the migrations between them back. The database has to be at `from`.
+    /// the migrations between them back. The database has to be at `from`; see
+    /// [`idempotent_migrations_script`](Self::idempotent_migrations_script) for others.
     ///
     /// ```ignore
     /// std::fs::write("release.sql", AppDb::migrations_script(MIGRATIONS, Some("20260301120000_add_stars"), None)?)?;
@@ -998,6 +1000,21 @@ pub trait DbContext {
         Self: Sized,
     {
         Ok(super::scaffold::script(&super::scaffold::between(migrations, from, to)?, <Self::Source as DataSource>::DATABASE))
+    }
+
+    /// The same for databases of which it is not known which migrations they have, like `dotnet ef migrations script
+    /// --idempotent`: each migration looks into the history first, so that the script can run again. SQLite has no SQL for
+    /// that, as in Entity Framework, and it is an error there.
+    ///
+    /// ```ignore
+    /// std::fs::write("release.sql", AppDb::idempotent_migrations_script(MIGRATIONS, None, None)?)?;
+    /// ```
+    #[cfg(any(feature = "db-sqlite", feature = "_async"))]
+    fn idempotent_migrations_script(migrations: &[Migration], from: Option<&str>, to: Option<&str>) -> Result<String, QueryError>
+    where
+        Self: Sized,
+    {
+        super::scaffold::idempotent_script(&super::scaffold::between(migrations, from, to)?, <Self::Source as DataSource>::DATABASE)
     }
 
     /// Answers `cargo linqrs` like [`cargo_linqrs`](Self::cargo_linqrs), for an async context.
@@ -1026,14 +1043,15 @@ pub trait DbContext {
             let text = |error: QueryError| error.to_string();
             let answer = async {
                 match command? {
-                    Command::Update(target) => {
+                    Command::Update { target, accepts_changes } => {
                         let migrations = read_migrations(folder).map_err(text)?;
                         let context = open().await.map_err(|error| error.to_string())?;
+                        let accepted = if accepts_changes { context.accept_changed_migrations_async(&migrations).await.map_err(text)? } else { Vec::new() };
                         let ran = match &target {
                             Some(target) => context.migrate_to_async(&migrations, target).await,
                             None => context.migrate_async(&migrations).await,
                         };
-                        updated(&migrations, &ran.map_err(text)?, target.as_deref())
+                        updated(&migrations, &accepted, &ran.map_err(text)?, target.as_deref())
                     }
                     command => {
                         let applied = if command.reads_history() {
@@ -1102,9 +1120,10 @@ pub trait DbContext {
     /// ```
     fn ensure_deleted(&self) -> Result<bool, QueryError>
     where
+        Self: Sized,
         <Self::Source as DataSource>::Target: BlockingDatabase,
     {
-        self.source().target().delete_blocking()
+        self.source().target().delete_blocking(&super::schema::schemas_of(&Self::tables()))
     }
 
     /// Creates the tables of the context that do not exist, asynchronously, like
@@ -1136,13 +1155,15 @@ pub trait DbContext {
     /// ```
     fn ensure_deleted_async(&self) -> impl Future<Output = Result<bool, QueryError>>
     where
+        Self: Sized,
         <Self::Source as DataSource>::Target: AsyncDatabase,
     {
-        self.source().target().delete_async()
+        async { self.source().target().delete_async(&super::schema::schemas_of(&Self::tables())).await }
     }
 
     /// Applies the migrations that were not applied yet, like `Database.Migrate()`. See
-    /// `SharedConnection::migrate`.
+    /// `SharedConnection::migrate`. It can run again: each migration is applied once, by its id, and one whose SQL was changed
+    /// after that is a [`QueryError::MigrationsChanged`].
     ///
     /// ```ignore
     /// db.migrate(MIGRATIONS)?;
@@ -1169,6 +1190,31 @@ pub trait DbContext {
         self.source().migrate_to_blocking(migrations, target)
     }
 
+    /// Records that the database is right although the SQL of applied migrations was changed since, and returns their ids.
+    /// Without it, [`migrate`](Self::migrate) refuses them with [`QueryError::MigrationsChanged`]. It runs none of them.
+    ///
+    /// ```ignore
+    /// let accepted = db.accept_changed_migrations(MIGRATIONS)?;
+    /// ```
+    fn accept_changed_migrations(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError>
+    where
+        Self::Source: BlockingContext,
+    {
+        self.source().accept_blocking(migrations)
+    }
+
+    /// The same, asynchronously. See [`accept_changed_migrations`](Self::accept_changed_migrations).
+    ///
+    /// ```ignore
+    /// let accepted = db.accept_changed_migrations_async(MIGRATIONS).await?;
+    /// ```
+    fn accept_changed_migrations_async(&self, migrations: &[Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>
+    where
+        Self::Source: AsyncContext,
+    {
+        self.source().accept_async(migrations)
+    }
+
     /// The ids of the applied migrations, like `GetAppliedMigrations()`.
     ///
     /// ```ignore
@@ -1182,7 +1228,8 @@ pub trait DbContext {
     }
 
     /// Applies the migrations that were not applied yet, like `Database.MigrateAsync()`. See
-    /// `SharedConnection::migrate_async`.
+    /// `SharedConnection::migrate_async`. It can run again: each migration is applied once, by its id, and one whose SQL was
+    /// changed after that is a [`QueryError::MigrationsChanged`].
     ///
     /// ```ignore
     /// db.migrate_async(MIGRATIONS).await?;
@@ -1327,7 +1374,7 @@ pub trait DbContext {
 /// A database that `ensure_deleted` can empty, blocking: a connection of `rusqlite`.
 #[doc(hidden)]
 pub trait BlockingDatabase {
-    fn delete_blocking(&self) -> Result<bool, QueryError>;
+    fn delete_blocking(&self, schemas: &[String]) -> Result<bool, QueryError>;
 }
 
 /// What migrations of the context `C` are to make.
@@ -1339,7 +1386,7 @@ fn model<C: DbContext>() -> super::scaffold::Model {
 /// A database that `ensure_deleted_async` can empty: a pool or a `SharedConnection` of `sqlx`.
 #[doc(hidden)]
 pub trait AsyncDatabase {
-    fn delete_async(&self) -> impl Future<Output = Result<bool, QueryError>>;
+    fn delete_async(&self, schemas: &[String]) -> impl Future<Output = Result<bool, QueryError>>;
 }
 
 /// A source that saves, loads an entity again and starts transactions, blocking: a
@@ -1357,6 +1404,8 @@ pub trait BlockingContext {
     fn migrate_blocking(&self, migrations: &[super::Migration]) -> Result<Vec<&'static str>, QueryError>;
 
     fn migrate_to_blocking(&self, migrations: &[super::Migration], target: &str) -> Result<Vec<&'static str>, QueryError>;
+
+    fn accept_blocking(&self, migrations: &[super::Migration]) -> Result<Vec<&'static str>, QueryError>;
 
     fn applied_blocking(&self) -> Result<Vec<String>, QueryError>;
 }
@@ -1376,6 +1425,8 @@ pub trait AsyncContext {
     fn migrate_async(&self, migrations: &[super::Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
 
     fn migrate_to_async(&self, migrations: &[super::Migration], target: &str) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
+
+    fn accept_async(&self, migrations: &[super::Migration]) -> impl Future<Output = Result<Vec<&'static str>, QueryError>>;
 
     fn applied_async(&self) -> impl Future<Output = Result<Vec<String>, QueryError>>;
 }

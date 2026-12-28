@@ -12,6 +12,8 @@ pub trait Entity: Sized {
     /// The column handles that query closures receive.
     type Columns;
 
+    /// The name of the table, after its schema and a dot if it has one: `sales.orders`. A dot that belongs to the name of
+    /// the table or of the schema is doubled.
     const TABLE: &'static str;
     const COLUMNS: &'static [&'static str];
 

@@ -568,6 +568,117 @@ fn defaults_checks_and_computed_columns_are_migrated() {
     assert_eq!(reason, "`blogs.label` becomes a computed column, which replaces its values. To delete them, use `.allow_data_loss()`.");
 }
 
+model! {
+    read { bill: Bill, }
+    #[entity(table = "bills")]
+    pub struct Bill { id: i64, #[entity(index, check = "total >= 0")] total: i32, #[entity(index, computed = "total * 2")] doubled: i32 }
+}
+
+model! {
+    read_by_its_new_name { bill: Bill, }
+    #[entity(table = "bills")]
+    pub struct Bill { id: i64, #[entity(index, check = "amount >= 0")] amount: i32, #[entity(index, computed = "amount * 2")] doubled: i32 }
+}
+
+#[test]
+fn what_reads_a_column_follows_its_new_name() {
+    let (folder, source) = (Folder::new(), empty());
+    read::Db::add_migration(&folder.0, "create").unwrap();
+    source.migrate(&folder.migrations()).unwrap();
+    source.lock().execute_batch("INSERT INTO bills (total) VALUES (4)").unwrap();
+    let start = schema_of(&source);
+    read_by_its_new_name::Db::add_migration(&folder.0, NewMigration::new("rename").rename("bills.total", "amount")).unwrap();
+    let all = folder.migrations();
+    assert!(!read_by_its_new_name::Db::has_pending_model_changes(&all).unwrap());
+    source.migrate(&all).unwrap();
+    assert_eq!(names(&source.lock(), "SELECT amount || ' ' || doubled FROM bills"), ["4 8"]);
+    source.migrate_to(&all, all[0].id()).unwrap();
+    assert_eq!(schema_of(&source), start);
+    assert_eq!(names(&source.lock(), "SELECT total || ' ' || doubled FROM bills"), ["4 8"]);
+}
+
+#[test]
+fn sqlite_has_no_idempotent_script() {
+    let error = first::Db::idempotent_migrations_script(&[Migration::new("1_a", "SELECT 1")], None, None).unwrap_err();
+    assert!(error.to_string().contains("SQLite has no SQL that looks into the history"), "{error}");
+}
+
+/// What `cargo linqrs` starts: a program that answers the command in its environment. Without one, it is no test.
+#[test]
+fn answers_cargo_linqrs() {
+    if let Ok(folder) = std::env::var("LINQRS_TEST_FOLDER") {
+        let path = std::env::var("LINQRS_TEST_DATABASE").unwrap();
+        first::Db::cargo_linqrs(&folder, || SharedConnection::open(&path).map(first::Db::new));
+    }
+}
+
+/// `database update` runs each migration once by its id, however often and from however many programs it is called.
+#[test]
+fn database_update_can_run_again_and_again() {
+    let (folder, data) = (Folder::new(), Folder::new());
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('once')");
+    let start = |target: &[&str]| {
+        let mut program = std::process::Command::new(std::env::current_exe().unwrap());
+        program.args(["--exact", "answers_cargo_linqrs", "--nocapture"]).env("LINQRS_TEST_FOLDER", &folder.0).env("LINQRS_TEST_DATABASE", data.0.join("app.db")).env("LINQRS_COMMAND", [&["database", "update"], target].concat().join("\u{1f}"));
+        program.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let answer = |program: std::process::Child| {
+        let output = program.wait_with_output().unwrap();
+        (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
+    };
+    let rows = || names(&rusqlite::Connection::open(data.0.join("app.db")).unwrap(), "SELECT name FROM authors ORDER BY id");
+
+    // Several programs at once: together they apply each one once.
+    let running: Vec<_> = (0..4).map(|_| start(&[])).collect();
+    let answers: Vec<_> = running.into_iter().map(answer).collect();
+    assert!(answers.iter().all(|(is_ok, _)| *is_ok), "{answers:#?}");
+    assert_eq!(answers.iter().map(|(_, text)| text.matches("Applied ").count()).sum::<usize>(), 2, "{answers:#?}");
+    for _ in 0..3 {
+        let (is_ok, text) = answer(start(&[]));
+        assert!(is_ok && text.contains("already up to date"), "{text}");
+    }
+    assert_eq!(rows(), ["once"]);
+
+    // One with an earlier id comes later, and one that fails leaves nothing and runs once it is right.
+    folder.write("30000101000000_merged", "INSERT INTO authors (name) VALUES ('merged')");
+    folder.write("30000101000002_wrong", "CREATE TABLE half (id INTEGER); INSERT INTO nowhere (name) VALUES ('x')");
+    for _ in 0..2 {
+        let (is_ok, text) = answer(start(&[]));
+        assert!(!is_ok && text.contains("`30000101000002_wrong` failed"), "{text}");
+        assert_eq!(rows(), ["once", "merged"]);
+    }
+    folder.write("30000101000002_wrong", "CREATE TABLE half (id INTEGER)");
+    assert!(answer(start(&[])).1.contains("Applied 30000101000002_wrong"));
+    assert!(answer(start(&[])).1.contains("already up to date"));
+
+    // One that was changed after it was applied stops everything, unless only its lines end in another way.
+    folder.write("30000101000001_row", "\u{feff}INSERT INTO authors (name) VALUES ('once')\r\n");
+    assert!(answer(start(&[])).1.contains("already up to date"));
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('changed')");
+    let (is_ok, text) = answer(start(&[]));
+    assert!(!is_ok && text.contains("the SQL of `30000101000001_row` was changed after it was applied"), "{text}");
+    assert!(answer(start(&["--accept-changes"])).1.contains("Accepted the changes of 30000101000001_row"));
+    assert!(answer(start(&[])).0);
+
+    // A history from before there were checksums gets them, for both drivers.
+    let old = || rusqlite::Connection::open(data.0.join("app.db")).unwrap().execute_batch("ALTER TABLE __linqrs_migrations DROP COLUMN checksum").unwrap();
+    old();
+    let running: Vec<_> = (0..4).map(|_| start(&[])).collect();
+    assert!(running.into_iter().map(answer).all(|(is_ok, text)| is_ok && text.contains("already up to date")));
+    let checksums = || names(&rusqlite::Connection::open(data.0.join("app.db")).unwrap(), "SELECT count(checksum) || '' FROM __linqrs_migrations");
+    assert_eq!(checksums(), ["4"]);
+    #[cfg(feature = "db-sqlite-async")]
+    {
+        old();
+        let (path, all) = (data.0.join("app.db"), folder.migrations());
+        let ran = tokio::runtime::Runtime::new().unwrap().block_on(async { SharedConnection::connect(&format!("sqlite:{}", path.display())).await?.migrate_async(&all).await });
+        assert_eq!((ran.unwrap().len(), checksums()), (0, vec!["4".to_owned()]));
+    }
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('changed again')");
+    assert!(matches!(SharedConnection::open(data.0.join("app.db")).unwrap().migrate(&folder.migrations()), Err(QueryError::MigrationsChanged { ids }) if ids == ["30000101000001_row"]));
+}
+
 /// A key that a deleted row has had is not given again after a rebuild.
 #[test]
 fn a_rebuild_keeps_the_sequence_of_the_key() {

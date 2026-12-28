@@ -94,6 +94,16 @@ impl<C: AsyncDriver> BlockingConnection<C> {
         self.wait(self.connection.scaffold_async(context, tables))
     }
 
+    /// The same for all tables of some `schemas`, and for some `tables` of others. See
+    /// [`scaffold_schemas_async`](SharedConnection::scaffold_schemas_async).
+    ///
+    /// ```ignore
+    /// std::fs::write("src/model.rs", conn.scaffold_schemas("ShopDb", &["sales"], &["hr.people"])?)?;
+    /// ```
+    pub fn scaffold_schemas(&self, context: &str, schemas: &[&str], tables: &[&str]) -> Result<String, QueryError> {
+        self.wait(self.connection.scaffold_schemas_async(context, schemas, tables))
+    }
+
     /// Runs several queries together and returns their results, in order. See
     /// [`batch_async`](SharedConnection::batch_async).
     ///
@@ -126,6 +136,16 @@ impl<C: AsyncDriver> BlockingConnection<C> {
     pub fn begin_deferred_transaction(&self) -> Result<BlockingTransaction<C>, QueryError> {
         let transaction = self.wait(self.connection.begin_deferred_transaction_async())?;
         Ok(BlockingTransaction { transaction: Some(transaction), connection: self.clone() })
+    }
+
+    /// Records that the database is right although the SQL of applied migrations was changed since. See
+    /// [`accept_changed_migrations_async`](SharedConnection::accept_changed_migrations_async).
+    ///
+    /// ```ignore
+    /// let accepted = conn.accept_changed_migrations(MIGRATIONS)?;
+    /// ```
+    pub fn accept_changed_migrations(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+        self.wait(self.connection.accept_changed_migrations_async(migrations))
     }
 
     /// The ids of the applied migrations, like `GetAppliedMigrations()`.
@@ -314,7 +334,7 @@ impl<C: AsyncDriver> Executor for BlockingConnection<C> {
     }
 
     fn fetch_each(&self, query: &SqlQuery, each: &mut dyn FnMut(Vec<Value>) -> Result<(), QueryError>) -> Result<(), QueryError> {
-        let mut rows = Box::pin((&self.connection).fetch_stream(query.clone()));
+        let mut rows = std::pin::pin!((&self.connection).fetch_stream(query.clone()));
         while let Some(row) = self.wait(next_item(rows.as_mut())) {
             each(row?)?;
         }
@@ -327,8 +347,8 @@ impl<C: AsyncDriver> Executor for BlockingConnection<C> {
 }
 
 impl<C: AsyncDriver> BlockingDatabase for BlockingConnection<C> {
-    fn delete_blocking(&self) -> Result<bool, QueryError> {
-        self.wait(self.connection.delete_async())
+    fn delete_blocking(&self, schemas: &[String]) -> Result<bool, QueryError> {
+        self.wait(self.connection.delete_async(schemas))
     }
 }
 
@@ -353,6 +373,10 @@ impl<C: AsyncDriver> BlockingContext for BlockingConnection<C> {
 
     fn migrate_to_blocking(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
         self.migrate_to(migrations, target)
+    }
+
+    fn accept_blocking(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+        self.accept_changed_migrations(migrations)
     }
 
     fn applied_blocking(&self) -> Result<Vec<String>, QueryError> {

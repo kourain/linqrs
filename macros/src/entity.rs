@@ -23,12 +23,17 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let StructAttributes {
         table,
+        schema,
         is_view,
         indexes: struct_indexes,
         foreign_keys: struct_foreign_keys,
         checks: mut table_checks,
     } = struct_attributes(&input.attrs)?;
     let table = table.unwrap_or_else(|| LitStr::new(&snake_case(&ident.unraw().to_string()), ident.span()));
+    let qualified_table = match &schema {
+        Some(schema) => qualified(&schema.value(), &table.value()).map_err(|message| syn::Error::new(schema.span(), message))?,
+        None => table.value().replace('.', ".."),
+    };
     // `linqrs` defines the name it refuses, and a constant is evaluated wherever the entity is.
     let check_name = quote_spanned!(table.span()=> const _: () = ::linqrs::query::macro_support::check_table_name(#table););
     let columns_ident = format_ident!("{}Columns", ident);
@@ -282,7 +287,7 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         impl ::linqrs::query::Entity for #ident {
             type Columns = #columns_ident;
 
-            const TABLE: &'static str = #table;
+            const TABLE: &'static str = #qualified_table;
             const COLUMNS: &'static [&'static str] = #columns;
 
             fn columns_in(table: ::core::option::Option<u8>) -> Self::Columns {
@@ -354,6 +359,17 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             #set_row_version
         }
     })
+}
+
+/// The name of a table in a schema, as `Entity::TABLE` has it: a dot that belongs to a name is doubled.
+pub(crate) fn qualified(schema: &str, table: &str) -> Result<String, &'static str> {
+    if schema.is_empty() {
+        return Err("a schema has a name: leave `schema` out for the one that the connection uses");
+    }
+    if table.starts_with('.') {
+        return Err("the name of a table in a schema cannot begin with a dot");
+    }
+    Ok(format!("{}.{}", schema.replace('.', ".."), table.replace('.', "..")))
 }
 
 /// The columns that the database makes: those with a default, and the computed ones.
@@ -613,6 +629,7 @@ fn field_attributes(attrs: &[Attribute]) -> syn::Result<FieldAttributes> {
 #[derive(Default)]
 struct StructAttributes {
     table: Option<LitStr>,
+    schema: Option<LitStr>,
     /// Whether the table is a view, which someone else creates.
     is_view: bool,
     indexes: Vec<Index>,
@@ -632,6 +649,9 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<StructAttributes> {
                 found.table = Some(meta.value()?.parse()?);
                 found.is_view = true;
                 Ok(())
+            } else if meta.path.is_ident("schema") {
+                found.schema = Some(meta.value()?.parse()?);
+                Ok(())
             } else if meta.path.is_ident("index") || meta.path.is_ident("unique") {
                 found.indexes.push(Index::parse(&meta, meta.path.is_ident("unique"))?);
                 Ok(())
@@ -646,7 +666,7 @@ fn struct_attributes(attrs: &[Attribute]) -> syn::Result<StructAttributes> {
                 found.checks.push((name, content.parse()?));
                 Ok(())
             } else {
-                Err(meta.error("expected `table = \"...\"`, `view = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`"))
+                Err(meta.error("expected `table = \"...\"`, `view = \"...\"`, `schema = \"...\"`, `index(...)`, `unique(...)`, `foreign_key(...)` or `check(\"name\", \"condition\")`"))
             }
         })?;
     }

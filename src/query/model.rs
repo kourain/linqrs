@@ -29,6 +29,8 @@ pub struct QueryModel {
     /// Whether a context leaves the entities the query returns untracked, set by
     /// `as_no_tracking`. Translators ignore it.
     pub no_tracking: bool,
+    /// The comments of the query, from `tag_with`.
+    pub tags: Vec<String>,
     /// The parts of `filter` that `ignore_query_filters` tells apart.
     pub(crate) query_filters: QueryFilters,
     /// What relates to the entities in `source`, by the position of their table.
@@ -49,6 +51,7 @@ impl QueryModel {
             skip: None,
             take: None,
             no_tracking: false,
+            tags: Vec::new(),
             query_filters: QueryFilters::default(),
             relations: Vec::new(),
         }
@@ -194,6 +197,47 @@ impl QueryModel {
 
 #[cfg(feature = "sql")]
 impl QueryModel {
+    /// The comments of the query and of those in it, each once.
+    pub(crate) fn all_tags(&self) -> Vec<&str> {
+        fn of_source<'m>(source: &'m Source, tags: &mut Vec<&'m str>) {
+            match source {
+                Source::Table { .. } | Source::Sql { .. } => {}
+                Source::Elements { list, .. } => of_node(list, tags),
+                Source::Subquery { query, .. } => of_query(query, tags),
+                Source::Join { left, right, on, .. } => {
+                    of_source(left, tags);
+                    of_source(right, tags);
+                    on.iter().for_each(|on| of_node(on, tags));
+                }
+                Source::Compound { left, right, .. } => {
+                    of_query(left, tags);
+                    of_query(right, tags);
+                }
+            }
+        }
+
+        fn of_node<'m>(node: &'m Node, tags: &mut Vec<&'m str>) {
+            if let Node::Subquery(query) | Node::Exists { query, .. } | Node::InQuery { query, .. } = node {
+                of_query(query, tags);
+            }
+            node.children().into_iter().for_each(|child| of_node(child, tags));
+        }
+
+        fn of_query<'m>(query: &'m QueryModel, tags: &mut Vec<&'m str>) {
+            of_source(&query.source, tags);
+            tags.extend(query.tags.iter().map(String::as_str));
+            let conditions = query.filter.iter().chain(&query.having);
+            let values = query.group_by.iter().chain(query.projection.iter().flatten());
+            conditions.chain(values).chain(query.ordering.iter().map(|(key, _)| key)).for_each(|node| of_node(node, tags));
+        }
+
+        let mut tags = Vec::new();
+        of_query(self, &mut tags);
+        let mut seen = std::collections::HashSet::new();
+        tags.retain(|tag| seen.insert(*tag));
+        tags
+    }
+
     /// Whether the query, or one in it, reads the elements of a list in a document.
     pub(crate) fn has_elements(&self) -> bool {
         fn is_in(node: &Node) -> bool {

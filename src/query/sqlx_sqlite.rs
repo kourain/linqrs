@@ -228,9 +228,6 @@ mod shared {
             schema::find_history()
         }
 
-        fn read_history() -> SqlQuery {
-            schema::read_history()
-        }
 
         fn find_table(name: &str) -> SqlQuery {
             find_table(name)
@@ -311,7 +308,7 @@ mod shared {
     /// returns whether there was anything to change. The first table and the first migration create
     /// the database.
     async fn change_schema(shared: &SharedConnection<SqliteConnection>, connection: &mut SqliteConnection, change: &SchemaChange<'_>) -> Result<bool, QueryError> {
-        if !matches!(change, SchemaChange::DropAll) {
+        if !matches!(change, SchemaChange::DropAll(_)) {
             use_wal(shared, connection).await?;
         }
         let nested = in_transaction(connection).await?;
@@ -329,7 +326,8 @@ mod shared {
         let changed = match change {
             SchemaChange::Create(tables) => create_missing(connection, tables).await,
             SchemaChange::Migrate(step) => run_migration(connection, *step, unchecked).await,
-            SchemaChange::DropAll => drop_all(connection).await,
+            SchemaChange::Checksums(migrations) => crate::query::async_connection::record_checksums(connection, migrations).await,
+            SchemaChange::DropAll(_) => drop_all(connection).await,
         };
         let changed = end_scope(connection, scope, changed).await;
         if unchecked {

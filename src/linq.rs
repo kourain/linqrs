@@ -1132,7 +1132,7 @@ pub trait Linq: Iterator + Sized {
         Self::Item: Average,
     {
         let (sum, count) = self.fold((0.0, 0usize), |(sum, count), item| (sum + item.to_f64(), count + 1));
-        (count > 0).then(|| sum / count as f64)
+        (count > 0).then_some(sum / count as f64)
     }
 
     // Conversion

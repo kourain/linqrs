@@ -7,7 +7,8 @@
 
 use super::changes::{Plan, Problem, Wishes, Written, is_constant, split};
 use super::layout::{Check, Column, Indexed, Layout, Reference};
-use super::schema::Database;
+use super::schema::{Database, names as names_in};
+use super::table_name::{bare, beside, split as split_schema};
 use super::scaffold::{Model, check, leak, refused};
 use super::{Migration, QueryError, TableSchema};
 
@@ -330,6 +331,51 @@ fn note(old: &[Layout], model: &[Layout]) -> String {
     lines
 }
 
+/// Whether `sql` may read the column `name`.
+fn reads(sql: &str, name: &str) -> bool {
+    names_in(sql).contains(&name.to_lowercase())
+}
+
+/// Drops the checks, computed columns and indexes whose SQL reads a column that gets another name: that still has the old
+/// one, and MySQL and SQL Server refuse the rename meanwhile. What the model has of them is created after it.
+fn drop_readers(tables: &mut [Layout], name: &str, column: &str, database: Database, plan: &mut Plan) {
+    let Some(table) = tables.iter_mut().find(|table| same(&table.name, name)) else {
+        return;
+    };
+    // What reads such a computed column goes with it.
+    let mut gone: Vec<String> = Vec::new();
+    while let Some(computed) = table.columns.iter().find(|other| {
+        let is_reader = |sql: &str| reads(sql, column) || gone.iter().any(|name| reads(sql, name));
+        !contains(&gone, &other.name) && !same(&other.name, column) && other.computed.as_ref().is_some_and(|(sql, _)| is_reader(sql))
+    }) {
+        gone.insert(0, computed.name.clone());
+    }
+    let is_gone = |sql: &str| reads(sql, column) || gone.iter().any(|name| reads(sql, name));
+    let mut drop = |kind: &str, item: &str, sql: String| {
+        plan.changes.push(format!("drop {kind} `{item}` of `{name}`"));
+        plan.notes += &format!("{MARK}drop {kind} | {}\n", joined([name, item], " | "));
+        plan.script.push(sql);
+    };
+    table.indexes.retain(|index| {
+        let is_kept = !index.filter.as_deref().is_some_and(is_gone) && !index.columns.iter().any(|(column, _)| contains(&gone, column));
+        if !is_kept {
+            drop(Indexed::KIND, &index.name, database.drop_index(name, &index.name));
+        }
+        is_kept
+    });
+    table.checks.retain(|check| {
+        let is_kept = !is_gone(&check.condition);
+        if !is_kept {
+            drop(Check::KIND, &check.name, database.drop_check(name, &check.name));
+        }
+        is_kept
+    });
+    for computed in &gone {
+        drop(Column::KIND, computed, format!("ALTER TABLE {} DROP COLUMN {}", database.quote_table(name), database.quote(computed)));
+    }
+    table.columns.retain(|column| !contains(&gone, &column.name));
+}
+
 /// Renames in `tables` what `wishes` says.
 fn renames(tables: &mut [Layout], model: &[Layout], wishes: &Wishes, database: Database) -> Plan {
     let mut plan = Plan::default();
@@ -359,9 +405,10 @@ fn renames(tables: &mut [Layout], model: &[Layout], wishes: &Wishes, database: D
         if !find(model, &table).is_some_and(|model| model.columns.iter().any(|other| same(&other.name, to))) {
             plan.problems.push(Problem::Wish(format!("the model has no column `{table}.{to}`, to which `{from}` is to be renamed.")));
         }
+        drop_readers(tables, &table, &column, database, &mut plan);
         plan.changes.push(format!("rename column `{table}.{column}` to `{to}`"));
         plan.renamed.push((format!("{table}.{to}"), column.clone()));
-        plan.script.push(format!("ALTER TABLE {} RENAME COLUMN {} TO {}", database.quote(&table), database.quote(&column), database.quote(to)));
+        plan.script.push(database.rename_column(&table, &column, to));
         plan.notes += &format!("{MARK}rename column | {}\n", joined([table.as_str(), column.as_str(), to.as_str()], " | "));
         rename_column(tables, &table, &column, to);
     }
@@ -372,6 +419,8 @@ fn renames(tables: &mut [Layout], model: &[Layout], wishes: &Wishes, database: D
 #[derive(Default)]
 struct Script {
     drop_foreign_keys: Vec<String>,
+    /// What SQL Server needs to go before the columns do.
+    drop_first: Vec<String>,
     drop_others: Vec<String>,
     create: Vec<String>,
     alter: Vec<String>,
@@ -411,12 +460,15 @@ fn zero_of(database: Database, sql_type: &str) -> &'static str {
     let (name, size) = type_parts(sql_type);
     match name.trim_end_matches(" unsigned") {
         "tinyint" | "smallint" | "mediumint" | "integer" | "int" | "bigint" | "real" | "double precision" | "numeric" | "year" => "0",
+        "float" | "bit" => "0",
         "boolean" => "FALSE",
-        "uuid" => "'00000000-0000-0000-0000-000000000000'",
+        "uuid" | "uniqueidentifier" => "'00000000-0000-0000-0000-000000000000'",
+        "varbinary" | "binary" if database == Database::SqlServer => "0x",
+        "datetimeoffset" => "'0001-01-01 00:00:00 +00:00'",
         "char" if database == Database::MySql && size == [36] => "'00000000-0000-0000-0000-000000000000'",
         "date" => "'0001-01-01'",
         "timestamp without time zone" if database == Database::MySql => "'1970-01-01 00:00:01'",
-        "timestamp without time zone" | "datetime" => "'0001-01-01 00:00:00'",
+        "timestamp without time zone" | "datetime" | "datetime2" => "'0001-01-01 00:00:00'",
         "timestamp with time zone" => "'0001-01-01 00:00:00+00'",
         "time without time zone" | "interval" => "'00:00:00'",
         "json" | "jsonb" => "'{}'",
@@ -426,17 +478,23 @@ fn zero_of(database: Database, sql_type: &str) -> &'static str {
 
 /// What takes `old` to the tables of `targets`, without those that are `excluded`.
 fn plan(old: &[Layout], targets: &[Target], excluded: &[&str], wishes: &Wishes, database: Database) -> Plan {
-    let is_excluded = |name: &str| excluded.iter().any(|other| same(other, name));
+    let is_excluded = |name: &str| excluded.iter().any(|other| same(&database.table(other), name));
     let (model, zeros): (Vec<Layout>, Vec<&Vec<Option<String>>>) = targets.iter().filter(|(table, _)| !is_excluded(&table.name)).map(|(table, zeros)| (table.clone(), zeros)).unzip();
     // One that is not managed any more stays as it is.
     let old: Vec<Layout> = old.iter().filter(|table| !is_excluded(&table.name)).cloned().collect();
     let mut comparison = Comparison { database, old: &old, model: &model, wishes, used: vec![false; wishes.defaults.len()], plan: Plan::default(), script: Script::default(), suspended: Vec::new() };
+    let is_new = |sql: &String| !old.iter().any(|table| database.create_schema(&table.name).as_ref() == Some(sql));
+    for sql in model.iter().filter_map(|table| database.create_schema(&table.name)).filter(is_new) {
+        if !comparison.script.create.contains(&sql) {
+            comparison.script.create.push(sql);
+        }
+    }
     for (table, zeros) in model.iter().zip(&zeros) {
         match find(&old, &table.name) {
             Some(before) => comparison.compare(before, table, zeros),
             None => {
                 comparison.plan.changes.push(format!("create table `{}`", table.name));
-                comparison.script.create.push(format!("CREATE TABLE {} (\n    {}\n)", database.quote(&table.name), table.parts(database).join(",\n    ")));
+                comparison.script.create.push(format!("CREATE TABLE {} (\n    {}\n)", database.quote_table(&table.name), table.parts(database).join(",\n    ")));
                 comparison.script.add.extend(table.indexes.iter().map(|index| database.create_index(&table.name, index)));
                 comparison.script.add_foreign_keys.extend(table.foreign_keys.iter().map(|key| database.add_foreign_key(&table.name, key)));
             }
@@ -448,8 +506,8 @@ fn plan(old: &[Layout], targets: &[Target], excluded: &[&str], wishes: &Wishes, 
     for ((name, _), _) in wishes.defaults.iter().zip(used).filter(|(_, used)| !used) {
         plan.problems.push(Problem::Wish(format!("`{name}` is given a value for existing rows, but it is no column that is added or that becomes required.")));
     }
-    let Script { drop_foreign_keys, drop_others, create, alter, drop_columns, drop_tables, add, add_foreign_keys } = script;
-    plan.script = [drop_foreign_keys, drop_others, create, alter, drop_columns, drop_tables, add, add_foreign_keys].concat();
+    let Script { drop_foreign_keys, drop_first, drop_others, create, alter, drop_columns, drop_tables, add, add_foreign_keys } = script;
+    plan.script = [drop_foreign_keys, drop_first, drop_others, create, alter, drop_columns, drop_tables, add, add_foreign_keys].concat();
     plan.notes = note(&old, &model);
     plan
 }
@@ -471,7 +529,7 @@ pub(super) fn changes(model: &Model, migrations: &[Migration], wishes: &Wishes, 
     let changed = plan(&tables, &targets, model.excluded, wishes, database);
     check(&changed, for_command)?;
 
-    let mut script = text_of(&[&renamed, &changed]);
+    let mut script = text_of(&[&renamed, &changed], database);
     let notes = renamed.notes.clone() + &changed.notes;
     if !notes.is_empty() {
         script += &format!("\n{NOTE}{notes}");
@@ -490,15 +548,17 @@ pub(super) fn changes(model: &Model, migrations: &[Migration], wishes: &Wishes, 
     let undone = plan(&made, &way_back(&tables, database), model.excluded, &Wishes::way_back(&[]), database);
     let mut restored = tables.clone();
     let unnamed = renames(&mut restored, &old, &back, database);
-    let left = plan(&restored, &way_back(&old, database), model.excluded, &Wishes::default(), database).changes;
-    let problems: Vec<String> = undone.problems.iter().chain(&unnamed.problems).map(|problem| problem.describe(for_command)).chain(left).collect();
-    let down = if problems.is_empty() { Ok(text_of(&[&undone, &unnamed])) } else { Err(problems.join("\n")) };
+    // What read a column by its former name comes back last.
+    let last = plan(&restored, &way_back(&old, database), model.excluded, &Wishes::way_back(&[]), database);
+    let problems: Vec<String> = [&undone, &unnamed, &last].iter().flat_map(|plan| &plan.problems).map(|problem| problem.describe(for_command)).collect();
+    let down = if problems.is_empty() { Ok(text_of(&[&undone, &unnamed, &last], database)) } else { Err(problems.join("\n")) };
     Ok(Written { changes: renamed.changes.into_iter().chain(changed.changes).collect(), script, down })
 }
 
-/// The statements of several plans.
-fn text_of(plans: &[&Plan]) -> String {
-    plans.iter().flat_map(|plan| &plan.script).map(|sql| format!("{sql};\n")).collect()
+/// The statements of several plans. SQL Server reads all of a part at once, in which a column may not be there yet.
+fn text_of(plans: &[&Plan], database: Database) -> String {
+    let end = if database == Database::SqlServer { ";\nGO\n" } else { ";\n" };
+    plans.iter().flat_map(|plan| &plan.script).map(|sql| format!("{sql}{end}")).collect()
 }
 
 impl Model {
@@ -526,7 +586,7 @@ impl<'a> Comparison<'a> {
             // Two tables that go may refer to each other.
             let others = table.foreign_keys.iter().filter(|key| !same(&key.table, &table.name));
             self.script.drop_foreign_keys.extend(others.map(|key| database.drop_foreign_key(&table.name, &key.name)));
-            self.script.drop_tables.push(format!("DROP TABLE {}", database.quote(&table.name)));
+            self.script.drop_tables.push(format!("DROP TABLE {}", database.quote_table(&table.name)));
         }
     }
 
@@ -549,13 +609,18 @@ impl<'a> Comparison<'a> {
 
     fn compare(&mut self, old: &'a Layout, model: &'a Layout, zeros: &[Option<String>]) {
         let (database, name) = (self.database, &model.name);
-        let table = database.quote(name);
+        let table = database.quote_table(name);
         let is_foreign = |column: &Column| model.foreign_keys.iter().any(|key| contains(&key.columns, &column.name));
         let find_in = |columns: &'a [Column], name: &str| columns.iter().find(|column| same(&column.name, name));
         let added: Vec<String> = model.columns.iter().filter(|column| find_in(&old.columns, &column.name).is_none()).map(|column| column.name.clone()).collect();
         // A calculation cannot stay when a column changes that it may read.
         let is_changed = |before: &Column| before.computed.is_none() && find_in(&model.columns, &before.name).is_none_or(|column| !same_type(&before.sql_type, &column.sql_type) || column.computed.is_some());
-        let recalculates = old.columns.iter().any(is_changed);
+        // SQL Server never lets a column that is there count, so that the table is made anew.
+        let is_remade = database == Database::SqlServer && old.columns.iter().any(|before| before.computed.is_none() && !before.is_generated && find_in(&model.columns, &before.name).is_some_and(|column| column.is_generated));
+        let recalculates = is_remade || old.columns.iter().any(is_changed);
+        let mut touched: Vec<&str> = Vec::new();
+        // Computed columns that are dropped and come back, with what drops them and others.
+        let (mut replaced, mut computed_drops): (Vec<&str>, Vec<String>) = (Vec::new(), Vec::new());
         let is_rekeyed = old.key.len() != model.key.len() || !old.key.iter().zip(&model.key).all(|(one, other)| same(one, other));
         // MySQL only counts in a column that is a key at every moment.
         let counts_later = is_rekeyed && database == Database::MySql;
@@ -609,6 +674,9 @@ impl<'a> Comparison<'a> {
                     _ => false,
                 };
                 let is_same = is_alike && same_type(&before.sql_type, &column.sql_type) && before.is_required == column.is_required;
+                if !is_same || recalculates {
+                    touched.push(&column.name);
+                }
                 if !is_same {
                     let (change, reason) = match (&before.computed, &column.computed) {
                         (None, _) => ("make", "a computed column"),
@@ -622,10 +690,16 @@ impl<'a> Comparison<'a> {
                 }
                 match (&before.computed, &column.computed) {
                     // What is computed gives the values.
-                    (Some((_, is_stored)), None) => self.script.alter.extend(database.keep_computed(name, column, *is_stored)),
+                    (Some((_, is_stored)), None) => {
+                        if database == Database::MySql && !is_stored {
+                            replaced.push(&column.name);
+                        }
+                        self.script.alter.extend(database.keep_computed(name, column, *is_stored));
+                    }
                     _ if is_same && !recalculates => {}
                     _ => {
-                        self.script.drop_others.push(format!("ALTER TABLE {table} DROP COLUMN {quoted}"));
+                        replaced.push(&column.name);
+                        computed_drops.push(format!("ALTER TABLE {table} DROP COLUMN {quoted}"));
                         computed_adds.push(format!("ALTER TABLE {table} ADD {}", database.column(column)));
                     }
                 }
@@ -668,6 +742,12 @@ impl<'a> Comparison<'a> {
                     }
                 }
             }
+            if !same_type(&before.sql_type, &column.sql_type) || (before.is_generated, before.is_required) != (column.is_generated, column.is_required) {
+                touched.push(&column.name);
+                if database == Database::SqlServer {
+                    self.suspended.push((name.clone(), column.name.clone()));
+                }
+            }
             let mut before = before.clone();
             let mut column = column.clone();
             if counts_later && before.is_generated {
@@ -705,18 +785,53 @@ impl<'a> Comparison<'a> {
             if counts_later && column.is_generated {
                 self.script.drop_others.extend(database.alter_column(name, column, &Column { is_generated: false, ..column.clone() }));
             }
+            touched.push(&column.name);
             let drop = format!("ALTER TABLE {table} DROP COLUMN {}", database.quote(&column.name));
-            if column.computed.is_some() { self.script.drop_others.push(drop) } else { self.script.drop_columns.push(drop) }
+            if column.computed.is_some() {
+                computed_drops.push(drop);
+            } else {
+                self.script.drop_columns.extend((database == Database::SqlServer).then(|| database.drop_default(name, &column.name)));
+                self.script.drop_columns.push(drop);
+            }
+        }
+        let is_touched = |column: &String| is_remade || touched.iter().any(|name| same(name, column));
+        if is_remade {
+            self.suspended.push((name.clone(), String::new()));
+            self.script.drop_columns.extend(database.remake(model));
+        }
+        if database == Database::SqlServer && !is_rekeyed && old.key.iter().any(is_touched) {
+            self.script.drop_first.push(database.drop_key(name));
+            let add = database.add_key(name, &model.key);
+            if is_remade { self.script.drop_columns.push(add) } else { self.script.alter.push(add) }
+        }
+        // Indexes and checks go and come back when a column of theirs is made anew, and on SQL Server also when it changes.
+        let changing: Vec<&str> = match database {
+            _ if is_remade => old.columns.iter().map(|column| column.name.as_str()).collect(),
+            Database::SqlServer => touched,
+            _ => replaced,
+        };
+        let drops = if database == Database::SqlServer { &mut self.script.drop_first } else { &mut self.script.drop_others };
+        for index in old.indexes.iter().filter(|index| model.indexes.contains(index) && index.reads_any(&changing)) {
+            drops.push(database.drop_index(name, &index.name));
+            self.script.add.push(database.create_index(name, index));
+        }
+        for check in old.checks.iter().filter(|check| model.checks.contains(check) && check.reads_any(&changing)) {
+            drops.push(database.drop_check(name, &check.name));
+            self.script.add.push(format!("ALTER TABLE {table} ADD {}", database.check(check)));
         }
 
         if is_rekeyed {
             self.plan.changes.push(format!("change the primary key of `{name}` from ({}) to ({})", old.key.join(", "), model.key.join(", ")));
-            self.script.drop_others.push(database.drop_key(name));
+            if database == Database::SqlServer {
+                self.script.drop_first.push(database.drop_key(name));
+            } else {
+                self.script.drop_others.push(database.drop_key(name));
+            }
             // The key is there before the columns of the old one go, and after those of the new one come.
             let add = database.add_key(name, &model.key);
             // A column that MySQL counts in comes in one statement with its key.
             let add = if key_parts.is_empty() { add } else { add.replacen(" ADD ", &format!(" {}, ADD ", key_parts.join(", ")), 1) };
-            self.script.alter.push(add);
+            if is_remade { self.script.drop_columns.push(add) } else { self.script.alter.push(add) }
             self.script.alter.extend(counted);
             self.suspended.push((name.clone(), String::new()));
         }
@@ -731,20 +846,24 @@ impl<'a> Comparison<'a> {
             self.suspended.extend(gone.flat_map(|index| &index.columns).map(|(column, _)| (name.clone(), column.clone())));
         }
 
-        self.compare_items(old, model, |table| &table.checks[..], |table, check| format!("ALTER TABLE {} ADD {}", database.quote(table), database.check(check)), Database::drop_check);
-        self.compare_items(old, model, |table| &table.indexes[..], |table, index| database.create_index(table, index), Database::drop_index);
-        self.compare_items(old, model, |table| &table.foreign_keys[..], |table, key| database.add_foreign_key(table, key), Database::drop_foreign_key);
+
+        self.compare_items(old, model, &changing, |table| &table.checks[..], |table, check| format!("ALTER TABLE {} ADD {}", database.quote_table(table), database.check(check)), Database::drop_check);
+        self.compare_items(old, model, &changing, |table| &table.indexes[..], |table, index| database.create_index(table, index), Database::drop_index);
+        self.compare_items(old, model, &changing, |table| &table.foreign_keys[..], |table, key| database.add_foreign_key(table, key), Database::drop_foreign_key);
+        // They go once nothing reads them any more.
+        self.script.drop_others.extend(computed_drops);
     }
 
-    /// Checks, indexes or foreign keys, which are dropped and created and not changed.
-    fn compare_items<T: Noted + Clone + Named>(&mut self, old: &Layout, model: &Layout, items: impl Fn(&Layout) -> &[T], add: impl Fn(&str, &T) -> String, drop: impl Fn(Database, &str, &str) -> String) {
+    /// Checks, indexes or foreign keys, which are dropped and created and not changed. One with none of the columns
+    /// that are `changing` may get another name instead.
+    fn compare_items<T: Noted + Clone + Named>(&mut self, old: &Layout, model: &Layout, changing: &[&str], items: impl Fn(&Layout) -> &[T], add: impl Fn(&str, &T) -> String, drop: impl Fn(Database, &str, &str) -> String) {
         let (database, table) = (self.database, &model.name);
         let is_foreign_key = T::KIND == Reference::KIND;
         let has = |all: &[T], item: &T| all.iter().any(|other| same(other.name(), item.name()));
         let mut new: Vec<&T> = items(model).iter().filter(|item| !items(old).contains(item)).collect();
         for item in items(old).iter().filter(|item| !items(model).contains(item)) {
             // After a rename of its table or column, it only has another name.
-            let renamed = new.iter().position(|other| !has(items(old), other) && item.is_like(other)).filter(|_| !has(items(model), item));
+            let renamed = new.iter().position(|other| !has(items(old), other) && item.is_like(other)).filter(|_| !has(items(model), item) && !item.reads_any(changing));
             if let Some((position, sql)) = renamed.and_then(|position| Some((position, database.rename(T::KIND, table, item.name(), new[position].name())?))) {
                 self.plan.changes.push(format!("rename {} `{}` to `{}`", T::KIND, item.name(), new[position].name()));
                 self.script.drop_others.push(sql);
@@ -755,7 +874,8 @@ impl<'a> Comparison<'a> {
                 self.plan.changes.push(format!("drop {} `{}` of `{table}`", T::KIND, item.name()));
             }
             let sql = drop(database, table, item.name());
-            if is_foreign_key { self.script.drop_foreign_keys.push(sql) } else { self.script.drop_others.push(sql) }
+            let first = database == Database::SqlServer;
+            if is_foreign_key { self.script.drop_foreign_keys.push(sql) } else if first { self.script.drop_first.push(sql) } else { self.script.drop_others.push(sql) }
         }
         for item in new {
             self.plan.changes.push(format!("{} {} `{}` of `{table}`", if has(items(old), item) { "change" } else { "add" }, T::KIND, item.name()));
@@ -768,11 +888,22 @@ impl<'a> Comparison<'a> {
 /// What may be the same but for its name.
 trait Named {
     fn is_like(&self, other: &Self) -> bool;
+
+    /// Whether it has the column `name`, or SQL that may read it.
+    fn reads(&self, name: &str) -> bool;
+
+    fn reads_any(&self, names: &[&str]) -> bool {
+        names.iter().any(|name| self.reads(name))
+    }
 }
 
 impl Named for Check {
     fn is_like(&self, other: &Self) -> bool {
         self.condition == other.condition
+    }
+
+    fn reads(&self, name: &str) -> bool {
+        reads(&self.condition, name)
     }
 }
 
@@ -780,11 +911,19 @@ impl Named for Indexed {
     fn is_like(&self, other: &Self) -> bool {
         Indexed { name: String::new(), ..self.clone() } == Indexed { name: String::new(), ..other.clone() }
     }
+
+    fn reads(&self, name: &str) -> bool {
+        self.columns.iter().any(|(column, _)| same(column, name)) || self.filter.as_deref().is_some_and(|sql| reads(sql, name))
+    }
 }
 
 impl Named for Reference {
     fn is_like(&self, other: &Self) -> bool {
         Reference { name: String::new(), ..self.clone() } == Reference { name: String::new(), ..other.clone() }
+    }
+
+    fn reads(&self, name: &str) -> bool {
+        contains(&self.columns, name)
     }
 }
 
@@ -808,7 +947,6 @@ pub(super) fn type_parts(sql_type: &str) -> (String, Vec<u64>) {
         "float4" => "real",
         "timestamp" => "timestamp without time zone",
         "timestamptz" => "timestamp with time zone",
-        "float" => "real",
         "double" => "double precision",
         "time" => "time without time zone",
         other => other,
@@ -834,9 +972,11 @@ fn widens(from: &str, to: &str) -> bool {
     }
     let is_free = to_size.is_empty();
     match (from.as_str(), to.as_str()) {
-        ("smallint", "integer" | "bigint" | "numeric" | "real" | "double precision") => is_free,
-        ("integer", "bigint" | "numeric" | "double precision") | ("bigint", "numeric") | ("real", "double precision") => is_free,
-        ("date", "timestamp without time zone" | "datetime") => true,
+        ("smallint", "integer" | "bigint" | "numeric" | "real" | "double precision" | "float") => is_free,
+        ("integer", "bigint" | "numeric" | "double precision") | ("bigint", "numeric") | ("real" | "float", "double precision") | ("real", "float") => is_free,
+        ("date", "timestamp without time zone" | "datetime" | "datetime2") => true,
+        ("varbinary", "nvarchar") => false,
+        (_, "nvarchar") => is_free,
         ("varchar" | "char", "varchar") => from_size.first().is_some_and(|from| to_size.first().is_none_or(|to| from <= to)) || is_free,
         ("bytea" | "longblob" | "varbinary" | "longtext", "text") | ("longblob" | "varbinary", "longtext") => false,
         ("varbinary", "longblob") | (_, "text" | "longtext") => true,
@@ -846,49 +986,121 @@ fn widens(from: &str, to: &str) -> bool {
 
 impl Database {
     fn rename_table(self, from: &str, to: &str) -> Vec<String> {
-        let key = |table: &str| self.quote(&format!("PK_{table}"));
-        let table = format!("ALTER TABLE {} RENAME TO {}", self.quote(from), self.quote(to));
-        if self == Database::MySql {
-            return vec![table];
+        let ((schema, old), (new_schema, new)) = (split_schema(from), split_schema(to));
+        let (key, new_key) = (format!("PK_{old}"), format!("PK_{new}"));
+        // It first gets its name where it is, and then moves with all that belongs to it.
+        let renamed = beside(from, &new);
+        let mut statements = Vec::new();
+        if old != new && self == Database::SqlServer {
+            statements.extend([self.rename_object(&self.quote_table(from), &new, ""), self.rename_object(&self.quote_table(&beside(from, &key)), &new_key, "")]);
+        } else if old != new {
+            statements.push(format!("ALTER TABLE {} RENAME TO {}", self.quote_table(from), self.quote(&new)));
+            statements.extend((self != Database::MySql).then(|| format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", self.quote_table(&renamed), self.quote(&key), self.quote(&new_key))));
         }
-        vec![table, format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", self.quote(to), key(from), key(to))]
+        if schema != new_schema {
+            statements.extend(self.create_schema(to));
+            statements.push(self.move_table(&renamed, new_schema.as_deref()));
+        }
+        statements
+    }
+
+    /// Gives a table another schema: `schema`, or the one that the connection uses.
+    fn move_table(self, table: &str, schema: Option<&str>) -> String {
+        let text = |text: &str| text.replace('\'', "''");
+        let table = self.quote_table(table);
+        match (self, schema) {
+            (Database::SqlServer, Some(schema)) => format!("ALTER SCHEMA {} TRANSFER {table}", self.quote(schema)),
+            (Database::SqlServer, None) => format!("DECLARE @move nvarchar(max) = N'ALTER SCHEMA ' + QUOTENAME(SCHEMA_NAME()) + N' TRANSFER {}'; EXEC(@move)", text(&table)),
+            (_, Some(schema)) => format!("ALTER TABLE {table} SET SCHEMA {}", self.quote(schema)),
+            (_, None) => format!("DO '{}'", text(&format!("BEGIN EXECUTE '{}' || quote_ident(current_schema()); END", text(&format!("ALTER TABLE {table} SET SCHEMA "))))),
+        }
+    }
+
+    /// Gives a column, an index or another thing of SQL Server the name `to`, which is not quoted there.
+    fn rename_object(self, from: &str, to: &str, kind: &str) -> String {
+        let text = |text: &str| format!("N'{}'", text.replace('\'', "''"));
+        format!("EXEC sp_rename {}, {}{}", text(from), text(to), if kind.is_empty() { String::new() } else { format!(", N'{kind}'") })
+    }
+
+    fn rename_column(self, table: &str, from: &str, to: &str) -> String {
+        if self == Database::SqlServer {
+            return self.rename_object(&format!("{}.{}", self.quote_table(table), self.quote(from)), to, "COLUMN");
+        }
+        format!("ALTER TABLE {} RENAME COLUMN {} TO {}", self.quote_table(table), self.quote(from), self.quote(to))
+    }
+
+    /// Drops the default of a column of SQL Server, whose name the server may have chosen.
+    fn drop_default(self, table: &str, column: &str) -> String {
+        let text = |text: &str| text.replace('\'', "''");
+        let table = self.quote_table(table);
+        format!(
+            "DECLARE @drop nvarchar(max) = (SELECT N'ALTER TABLE {} DROP CONSTRAINT ' + QUOTENAME(name) FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID(N'{0}') AND COL_NAME(parent_object_id, parent_column_id) = N'{}'); IF @drop IS NOT NULL EXEC(@drop)",
+            text(&table),
+            text(column)
+        )
+    }
+
+    /// Makes a table of SQL Server anew with the columns of `model` that are not computed, and its rows.
+    fn remake(self, model: &Layout) -> Vec<String> {
+        let new = beside(&model.name, &format!("linqrs_new_{}", bare(&model.name)));
+        let columns: Vec<&Column> = model.columns.iter().filter(|column| column.computed.is_none()).collect();
+        let names = columns.iter().map(|column| self.quote(&column.name)).collect::<Vec<_>>().join(", ");
+        let definitions = columns.iter().map(|column| self.column(column)).collect::<Vec<_>>().join(",\n    ");
+        let (table, new_table) = (self.quote_table(&model.name), self.quote_table(&new));
+        vec![
+            format!("CREATE TABLE {new_table} (\n    {definitions}\n)"),
+            format!("SET IDENTITY_INSERT {new_table} ON; INSERT INTO {new_table} ({names}) SELECT {names} FROM {table}; SET IDENTITY_INSERT {new_table} OFF"),
+            format!("DROP TABLE {table}"),
+            self.rename_object(&new_table, &bare(&model.name), ""),
+        ]
     }
 
     /// The statement that only gives a check, an index or a foreign key another name, if there is one.
     fn rename(self, kind: &str, table: &str, from: &str, to: &str) -> Option<String> {
+        if self == Database::SqlServer {
+            let is_index = kind == Indexed::KIND;
+            let from = if is_index { format!("{}.{}", self.quote_table(table), self.quote(from)) } else { self.quote_table(&beside(table, from)) };
+            return Some(self.rename_object(&from, to, if is_index { "INDEX" } else { "" }));
+        }
+        if (self, kind) == (Database::Postgres, Indexed::KIND) {
+            return Some(format!("ALTER INDEX {} RENAME TO {}", self.quote_table(&beside(table, from)), self.quote(to)));
+        }
         let (from, to) = (self.quote(from), self.quote(to));
         if self == Database::MySql {
-            return (kind == Indexed::KIND).then(|| format!("ALTER TABLE {} RENAME INDEX {from} TO {to}", self.quote(table)));
+            return (kind == Indexed::KIND).then(|| format!("ALTER TABLE {} RENAME INDEX {from} TO {to}", self.quote_table(table)));
         }
-        Some(if kind == Indexed::KIND { format!("ALTER INDEX {from} RENAME TO {to}") } else { format!("ALTER TABLE {} RENAME CONSTRAINT {from} TO {to}", self.quote(table)) })
+        Some(format!("ALTER TABLE {} RENAME CONSTRAINT {from} TO {to}", self.quote_table(table)))
     }
 
     fn drop_foreign_key(self, table: &str, name: &str) -> String {
         let kind = if self == Database::MySql { "FOREIGN KEY" } else { "CONSTRAINT" };
-        format!("ALTER TABLE {} DROP {kind} {}", self.quote(table), self.quote(name))
+        format!("ALTER TABLE {} DROP {kind} {}", self.quote_table(table), self.quote(name))
     }
 
     fn drop_check(self, table: &str, name: &str) -> String {
         let kind = if self == Database::MySql { "CHECK" } else { "CONSTRAINT" };
-        format!("ALTER TABLE {} DROP {kind} {}", self.quote(table), self.quote(name))
+        format!("ALTER TABLE {} DROP {kind} {}", self.quote_table(table), self.quote(name))
     }
 
     fn drop_index(self, table: &str, name: &str) -> String {
-        if self == Database::MySql { format!("DROP INDEX {} ON {}", self.quote(name), self.quote(table)) } else { format!("DROP INDEX {}", self.quote(name)) }
+        if matches!(self, Database::MySql | Database::SqlServer) { format!("DROP INDEX {} ON {}", self.quote(name), self.quote_table(table)) } else { format!("DROP INDEX {}", self.quote_table(&beside(table, name))) }
     }
 
     fn drop_key(self, table: &str) -> String {
         if self == Database::MySql {
-            return format!("ALTER TABLE {} DROP PRIMARY KEY", self.quote(table));
+            return format!("ALTER TABLE {} DROP PRIMARY KEY", self.quote_table(table));
         }
-        format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote(table), self.quote(&format!("PK_{table}")))
+        format!("ALTER TABLE {} DROP CONSTRAINT {}", self.quote_table(table), self.quote(&format!("PK_{}", bare(table))))
     }
 
     /// Makes a computed column a common one with the values that it has.
     fn keep_computed(self, table: &str, column: &Column, is_stored: bool) -> Vec<String> {
         let before = Column { default: None, ..column.clone() };
+        if self == Database::SqlServer {
+            return self.replace_column(table, column);
+        }
         if self == Database::MySql {
-            let (table, new) = (self.quote(table), Column { name: format!("linqrs_new_{}", column.name), ..column.clone() });
+            let (table, new) = (self.quote_table(table), Column { name: format!("linqrs_new_{}", column.name), ..column.clone() });
             if is_stored {
                 return vec![format!("ALTER TABLE {table} MODIFY COLUMN {}", self.column(column))];
             }
@@ -902,13 +1114,40 @@ impl Database {
                 format!("ALTER TABLE {table} CHANGE COLUMN {new_name} {}", self.column(column)),
             ];
         }
-        let drop = format!("ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION", self.quote(table), self.quote(&column.name));
+        let drop = format!("ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION", self.quote_table(table), self.quote(&column.name));
         [drop].into_iter().chain(self.alter_column(table, &before, column)).collect()
+    }
+
+    /// Puts a column of SQL Server in the place of the one of the same name, with the values of that.
+    fn replace_column(self, table: &str, column: &Column) -> Vec<String> {
+        let (table_name, name, new) = (self.quote_table(table), self.quote(&column.name), format!("linqrs_new_{}", column.name));
+        let copied = Column { name: new.clone(), is_required: false, is_generated: false, default: None, ..column.clone() };
+        let mut statements = vec![
+            format!("ALTER TABLE {table_name} ADD {}", self.column(&copied)),
+            format!("UPDATE {table_name} SET {} = {name}", self.quote(&new)),
+            self.drop_default(table, &column.name),
+            format!("ALTER TABLE {table_name} DROP COLUMN {name}"),
+            self.rename_column(table, &new, &column.name),
+        ];
+        statements.extend(column.is_required.then(|| format!("ALTER TABLE {table_name} ALTER COLUMN {name} {} NOT NULL", column.sql_type)));
+        statements.extend(column.default.as_ref().map(|default| format!("ALTER TABLE {table_name} ADD DEFAULT {default} FOR {name}")));
+        statements
     }
 
     /// The statements that change `old` into `new`, which has the same name.
     fn alter_column(self, table: &str, old: &Column, new: &Column) -> Vec<String> {
-        let (table_name, name) = (self.quote(table), self.quote(&new.name));
+        let (table_name, name) = (self.quote_table(table), self.quote(&new.name));
+        if self == Database::SqlServer {
+            if old.is_generated && !new.is_generated {
+                return self.replace_column(table, new);
+            }
+            let is_changed = !same_type(&old.sql_type, &new.sql_type) || old.is_required != new.is_required;
+            // One that is new may have got a default for the rows that were there.
+            let drop = (is_changed || old.default != new.default).then(|| self.drop_default(table, &new.name));
+            let alter = is_changed.then(|| format!("ALTER TABLE {table_name} ALTER COLUMN {name} {} {}", new.sql_type, if new.is_required { "NOT NULL" } else { "NULL" }));
+            let default = new.default.as_ref().filter(|_| is_changed || old.default != new.default);
+            return drop.into_iter().chain(alter).chain(default.map(|default| format!("ALTER TABLE {table_name} ADD DEFAULT {default} FOR {name}"))).collect();
+        }
         if self == Database::MySql {
             return if old == new { Vec::new() } else { vec![format!("ALTER TABLE {table_name} MODIFY COLUMN {}", self.column(new))] };
         }

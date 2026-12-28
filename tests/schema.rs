@@ -473,7 +473,7 @@ async fn async_migrations_in_a_transaction_are_part_of_it() {
 
 /// The history as databases hold it.
 const HISTORY: &str =
-    r#"CREATE TABLE "__linqrs_migrations" ("id" TEXT NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#;
+    r#"CREATE TABLE "__linqrs_migrations" ("id" TEXT NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "applied_at" TEXT NOT NULL, "checksum" TEXT)"#;
 
 #[tokio::test]
 async fn the_history_keeps_its_name_and_columns() {
@@ -482,10 +482,11 @@ async fn the_history_keeps_its_name_and_columns() {
     let created: String = db.source().lock().query_row("SELECT sql FROM sqlite_master WHERE name = '__linqrs_migrations'", [], |row| row.get(0)).unwrap();
     assert_eq!(created, HISTORY);
 
-    // Both drivers go on from the history another version left.
+    // Both drivers go on from the history another version left, which had no checksums.
+    const OLD_HISTORY: &str = r#"CREATE TABLE "__linqrs_migrations" ("id" TEXT NOT NULL CONSTRAINT "PK___linqrs_migrations" PRIMARY KEY, "applied_at" TEXT NOT NULL)"#;
     let file = TempFile::new("history");
     let applied = "INSERT INTO __linqrs_migrations VALUES ('20240301_create_users', '2024-03-01 08:00:00')";
-    file.open().execute_batch(&format!("{}; {HISTORY}; {applied}", MIGRATIONS[0].sql())).unwrap();
+    file.open().execute_batch(&format!("{}; {OLD_HISTORY}; {applied}", MIGRATIONS[0].sql())).unwrap();
     assert_eq!(SharedConnection::new(file.open()).migrate(MIGRATIONS).unwrap(), ["20240302_add_email"]);
     let conn = SharedConnection::connect(&file.url()).await.unwrap();
     assert_eq!(conn.migrate_async(MORE).await.unwrap(), ["20240303_create_orders"]);

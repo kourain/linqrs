@@ -2,7 +2,7 @@
 
 `linqrs` gives Rust the data layer that an ASP.NET Core developer knows: a `DbContext` with its tables, LINQ queries, change tracking, `SaveChanges`, `Include` and migrations. It follows Entity Framework Core 10, and every operation that reaches the database has a blocking and an async form. This page sets each part of Entity Framework beside its Rust form, and says where the two differ and why.
 
-Queries run on SQLite, [PostgreSQL](../README.md#postgresql) and [MySQL](../README.md#mysql). The [README](../README.md#running-queries) explains each feature at length, and [LINQ on iterators](linq_iterator.md) covers LINQ on lists in memory.
+Queries run on SQLite, [PostgreSQL](../README.md#postgresql), [MySQL](../README.md#mysql) and [SQL Server](../README.md#sql-server). The [README](../README.md#running-queries) explains each feature at length, and [LINQ on iterators](linq_iterator.md) covers LINQ on lists in memory.
 
 | Part | What it covers |
 | --- | --- |
@@ -31,6 +31,7 @@ linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite-async"] }    # as
 # linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlite"] }        # blocking, with rusqlite
 # linqrs = { path = "../linqrs", features = ["dbctx", "db-postgres"] }      # PostgreSQL, async and blocking
 # linqrs = { path = "../linqrs", features = ["dbctx", "db-mysql"] }         # MySQL, async and blocking
+# linqrs = { path = "../linqrs", features = ["dbctx", "db-sqlserver"] }     # SQL Server, async and blocking
 ```
 
 ```rust
@@ -86,6 +87,7 @@ In the tables below, the C# column leaves out `await`, and the Rust column leave
 | --- | --- | --- |
 | `class AppDb : DbContext`, `DbSet<User> Users` | `#[derive(DbContext)] struct AppDb`, `user: Table<User, S>` | `S` is the source: the type says whether the context is blocking or async. |
 | `UseSqlite("Data Source=app.db")` | `SharedConnection::open("app.db")` or `SharedConnection::connect("sqlite:app.db")` | The first is blocking, the second async. Both create the file if it is missing. |
+| `UseSqlServer("Server=...;Database=...")` | `SharedConnection::connect_sqlserver("Server=...;Database=...")`, `BlockingConnection::open_sqlserver(...)` | The connection string of ADO.NET. Its pool is one that you make: `SqlServerPool::new(...)`. |
 | `AddDbContextPool<AppDb>(...)`, a context for each request | `AppDb::new(SharedConnection::acquire(&pool))` | There is no dependency injection: create the context where the request starts. The connection returns to the pool when the context is dropped. |
 | `db.ChangeTracker.QueryTrackingBehavior = QueryTrackingBehavior.NoTracking` | `AppDb::new(pool)`, with `Table<User, SqlitePool>` | For contexts that mostly read: their queries run at the same time, each on a connection of the pool. They have no tracking, no `save_changes` and no transactions. |
 | A constructor parameter, such as a tenant | `#[db_context(parameter)]` on a field | `new` takes the value after the source. |
@@ -112,7 +114,7 @@ In the tables below, the C# column leaves out `await`, and the Rust column leave
 | `db.Orders.Sum(o => o.Total)`, `Min`, `Max`, `Average` | `db.order.sum_async(\|o\| o.total)`, `db.order.max_async(\|o\| o.total)` | `min`, `max` and `average` of no rows are `None`, where C# throws. An average is an `f64`. |
 | `await foreach (var u in db.Users.AsAsyncEnumerable())` | `db.user.as_stream()` | A `Stream`, read with `StreamExt` of the crate `futures`. The connection is busy until it ends. |
 | `foreach (var u in db.Users)` | `db.user.for_each(\|user\| println!("{}", user.name))` | A closure instead of a loop, so that the connection is free again after it. |
-| `db.Users.ToQueryString()` | `db.user.to_sql(&Sqlite)` | The text and its parameters, also for `Postgres` and `MySql`. |
+| `db.Users.ToQueryString()` | `db.user.to_sql(&Sqlite)` | The text and its parameters, also for `Postgres`, `MySql` and `SqlServer`. |
 
 A query also runs without a context: `User::query()` starts it, and `to_list_on(&connection)` or `to_list_on_async(&pool)` runs it on a connection that you pass.
 
@@ -249,7 +251,7 @@ A context on a `SharedConnection` tracks the entities that its queries return.
 | `db.Users.Update(user)` for an entity that is not tracked | `db.user.update(&user)` | The same: all columns are written. |
 | `db.Users.Remove(user)` | `db.user.remove(&user)` | The same. |
 | `db.SaveChanges()` | `db.save_changes()`, `db.save_changes_async()` | All changes or none. Rows are written in the order that foreign keys and unique indexes need, as in Entity Framework. |
-| New rows are sent together | On PostgreSQL and MySQL, up to 512 rows of one table go in one `INSERT` | Updates and deletes are sent one by one, since the drivers cannot send several statements with values at once. SQLite runs in the process, so there is nothing to save. |
+| New rows are sent together | On a server, up to 512 rows of one table go in one `INSERT` | Updates and deletes are sent one by one, since the drivers cannot send several statements with values at once. SQLite runs in the process, so there is nothing to save. |
 | `db.Users.AsNoTracking()` | `db.user.as_no_tracking()` | The same. |
 | `db.Entry(user).Reload()` | `db.user.reload(&mut user)`, `db.user.reload_async(&mut user)` | It returns `false` when the row is gone. |
 | `db.Entry(user).State = EntityState.Detached` | `db.user.detach(&user)` | The same. |
@@ -336,6 +338,7 @@ The database generates a key that is a single integer, when it is `0`. `[Key]` i
 | Entity Framework | linqrs | Difference and reason |
 | --- | --- | --- |
 | `LogTo(Console.WriteLine)`, `EnableSensitiveDataLogging()` | `db.source().log_to(\|line\| println!("{line}"))`, `log_to_with_values` | They belong to the connection. |
+| `TagWith("Report")`, `TagWithCallSite()` | `tag_with("Report")`, `tag_with_call_site()` | A tag counts once, wherever it is in the query. `translate(&SeaQuery)` leaves tags out. |
 | `AddInterceptors(...)`, `DbCommandInterceptor`, `SaveChangesInterceptor` | `db.source().add_interceptor(...)`, one trait `Interceptor` | It may change a statement, refuse it, and change what a save writes. |
 | `entry.Property("ChangedAt").CurrentValue = now` in `SavingChanges` | `change.set("changed_at", now)` | The row gets it, and the entity in your code does not, since the context cannot reach that. |
 | `entry.State = EntityState.Modified` for a soft delete | `change.update_instead("is_deleted", true)` | The same row is written. |
@@ -394,13 +397,15 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `dotnet ef migrations add AddStars` | `cargo linqrs migrations add add_stars` | It writes an SQL file and not C#. Also `remove`, `list`, `script` and `has-pending-model-changes`. |
 | `dotnet ef database update` | `cargo linqrs database update` | Also `database update add_stars` and `database update 0`, forward or back. The way back is a file `....down.sql` beside the migration. |
 | `Migrator.Migrate("AddStars")` | `db.migrate_to(MIGRATIONS, "add_stars")`, `migrate_to_async` | On the context. |
-| `dotnet ef dbcontext scaffold "..." Npgsql...` | `cargo linqrs dbcontext scaffold postgres://...` | It writes one file, with attributes on the structs. The URL tells the database. |
-| `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For PostgreSQL and MySQL, comments in the migrations are the snapshot. |
+| `dotnet ef dbcontext scaffold "..." Npgsql...` | `cargo linqrs dbcontext scaffold postgres://...` | It writes one file, with attributes on the structs. The URL tells the database. `--schema` and `--table` choose tables, as there. |
+| `db.Database.HasPendingModelChanges()` | `AppDb::has_pending_model_changes(MIGRATIONS)` | It compares with what the migrations make in a database in memory, so there is no model snapshot, and SQL written by hand counts. For the databases on a server, comments in the migrations are the snapshot. |
 | A renamed property | `--rename blogs.title=name` | Entity Framework guesses that it is a rename. Here you say so, since a wrong guess puts the values into another column. |
 | A migration that loses data has a warning | It needs `--allow-data-loss` | So that no table is dropped by accident. |
+| `ToTable("orders", "sales")`, `EnsureSchema("sales")` | `#[entity(table = "orders", schema = "sales")]` | For PostgreSQL and SQL Server. SQLite leaves it out in both. MySQL leaves it out here, while Pomelo refuses it unless told otherwise. `--rename orders=sales.orders` moves a table, like `RenameTable(..., newSchema: "sales")`. |
 | `HasNoKey().ToView("writer_pages")` | `#[entity(view = "writer_pages")]` | The view itself is SQL in a migration, as in Entity Framework. |
 | `ExcludeFromMigrations()` | `#[db_context(exclude_from_migrations("audit"))]` | On the context. |
-| `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. |
+| `dotnet ef migrations script --idempotent` | `cargo linqrs migrations script --idempotent` | Each migration is one block with its record, which is taken back as a whole when it fails, except for changes of tables on MySQL. |
+| `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. It also has a checksum: a migration that was changed after it was applied is an error here, and Entity Framework does not notice. `database update --accept-changes` accepts it. |
 | `[Index(nameof(Name))]`, `HasIndex(...).IsUnique()` | `#[entity(index)]`, `#[entity(unique)]` | On a field, or on the struct for several fields: `#[entity(index(blog_id, descending(stars)))]`. |
 | `HasOne<Blog>().WithMany().HasForeignKey(p => p.BlogId)` | `#[entity(foreign_key = Blog)]` | On the field. The type is checked when the program is compiled. |
 | `HasForeignKey(c => c.CountryCode).HasPrincipalKey(c => c.Code)`, `HasAlternateKey(c => c.Code)` | `#[entity(foreign_key = Country, principal_key = code)]`, and `#[entity(unique)]` on `code` | The alternate key is a unique index and not a unique constraint, `IX_countries_code` and not `AK_countries_code`. Entity Framework refuses to change its value. Here it can change, and the database refuses that while a row refers to it. |
@@ -427,7 +432,7 @@ Each migration runs in a transaction of its own. The names of keys, indexes and 
 
 ## Column types
 
-Values are stored as Entity Framework stores them, on SQLite as text where it has no type, and on PostgreSQL and MySQL with the types of [Npgsql](../README.md#postgresql) and [Pomelo](../README.md#mysql), so an ASP.NET Core application and a Rust one can use the same database.
+Values are stored as Entity Framework stores them, on SQLite as text where it has no type, and on a server with the types of [Npgsql](../README.md#postgresql), [Pomelo](../README.md#mysql) and the provider for [SQL Server](../README.md#sql-server), so an ASP.NET Core application and a Rust one can use the same database.
 
 | .NET | Rust | Difference and reason |
 | --- | --- | --- |
@@ -471,9 +476,9 @@ The README has [the whole list](../README.md#what-is-not-there-yet), with what i
 
 | Entity Framework | Instead |
 | --- | --- |
-| Queries on SQL Server and other databases | `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Dialect` and `Executor` or `AsyncExecutor`. |
+| Oracle, Cosmos DB and other databases | `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Dialect` and `Executor` or `AsyncExecutor`. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
-| `migrations bundle`, `migrations script --idempotent` | The program itself, which calls `migrate`, or `cargo linqrs database update`. |
+| `migrations bundle` | The program itself, which calls `migrate`, or `cargo linqrs database update`. |
 | `HasData(...)` | [`use_seeding`](../README.md#seeding), or `INSERT` in a migration. |
 | `OwnsMany(...)` | `Json<Vec<Item>>`, or an entity with a foreign key. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |

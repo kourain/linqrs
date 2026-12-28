@@ -50,6 +50,7 @@ pub(crate) use sealed::Sealed;
 
 /// How long a statement waits for another connection that writes, on a connection that `open` or `connect` makes:
 /// the default of Microsoft.Data.Sqlite. The drivers wait 5 seconds.
+#[cfg_attr(not(any(feature = "db-postgres", feature = "db-mysql", feature = "db-sqlite", feature = "db-sqlite-async")), allow(dead_code))]
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The statements around a group of statements that are all written or none is.
@@ -85,7 +86,7 @@ impl Scope {
     };
 
     /// A change of the schema inside a transaction of the caller.
-    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async", feature = "db-postgres"))]
+    #[cfg(any(feature = "db-sqlite", feature = "db-sqlite-async", feature = "db-postgres", feature = "db-sqlserver"))]
     pub(crate) const SCHEMA: Scope = Scope {
         begin: "SAVEPOINT linqrs_schema",
         commit: "RELEASE SAVEPOINT linqrs_schema",

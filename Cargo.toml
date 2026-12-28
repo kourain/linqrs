@@ -1,6 +1,6 @@
 [package]
 name = "linqrs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["kourain <maiquyen16503@gmail.com>"]
 license = "MIT"
@@ -14,7 +14,7 @@ doctest = false
 default = []
 # `Queryable`, `#[derive(Entity)]` and the `query!` and `expr!` macros, without a translator.
 query = ["dep:linqrs_macros"]
-# The built-in translator: SQL text for PostgreSQL, SQLite and MySQL.
+# The built-in translator: SQL text for PostgreSQL, SQLite, MySQL and SQL Server.
 sql = ["query"]
 # Translation into `sea_query::SelectStatement`, for SeaORM and sea-query users.
 sea-query = ["query", "dep:sea-query"]
@@ -27,6 +27,8 @@ db-sqlite-async = ["_async", "sqlx/sqlite", "dep:rusqlite"]
 db-postgres = ["_async", "sqlx/postgres"]
 # Runs queries on MySQL through `sqlx`, async on the Tokio runtime and blocking.
 db-mysql = ["_async", "sqlx/mysql"]
+# Runs queries on SQL Server through `tiberius`, async on the Tokio runtime and blocking.
+db-sqlserver = ["_async", "dep:tiberius", "dep:tokio-util", "tokio/net"]
 # What every driver on `sqlx` needs. Not for use on its own.
 _async = ["sql", "dep:sqlx", "dep:tokio", "dep:futures-core", "dep:async-stream"]
 # Date and time columns of the crate time, stored as text in the formats of Entity Framework on SQLite.
@@ -53,8 +55,10 @@ sqlx = { version = "0.9.1", optional = true, default-features = false, features 
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "time"] }
 futures-core = { version = "0.3.34", optional = true }
 async-stream = { version = "0.3.6", optional = true }
+tiberius = { version = "0.13.0", optional = true, features = ["sql-browser-tokio"] }
+tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 time = { version = "0.3.55", optional = true, default-features = false, features = ["macros", "parsing"] }
-uuid = { version = "1.29.3", optional = true, default-features = false, features = ["std"] }
+uuid = { version = "1.30.0", optional = true, default-features = false, features = ["std"] }
 rust_decimal = { version = "1.43.0", optional = true, default-features = false, features = ["std"] }
 enumflags2 = { version = "0.7.12", optional = true }
 serde = { version = "1", optional = true, features = ["derive"] }

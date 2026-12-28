@@ -1,5 +1,5 @@
 use super::stored_times::{DAY, date_time_text, parse_date_time, parse_interval};
-use super::{DateMath, DatePart, DurationUnit, Function, JsonFunction, NumberType, StoreType, Value, ValueKind};
+use super::{DateMath, DatePart, DurationUnit, Function, JsonFunction, LikeKind, NumberType, StoreType, Value, ValueKind};
 
 /// SQL syntax that differs between databases.
 pub trait Dialect {
@@ -12,6 +12,28 @@ pub trait Dialect {
     /// assert_eq!(MySql.quote_identifier("a`b"), "`a``b`");
     /// ```
     fn quote_identifier(&self, name: &str) -> String;
+
+    /// Whether a database has schemas for its tables. If not, the names of tables are written without theirs.
+    fn has_schemas(&self) -> bool {
+        true
+    }
+
+    /// Quotes the name of a table as [`Entity::TABLE`](super::Entity::TABLE) has it, with its schema.
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, Sqlite, SqlServer};
+    ///
+    /// assert_eq!(Postgres.quote_table("sales.orders"), r#""sales"."orders""#);
+    /// assert_eq!(SqlServer.quote_table("orders"), "[orders]");
+    /// assert_eq!(Sqlite.quote_table("sales.orders"), r#""orders""#);
+    /// ```
+    fn quote_table(&self, table: &str) -> String {
+        let (schema, name) = super::table_name::split(table);
+        match schema.filter(|_| self.has_schemas()) {
+            Some(schema) => format!("{}.{}", self.quote_identifier(&schema), self.quote_identifier(&name)),
+            None => self.quote_identifier(&name),
+        }
+    }
 
     /// The placeholder for the parameter at `index`, counted from 1.
     ///
@@ -149,6 +171,84 @@ pub trait Dialect {
     fn json_elements(&self, list: &str, value: &str) -> Option<String> {
         let _ = (list, value);
         None
+    }
+
+    /// Whether a comparison is a value, which a column can hold. SQL Server has only the numbers 1 and 0 of the type `BIT`, so
+    /// that a condition becomes a `CASE` where a value is needed, and a value is compared with 1 where a condition is.
+    fn has_booleans(&self) -> bool {
+        true
+    }
+
+    /// Whether a query in the `FROM` of another one needs a name for each of its columns and has no order of its own.
+    fn has_strict_subqueries(&self) -> bool {
+        false
+    }
+
+    /// Whether `(a, b) IN (SELECT ...)` compares several columns.
+    fn compares_tuples(&self) -> bool {
+        true
+    }
+
+    /// Whether the type of a parameter that is `NULL` fits every column. If not, the statement says `NULL`.
+    fn binds_null(&self) -> bool {
+        true
+    }
+
+    /// Whether what a change returns stands before its rows, as `OUTPUT INSERTED."id"`, and not after them as `RETURNING "id"`.
+    fn returns_before_rows(&self) -> bool {
+        false
+    }
+
+    /// The `INSERT` of a row into `table`, whose key the program has chosen although the database generates it.
+    fn with_chosen_key(&self, table: &str, insert: String) -> String {
+        let _ = table;
+        insert
+    }
+
+    /// What comes after `SELECT` for the first `limit` rows, with a space at its end, or `None` for a database that has only
+    /// [`limit_offset`](Self::limit_offset).
+    ///
+    /// ```no_run
+    /// use linqrs::query::{Dialect, Postgres, SqlServer};
+    ///
+    /// assert_eq!((SqlServer.top(5).as_deref(), Postgres.top(5)), (Some("TOP(5) "), None));
+    /// ```
+    fn top(&self, limit: u64) -> Option<String> {
+        let _ = limit;
+        None
+    }
+
+    /// The number of characters in `text`.
+    fn length(&self, text: &str) -> String {
+        format!("{}({text})", self.length_function())
+    }
+
+    /// The position of `part` in `text`, from 1 on, or 0.
+    fn position(&self, text: &str, part: &str) -> String {
+        format!("{}({text}, {part})", self.position_function())
+    }
+
+    /// The condition that `part` is in `text`.
+    fn contains(&self, text: &str, part: &str) -> String {
+        format!("{} > 0", self.position(text, part))
+    }
+
+    /// The pattern of `LIKE` for `text` at the place that `kind` tells, whose wildcards [`like_escape`](Self::like_escape)
+    /// takes for letters.
+    fn like_pattern(&self, kind: LikeKind, text: &str) -> String {
+        kind.pattern(text)
+    }
+
+    /// The remainder of `left / right` with the sign of `left`, when the operator `%` does not calculate it for `of`.
+    fn remainder(&self, left: &str, right: &str, of: StoreType) -> Option<String> {
+        let _ = (left, right, of);
+        None
+    }
+
+    /// The same as [`typed_placeholder`](Self::typed_placeholder) for a `value` that is known.
+    fn typed_value(&self, placeholder: &str, value: &Value, of: StoreType) -> String {
+        let _ = value;
+        self.typed_placeholder(placeholder, of)
     }
 
     /// What comes after `SELECT` in a subquery that reads the elements of a list, also in one of its own, with a space at
@@ -663,6 +763,10 @@ impl Dialect for Sqlite {
         quote_with(name, '"')
     }
 
+    fn has_schemas(&self) -> bool {
+        false
+    }
+
     fn placeholder(&self, _index: usize) -> String {
         "?".to_owned()
     }
@@ -795,6 +899,11 @@ pub struct MySql;
 impl Dialect for MySql {
     fn quote_identifier(&self, name: &str) -> String {
         quote_with(name, '`')
+    }
+
+    // What is a schema elsewhere is a database there.
+    fn has_schemas(&self) -> bool {
+        false
     }
 
     fn placeholder(&self, _index: usize) -> String {
@@ -1027,4 +1136,310 @@ impl Dialect for MySql {
             _ => Postgres.limit_offset(limit, offset),
         }
     }
+}
+
+/// SQL Server: `[identifiers]`, `@P1` placeholders, `TOP` and `OFFSET ... FETCH`, and conditions that are no values. It needs
+/// SQL Server 2022 for `min` and `max` of two values and for `set` in a JSON document, and 2017 for the rest.
+///
+/// ```no_run
+/// use linqrs::query::{Entity, Queryable, SqlServer};
+///
+/// #[derive(Entity)]
+/// #[entity(table = "users")]
+/// struct User { id: i64, name: String }
+///
+/// let sql = linqrs::query!(User::query().where_(|u| u.id > 3).take(2)).to_sql(&SqlServer);
+/// assert_eq!(sql.sql, "SELECT TOP(2) [id], [name] FROM [users] WHERE [id] > @P1");
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SqlServer;
+
+/// A number that T-SQL would take for a decimal when it is written as it is.
+fn big(number: i64) -> String {
+    format!("CAST({number} AS BIGINT)")
+}
+
+/// A whole number of microseconds that is added to a date, in parts that `DATEADD` can take.
+fn moved(date: &str, sign: &str, by: &str, has_date: bool) -> String {
+    let days = if has_date { format!("DATEADD(DAY, {sign}(({by}) / {}), {date})", big(DAY)) } else { date.to_owned() };
+    let seconds = format!("DATEADD(SECOND, {sign}((({by}) / {}) % 86400), {days})", big(1_000_000));
+    format!("DATEADD(MICROSECOND, {sign}(({by}) % {}), {seconds})", big(1_000_000))
+}
+
+impl Dialect for SqlServer {
+    fn quote_identifier(&self, name: &str) -> String {
+        format!("[{}]", name.replace(']', "]]"))
+    }
+
+    fn placeholder(&self, index: usize) -> String {
+        format!("@P{index}")
+    }
+
+    fn concat(&self, left: &str, right: &str) -> String {
+        format!("{left} + {right}")
+    }
+
+    fn has_booleans(&self) -> bool {
+        false
+    }
+
+    fn has_strict_subqueries(&self) -> bool {
+        true
+    }
+
+    fn compares_tuples(&self) -> bool {
+        false
+    }
+
+    fn binds_null(&self) -> bool {
+        false
+    }
+
+    fn returns_before_rows(&self) -> bool {
+        true
+    }
+
+    fn with_chosen_key(&self, table: &str, insert: String) -> String {
+        // It is an error for a table that numbers nothing.
+        let when = format!("IF OBJECTPROPERTY(OBJECT_ID(N'{}'), 'TableHasIdentity') = 1 SET IDENTITY_INSERT {table}", table.replace('\'', "''"));
+        format!("{when} ON; {}; {when} OFF", insert.trim_end_matches(';'))
+    }
+
+    fn top(&self, limit: u64) -> Option<String> {
+        Some(format!("TOP({limit}) "))
+    }
+
+    fn limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> String {
+        match (limit, offset) {
+            (Some(limit), Some(offset)) => format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"),
+            (None, Some(offset)) => format!(" OFFSET {offset} ROWS"),
+            (Some(limit), None) => format!(" OFFSET 0 ROWS FETCH NEXT {limit} ROWS ONLY"),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// `LEN` does not count the spaces at the end.
+    fn length(&self, text: &str) -> String {
+        format!("(LEN(({text}) + N'.') - 1)")
+    }
+
+    fn length_function(&self) -> &'static str {
+        "LEN"
+    }
+
+    fn position_function(&self) -> &'static str {
+        "CHARINDEX"
+    }
+
+    /// An empty text is at the start of every other one, which `CHARINDEX` does not know.
+    fn position(&self, text: &str, part: &str) -> String {
+        format!("CASE WHEN DATALENGTH({part}) = 0 AND {text} IS NOT NULL THEN 1 ELSE CHARINDEX({part}, {text}) END")
+    }
+
+    fn contains(&self, text: &str, part: &str) -> String {
+        format!("{} > 0", self.position(text, part))
+    }
+
+    fn substring(&self, text: &str, start: &str, length: &str) -> String {
+        format!("SUBSTRING({text}, {start}, {length})")
+    }
+
+    /// `[` begins a set of letters there.
+    fn like_pattern(&self, kind: LikeKind, text: &str) -> String {
+        kind.pattern(text).replace('[', "\\[")
+    }
+
+    fn random_function(&self) -> &'static str {
+        "NEWID"
+    }
+
+    fn cast(&self, operand: &str, from: NumberType, to: NumberType) -> Option<String> {
+        let name = match to {
+            NumberType::SmallInt => "SMALLINT",
+            NumberType::Integer => "INT",
+            NumberType::BigInt => "BIGINT",
+            NumberType::Real => "REAL",
+            NumberType::Double => "FLOAT",
+            NumberType::Decimal => "DECIMAL(38, 10)",
+        };
+        (from != to).then(|| format!("CAST({operand} AS {name})"))
+    }
+
+    fn remainder(&self, left: &str, right: &str, of: StoreType) -> Option<String> {
+        matches!(of, StoreType::Float32 | StoreType::Float64).then(|| format!("(({left}) - ({right}) * ROUND(({left}) / ({right}), 0, 1))"))
+    }
+
+    fn sum(&self, argument: &str, of: StoreType) -> String {
+        match of {
+            StoreType::Int16 | StoreType::Int32 => format!("SUM(CAST({argument} AS BIGINT))"),
+            _ => format!("SUM({argument})"),
+        }
+    }
+
+    fn average(&self, argument: &str) -> String {
+        format!("AVG(CAST({argument} AS FLOAT))")
+    }
+
+    fn join_text(&self, text: &str, separator: &str) -> String {
+        format!("STRING_AGG(CAST({text} AS NVARCHAR(MAX)), {separator})")
+    }
+
+    fn function(&self, function: Function, operands: &[&str], _of: StoreType) -> Option<String> {
+        Some(match (function, operands) {
+            (Function::Round, [number]) => format!("ROUND({number}, 0)"),
+            (Function::Truncate, [number]) => format!("ROUND({number}, 0, 1)"),
+            (Function::Ln, [number]) => format!("LOG({number})"),
+            (Function::Atan2, [y, x]) => format!("ATN2({y}, {x})"),
+            // It has the type of the base.
+            (Function::Power, [base, exponent]) => format!("POWER(CAST({base} AS FLOAT), {exponent})"),
+            _ => return None,
+        })
+    }
+
+    fn date_part(&self, part: DatePart, operand: &str, kind: ValueKind) -> String {
+        let operand = if kind == ValueKind::Instant { format!("SWITCHOFFSET({operand}, '+00:00')") } else { operand.to_owned() };
+        let call = |name: &str| format!("DATEPART({name}, {operand})");
+        match part {
+            DatePart::Year => call("YEAR"),
+            DatePart::Month => call("MONTH"),
+            DatePart::Day => call("DAY"),
+            DatePart::Ordinal => call("DAYOFYEAR"),
+            // The language of the connection decides which day is the first one.
+            DatePart::Weekday => format!("(({} + @@DATEFIRST - 1) % 7)", call("WEEKDAY")),
+            DatePart::Hour => call("HOUR"),
+            DatePart::Minute => call("MINUTE"),
+            DatePart::Second => call("SECOND"),
+            DatePart::Millisecond => call("MILLISECOND"),
+            DatePart::Microsecond => call("MICROSECOND"),
+            DatePart::Nanosecond => call("NANOSECOND"),
+            DatePart::Date => format!("CAST({operand} AS DATE)"),
+            DatePart::Time => format!("CAST({operand} AS TIME)"),
+        }
+    }
+
+    fn date_math(&self, math: DateMath, operands: &[&str], of: StoreType) -> Option<String> {
+        let moved = |date: &str, sign: &str, by: &str| match of {
+            // Rust counts whole days.
+            StoreType::Date => format!("DATEADD(DAY, {sign}(({by}) / {}), {date})", big(DAY)),
+            StoreType::Time => moved(date, sign, by, false),
+            _ => moved(date, sign, by, true),
+        };
+        let units = |unit: DurationUnit| big(unit.ticks() / 10);
+        Some(match (math, operands) {
+            (DateMath::After, [date, by]) => moved(date, "", by),
+            (DateMath::Before, [date, by]) => moved(date, "-", by),
+            (DateMath::Between, [end, start]) => match of {
+                StoreType::Date => format!("(CAST(DATEDIFF(DAY, {start}, {end}) AS BIGINT) * {})", big(DAY)),
+                _ => format!("DATEDIFF_BIG(MICROSECOND, {start}, {end})"),
+            },
+            (DateMath::AddMonths, [date, months]) => format!("DATEADD(MONTH, {months}, {date})"),
+            (DateMath::AddDurations, [left, right]) => format!("({left} + {right})"),
+            (DateMath::SubtractDurations, [left, right]) => format!("({left} - {right})"),
+            (DateMath::Of(unit), [number]) => format!("(CAST({number} AS BIGINT) * {})", units(unit)),
+            (DateMath::Whole(unit), [duration]) => format!("(({duration}) / {})", units(unit)),
+            (DateMath::Seconds, [duration]) => format!("(CAST({duration} AS FLOAT) / 1000000)"),
+            _ => return None,
+        })
+    }
+
+    /// A duration is a number of microseconds there.
+    fn microseconds(&self, operand: &str) -> Option<String> {
+        Some(operand.to_owned())
+    }
+
+    fn parameter(&self, value: Value, of: StoreType) -> Value {
+        match (&value, of) {
+            (Value::Text(text), StoreType::Duration) => parse_interval(text).map_or(value, Value::Int),
+            _ => value,
+        }
+    }
+
+    fn typed_placeholder(&self, placeholder: &str, of: StoreType) -> String {
+        let name = match of {
+            StoreType::Decimal => "DECIMAL(38, 18)",
+            StoreType::Date => "DATE",
+            StoreType::Time => "TIME",
+            StoreType::DateTime => "DATETIME2",
+            StoreType::Instant => "DATETIMEOFFSET",
+            StoreType::Uuid => "UNIQUEIDENTIFIER",
+            _ => return placeholder.to_owned(),
+        };
+        format!("CAST({placeholder} AS {name})")
+    }
+
+    /// The digits of a decimal decide how many a calculation with it has.
+    fn typed_value(&self, placeholder: &str, value: &Value, of: StoreType) -> String {
+        if let (StoreType::Decimal, Value::Text(text)) = (of, value) {
+            let digits = text.bytes().filter(u8::is_ascii_digit).count();
+            let scale = text.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+            if (1..=38).contains(&digits) && scale <= digits {
+                return format!("CAST({placeholder} AS DECIMAL({digits}, {scale}))");
+            }
+        }
+        self.typed_placeholder(placeholder, of)
+    }
+
+    fn json_elements(&self, list: &str, _value: &str) -> Option<String> {
+        Some(format!("OPENJSON({list})"))
+    }
+
+    fn json(&self, function: JsonFunction, operands: &[&str], of: StoreType) -> Option<String> {
+        let typed = |text: String| match of {
+            StoreType::Bool => format!("CAST({text} AS BIT)"),
+            StoreType::Int16 => format!("CAST({text} AS SMALLINT)"),
+            StoreType::Int32 => format!("CAST({text} AS INT)"),
+            StoreType::Int64 => format!("CAST({text} AS BIGINT)"),
+            StoreType::Float32 => format!("CAST({text} AS REAL)"),
+            StoreType::Float64 => format!("CAST({text} AS FLOAT)"),
+            StoreType::Duration => text,
+            _ => self.typed_placeholder(&text, of),
+        };
+        Some(match (function, operands) {
+            // An element is a text there, whatever it is in the list.
+            (JsonFunction::Element, [element]) => typed((*element).to_owned()),
+            (JsonFunction::Value, [document, path]) if of == StoreType::Json => format!("JSON_QUERY({document}, {path})"),
+            (JsonFunction::Value, [document, path]) => typed(format!("JSON_VALUE({document}, {path})")),
+            (JsonFunction::Contains, [list, element]) => format!(
+                "CAST(CASE WHEN EXISTS (SELECT 1 FROM OPENJSON({list}) AS l INNER JOIN OPENJSON(N'[' + {element} + N']') AS e ON l.type = e.type AND l.value = e.value COLLATE Latin1_General_100_BIN2) THEN 1 ELSE 0 END AS BIT)"
+            ),
+            (JsonFunction::Length, [list]) => format!("CASE WHEN {list} IS NOT NULL THEN (SELECT COUNT(*) FROM OPENJSON({list})) END"),
+            (JsonFunction::Set, [document, path, value]) => {
+                let quoted = |text: &str| format!("N'\"' + STRING_ESCAPE({text}, 'json') + N'\"'");
+                let part = match of {
+                    StoreType::Json => (*value).to_owned(),
+                    StoreType::Bool => format!("CASE {value} WHEN 1 THEN N'true' WHEN 0 THEN N'false' END"),
+                    StoreType::Int16 | StoreType::Int32 | StoreType::Int64 => format!("CAST({value} AS NVARCHAR(20))"),
+                    // With all 17 digits.
+                    StoreType::Float32 | StoreType::Float64 => format!("CONVERT(NVARCHAR(50), CAST({value} AS FLOAT), 3)"),
+                    StoreType::Decimal | StoreType::Uuid => quoted(&format!("LOWER(CAST({value} AS NVARCHAR(50)))")),
+                    _ => quoted(value),
+                };
+                json_with(document, path, &format!("COALESCE({part}, N'null')"))
+            }
+            _ => return None,
+        })
+    }
+
+    fn json_with_parts(&self, document: &str, parts: &[(&str, &str)], whole: &str) -> Option<String> {
+        let has: Vec<String> = parts
+            .iter()
+            .map(|(path, _)| {
+                let path = path.trim_matches('\'');
+                let last = last_step(path).unwrap_or(1);
+                let name = path[last..].trim_start_matches('.').trim_matches('"');
+                format!("EXISTS (SELECT 1 FROM OPENJSON({document}, '{}') WHERE [key] = N'{name}' COLLATE Latin1_General_100_BIN2)", &path[..last])
+            })
+            .collect();
+        let set = parts.iter().fold(document.to_owned(), |set, (path, value)| json_with(&set, path, value));
+        Some(format!("CASE WHEN {} THEN {set} ELSE {whole} END", has.join(" AND ")))
+    }
+}
+
+/// The JSON document of SQL Server with the document `part` at `path`, unless what is around it is missing. `JSON_MODIFY` only
+/// takes values of SQL, writes numbers with 16 digits, and takes a field away for `NULL`. So it puts a mark there, in whose
+/// place the document comes.
+fn json_with(document: &str, path: &str, part: &str) -> String {
+    const MARK: &str = "\u{1}linqrs here\u{1}";
+    let written = MARK.replace('\u{1}', "\\u0001");
+    format!("REPLACE(JSON_MODIFY({document}, {path}, NCHAR(1) + N'linqrs here' + NCHAR(1)), N'\"{written}\"', {part})")
 }

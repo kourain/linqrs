@@ -13,6 +13,7 @@ use super::entity::HISTORY_TABLE;
 use super::layout;
 use super::schema::{Piece, Step, Token, names, pieces, quote};
 use super::scaffold::{Model, check, leak, refused};
+use super::table_name::{bare, qualified};
 use super::{Migration, QueryError, TableSchema, Value};
 
 /// The tables, views and triggers of a database.
@@ -441,7 +442,7 @@ fn renames(old: &Schema, model: &Schema, wishes: &Wishes) -> Plan {
 
 /// Compares `old`, which the migrations make, with `model`, which `definitions` make.
 fn plan(old: &Schema, model: &Schema, definitions: &[Definition], excluded: &[&str], wishes: &Wishes) -> Plan {
-    let is_excluded = |name: &str| excluded.iter().any(|other| same(other, name));
+    let is_excluded = |name: &str| excluded.iter().any(|other| same(&bare(other), name));
     let mut comparison = Comparison { wishes, used: vec![false; wishes.defaults.len()], plan: Plan::default(), alters: Vec::new(), dropped_indexes: Vec::new(), indexes: Vec::new(), rebuilt: Vec::new() };
     let mut creates = Vec::new();
     let mut created: Vec<&str> = Vec::new();
@@ -518,7 +519,7 @@ impl From<&TableSchema> for Definition {
     fn from(table: &TableSchema) -> Self {
         let columns = table.column_count();
         Definition {
-            name: table.name().to_owned(),
+            name: bare(table.name()),
             create: None,
             parts: table.parts().to_vec(),
             defaults: (0..columns).map(|position| table.default(position).map(str::to_owned)).collect(),
@@ -980,7 +981,7 @@ pub(super) fn found(connection: &Connection) -> rusqlite::Result<Vec<layout::Fou
             // SQLite does not tell the name.
             name: format!("FK_{}_{}_{}", table.name, key.table, key.columns.join("_")),
             columns: key.columns.clone(),
-            table: key.table.clone(),
+            table: qualified(None, &key.table),
             principal: key.principal.clone(),
             on_delete: if key.on_delete == "NO ACTION" { String::new() } else { key.on_delete.clone() },
         };
@@ -991,10 +992,11 @@ pub(super) fn found(connection: &Connection) -> rusqlite::Result<Vec<layout::Fou
         let left_out = table.indexes.iter().filter(|index| !index.is_expressible).map(|index| format!("the index `{}`", index.name.as_deref().unwrap_or_default()));
         let unnamed = parts.checks.iter().filter(|check| check.name.is_none()).map(|check| format!("a check without a name, `{}`", check.condition));
         found.push(layout::Found {
+            schema: String::new(),
             is_view: false,
             left_out: left_out.chain(unnamed).collect(),
             layout: layout::Layout {
-                name: table.name.clone(),
+                name: qualified(None, &table.name),
                 columns: table.columns.iter().map(column).collect(),
                 key: table.key(),
                 foreign_keys: table.foreign_keys.iter().map(reference).collect(),
@@ -1006,7 +1008,7 @@ pub(super) fn found(connection: &Connection) -> rusqlite::Result<Vec<layout::Fou
     for view in schema.objects.iter().filter(|object| object.is_view) {
         let columns = columns(connection, &view.name, &Parts::default())?;
         let column = |column: &Column| layout::Column { name: column.name.clone(), sql_type: column.sql_type.clone(), ..layout::Column::default() };
-        found.push(layout::Found { is_view: true, left_out: Vec::new(), layout: layout::Layout { name: view.name.clone(), columns: columns.iter().map(column).collect(), ..layout::Layout::default() } });
+        found.push(layout::Found { schema: String::new(), is_view: true, left_out: Vec::new(), layout: layout::Layout { name: qualified(None, &view.name), columns: columns.iter().map(column).collect(), ..layout::Layout::default() } });
     }
     Ok(found)
 }

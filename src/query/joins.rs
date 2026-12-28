@@ -446,6 +446,15 @@ fn join(source: Source, position: u8, related: Vec<Joined>, filters: &ContextFil
 
 
 impl Statement<'_> {
+    /// The query that the statement is about.
+    #[cfg(feature = "sql")]
+    pub(crate) fn model(&self) -> &QueryModel {
+        match self {
+            Statement::Select(model) | Statement::Count(model) | Statement::Exists(model) | Statement::NotExists(model) => model,
+            Statement::Contains { model, .. } | Statement::Aggregate { model, .. } => model,
+        }
+    }
+
     /// Calls `translate` with the statement whose navigations are joins.
     pub(crate) fn joined<R>(self, translate: impl FnOnce(Statement<'_>) -> R) -> R {
         match self {

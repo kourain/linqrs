@@ -144,6 +144,20 @@ fn is_transient_on_server(error: &(dyn Error + 'static)) -> bool {
         }
         _ => {}
     }
+    #[cfg(feature = "db-sqlserver")]
+    match error.downcast_ref::<tiberius::error::Error>() {
+        Some(tiberius::error::Error::Io { .. }) => return true,
+        // Those of `SqlServerRetryingExecutionStrategy`: a deadlock, a lock that was waited for too long, a lost connection
+        // and a server without resources.
+        Some(tiberius::error::Error::Server(failure)) => {
+            const CODES: [u32; 52] = [
+                20, 64, 121, 233, 617, 669, 921, 997, 1203, 1204, 1205, 1221, 1222, 1807, 3935, 3960, 3966, 4060, 4221, 8628, 8645, 8651, 9515, 10053, 10054, 10060, 10922, 10928, 10929, 10936, 14355, 17197, 20041, 40143, 40197, 40501,
+                40540, 40613, 41301, 41302, 41305, 41325, 41839, 42108, 42109, 45168, 45169, 45170, 49918, 49919, 49920, 49983,
+            ];
+            return CODES.contains(&failure.code());
+        }
+        _ => {}
+    }
     let _ = error;
     false
 }

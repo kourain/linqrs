@@ -6,6 +6,7 @@
 //! table.
 
 use super::Source;
+use super::table_name::bare;
 
 /// The names of a statement, and the query whose expressions are written now.
 #[derive(Debug, Default)]
@@ -56,7 +57,7 @@ impl Scopes {
                 Names::Numbered(first)
             }
             Source::Table { name, alias: None, .. } => {
-                self.aliases = self.aliases.max(first_alias_beside(name));
+                self.aliases = self.aliases.max(first_alias_beside(&bare(name)));
                 Names::Table(name)
             }
             Source::Subquery { alias: None, .. } | Source::Compound { .. } => Names::Subquery(None),
@@ -103,7 +104,8 @@ impl Scopes {
             return format!("j{position}");
         };
         match &mut self.scopes[scope].names {
-            Names::Table(name) => (*name).to_owned(),
+            // The schema is not part of the name in an expression.
+            Names::Table(name) => bare(name),
             Names::Subquery(number) => {
                 let number = *number.get_or_insert_with(|| {
                     self.aliases += 1;

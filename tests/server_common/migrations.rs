@@ -121,28 +121,6 @@ model! {
     pub struct Blog { #[entity(key)] title: String, id: String, url: Option<String>, #[entity(foreign_key = Author, on_delete = Restrict)] owner_id: Option<i64> }
 }
 
-// Defaults, computed columns and checks.
-model! {
-    fifth { author: Author, blog: Blog, post: Post, }
-    #[entity(table = "authors", check("CK_name", "length(name) > 1"))]
-    pub struct Author { id: i64, name: String }
-    #[entity(table = "blogs")]
-    pub struct Blog { id: i64, title: String, #[entity(default = "none")] url: String, #[entity(default = 5)] stars: i32, #[entity(default_sql = "abs(-2)")] rating: f64, #[entity(computed = "title || '!'")] loud: String }
-    #[entity(table = "posts")]
-    pub struct Post { id: i64, #[entity(default = "empty")] body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, #[entity(computed = "length(body)", stored)] size: Option<i64> }
-}
-
-// The same with other ones.
-model! {
-    sixth { author: Author, blog: Blog, post: Post, }
-    #[entity(table = "authors", check("CK_name", "length(name) > 0"))]
-    pub struct Author { id: i64, name: String }
-    #[entity(table = "blogs", check("CK_stars", "stars < 100"))]
-    pub struct Blog { id: i64, title: String, url: Option<String>, #[entity(default = 6)] stars: i32, rating: f64, #[entity(computed = "title || '?'")] loud: String }
-    #[entity(table = "posts")]
-    pub struct Post { id: i64, body: Option<String>, #[entity(foreign_key = Blog)] blog_id: i64, size: Option<i64>, #[entity(computed = "blog_id * 2")] sum: i64 }
-}
-
 /// Adds the migration to the model `C`, with the values and the consent that it asks for.
 fn add_all<C: DbContext>(folder: &Folder) {
     let mut migration = NewMigration::new(format!("change_{}", folder.migrations().len())).allow_data_loss();
@@ -174,7 +152,7 @@ const TABLES: [&str; 4] = ["authors", "blogs", "posts", "tags"];
 async fn columns(conn: &Shared) -> Vec<(String, Vec<String>)> {
     let mut found = Vec::new();
     for table in TABLES {
-        found.push((table.to_owned(), texts(conn, format!("SELECT column_name FROM information_schema.columns WHERE table_schema = {SCHEMA} AND table_name = '{table}' AND generation_expression IN ('') IS NOT FALSE ORDER BY column_name")).await));
+        found.push((table.to_owned(), texts(conn, COLUMNS.replace("{table}", table)).await));
     }
     found
 }
@@ -218,7 +196,7 @@ async fn change<A: DbContext<Source = Shared>, B: DbContext<Source = Shared>>(so
             };
             if !columns.is_empty() {
                 let values: Vec<String> = columns.iter().map(value).collect();
-                source.execute_sql_async(RawSql::trusted(format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(", "), values.join(", ")))).await.unwrap_or_else(|error| panic!("{name}: {error}"));
+                source.execute_sql_async(RawSql::trusted(INSERT.replace("{table}", table).replace("{columns}", &columns.join(", ")).replace("{values}", &values.join(", ")))).await.unwrap_or_else(|error| panic!("{name}: {error}"));
             }
         }
     }
@@ -377,6 +355,222 @@ async fn names_and_types_change_with_what_is_there() {
     after::Db::add_migration(&folder.0, "data").unwrap();
     assert!(folder.last().starts_with("-- The model has not changed."));
     context.migrate_async(&folder.migrations()).await.unwrap();
+}
+
+model! {
+    read { bill: Bill, }
+    #[entity(table = "bills", check("CK_pair", "doubled >= total"))]
+    pub struct Bill { pub id: i64, #[entity(index, check = "total >= 0")] pub total: i32, #[entity(index, computed = "total * 2", stored)] pub doubled: i32, #[entity(check = "note <> 'x'")] pub note: String, pub base: i32, #[entity(index, check = "later > 0", computed = "base + 1", stored)] pub later: i32 }
+}
+
+model! {
+    read_by_its_new_name { bill: Bill, }
+    #[entity(table = "bills", check("CK_pair", "doubled >= amount"))]
+    pub struct Bill { pub id: i64, #[entity(index, check = "amount >= 0")] pub amount: i64, #[entity(index, computed = "amount * 2", stored)] pub doubled: i64, #[entity(check = "note <> 'x'")] pub note: String, pub base: i32, #[entity(index, check = "later > 0", computed = "base + 2", stored)] pub later: i32 }
+}
+
+/// A column gets another name and type although checks, a computed column and indexes have it, and the way back too.
+#[tokio::test]
+async fn what_reads_a_column_follows_its_new_name() {
+    let (Some(source), Some(target)) = (connect("readers_source").await, connect("readers_target").await) else {
+        return;
+    };
+    let folder = Folder::new();
+    let old = read::Db::new(source.clone());
+    old.ensure_deleted_async().await.unwrap();
+    read::Db::add_migration(&folder.0, "create").unwrap();
+    old.migrate_async(&folder.migrations()).await.unwrap();
+    old.bill.add(&read::Bill { id: 0, total: 4, doubled: 0, note: "n".into(), base: 1, later: 0 });
+    old.save_changes_async().await.unwrap();
+    let start = catalog(&source).await;
+
+    read_by_its_new_name::Db::add_migration(&folder.0, NewMigration::new("rename").rename("bills.total", "amount")).unwrap();
+    let all = folder.migrations();
+    assert!(!read_by_its_new_name::Db::has_pending_model_changes(&all).unwrap() && !all[1].sql().contains("CK_bills_note"), "{}", all[1].sql());
+    let (new, other) = (read_by_its_new_name::Db::new(source.clone()), read_by_its_new_name::Db::new(target.clone()));
+    new.migrate_async(&all).await.unwrap_or_else(|error| panic!("{error}\n{}", all[1].sql()));
+    assert_eq!(query!(new.bill.select(|b| (b.amount, b.doubled, b.later))).to_list_async().await.unwrap(), [(4, 8, 3)]);
+    other.ensure_deleted_async().await.unwrap();
+    other.ensure_created_async().await.unwrap();
+    let without_history = |all: Vec<String>| all.into_iter().filter(|line| !line.contains("__linqrs_migrations")).collect::<Vec<_>>();
+    assert_eq!(without_history(catalog(&source).await), without_history(catalog(&target).await), "{}", all[1].sql());
+
+    new.migrate_to_async(&all, all[0].id()).await.unwrap_or_else(|error| panic!("{error}\n{}", all[1].down().unwrap()));
+    assert_eq!(catalog(&source).await, start, "{}", all[1].down().unwrap());
+    assert_eq!(query!(old.bill.select(|b| (b.total, b.doubled, b.later))).to_list_async().await.unwrap(), [(4, 8, 2)]);
+}
+
+/// What `cargo linqrs` starts: a program that answers the command in its environment. Without one, it is no test.
+#[tokio::test]
+async fn answers_cargo_linqrs() {
+    if let Ok(folder) = std::env::var("LINQRS_TEST_FOLDER") {
+        first::Db::cargo_linqrs_async(folder, async || Ok::<_, QueryError>(first::Db::new(connect("update").await.unwrap()))).await;
+    }
+}
+
+/// Starts such a program for a command.
+fn command(folder: &Folder, command: &[&str]) -> std::process::Child {
+    let mut program = std::process::Command::new(std::env::current_exe().unwrap());
+    program.args(["--exact", "answers_cargo_linqrs", "--nocapture"]).env("LINQRS_TEST_FOLDER", &folder.0).env("LINQRS_COMMAND", command.join("\u{1f}"));
+    program.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+}
+
+/// What it said, and whether it came to its end.
+fn answer(program: std::process::Child) -> (bool, String) {
+    let output = program.wait_with_output().unwrap();
+    (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr))
+}
+
+/// `database update` runs each migration once by its id, however often and from however many programs it is called.
+#[tokio::test]
+async fn database_update_can_run_again_and_again() {
+    let Some(conn) = connect("update").await else {
+        return;
+    };
+    const UP_TO_DATE: &str = "The database is already up to date.";
+    let folder = Folder::new();
+    let context = first::Db::new(conn.clone());
+    context.ensure_deleted_async().await.unwrap();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    // It would leave a second row if it ran twice.
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('once')");
+    let update = |target: &[&str]| answer(command(&folder, &[&["database", "update"], target].concat()));
+    let rows = async || texts(&conn, "SELECT name FROM authors ORDER BY id".into()).await;
+
+    // Several programs at once: together they apply each one once.
+    let running: Vec<_> = (0..4).map(|_| command(&folder, &["database", "update"])).collect();
+    let answers: Vec<_> = running.into_iter().map(answer).collect();
+    assert!(answers.iter().all(|(is_ok, _)| *is_ok), "{answers:#?}");
+    assert_eq!(answers.iter().map(|(_, text)| text.matches("Applied ").count()).sum::<usize>(), 2, "{answers:#?}");
+    for _ in 0..3 {
+        let (is_ok, text) = update(&[]);
+        assert!(is_ok && text.contains(UP_TO_DATE), "{text}");
+    }
+    assert_eq!(rows().await, ["once"]);
+
+    // One from another branch comes later and has an earlier id: only that one runs.
+    folder.write("30000101000000_merged", "INSERT INTO authors (name) VALUES ('merged')");
+    let (is_ok, text) = update(&[]);
+    assert!(is_ok && text.contains("Applied 30000101000000_merged") && !text.contains("_row"), "{text}");
+
+    // One that fails is no part of the history, and runs once it is right.
+    folder.write("30000101000002_wrong", "INSERT INTO authors (name) VALUES ('lost'); INSERT INTO nowhere (name) VALUES ('x')");
+    for _ in 0..2 {
+        let (is_ok, text) = update(&[]);
+        assert!(!is_ok && text.contains("`30000101000002_wrong` failed"), "{text}");
+        assert_eq!(rows().await, ["once", "merged"]);
+    }
+    folder.write("30000101000002_wrong", "INSERT INTO authors (name) VALUES ('right')");
+    assert!(update(&[]).1.contains("Applied 30000101000002_wrong"));
+    assert!(update(&[]).1.contains(UP_TO_DATE));
+    assert_eq!(rows().await, ["once", "merged", "right"]);
+
+    // To one of them, back and forward, also twice.
+    for (id, row) in [("30000101000000_merged", "merged"), ("30000101000001_row", "once"), ("30000101000002_wrong", "right")] {
+        folder.write(&format!("{id}.down"), &format!("DELETE FROM authors WHERE name = '{row}'"));
+    }
+    assert!(update(&["merged"]).1.contains("Took back 30000101000001_row"));
+    assert!(update(&["merged"]).1.contains(UP_TO_DATE));
+    assert_eq!(rows().await, ["merged"]);
+    assert_eq!(update(&[]).1.matches("Applied ").count(), 2);
+    assert!(update(&[]).1.contains(UP_TO_DATE));
+    assert_eq!(rows().await, ["merged", "once", "right"]);
+    assert_eq!(context.applied_migrations_async().await.unwrap().len(), 4);
+
+    // One that was changed after it was applied stops everything, unless only its lines end in another way.
+    let was = std::fs::read_to_string(folder.0.join("30000101000001_row.sql")).unwrap();
+    folder.write("30000101000001_row", &format!("\u{feff}{was}\r\n"));
+    assert!(update(&[]).1.contains(UP_TO_DATE));
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('changed')");
+    folder.write("30000101000003_new", "INSERT INTO authors (name) VALUES ('new')");
+    for target in [&[][..], &["new"], &["row"]] {
+        let (is_ok, text) = update(target);
+        assert!(!is_ok && text.contains("the SQL of `30000101000001_row` was changed after it was applied"), "{text}");
+    }
+    assert_eq!(rows().await, ["merged", "once", "right"]);
+    let (is_ok, text) = update(&["--accept-changes"]);
+    assert!(is_ok && text.contains("Accepted the changes of 30000101000001_row\nApplied 30000101000003_new"), "{text}");
+    assert_eq!(rows().await, ["merged", "once", "right", "new"]);
+    assert!(update(&["--accept-changes"]).1.contains(UP_TO_DATE));
+
+    // It can also be taken back and applied anew.
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('anew')");
+    folder.write("30000101000001_row.down", "DELETE FROM authors WHERE name = 'once'");
+    folder.write("30000101000003_new.down", "DELETE FROM authors WHERE name = 'new'");
+    assert!(update(&["merged"]).0 && update(&[]).0);
+    assert_eq!(rows().await, ["merged", "anew", "right", "new"]);
+
+    // A history from before there were checksums gets them, also from several programs at once, and is safe from then on.
+    context.execute_sql_async(RawSql::trusted("ALTER TABLE __linqrs_migrations DROP COLUMN checksum")).await.unwrap();
+    assert_eq!(context.applied_migrations_async().await.unwrap().len(), 5);
+    let running: Vec<_> = (0..4).map(|_| command(&folder, &["database", "update"])).collect();
+    let answers: Vec<_> = running.into_iter().map(answer).collect();
+    assert!(answers.iter().all(|(is_ok, text)| *is_ok && text.contains(UP_TO_DATE)), "{answers:#?}");
+    folder.write("30000101000001_row", "INSERT INTO authors (name) VALUES ('changed again')");
+    assert!(!update(&[]).0);
+
+    // The script records them too.
+    folder.write("30000101000004_scripted", "INSERT INTO authors (name) VALUES ('scripted')");
+    context.accept_changed_migrations_async(&folder.migrations()).await.unwrap();
+    let script = first::Db::migrations_script(&folder.migrations(), Some("new"), None).unwrap();
+    context.execute_sql_async(RawSql::trusted(script)).await.unwrap();
+    assert!(update(&[]).1.contains(UP_TO_DATE));
+    folder.write("30000101000004_scripted", "INSERT INTO authors (name) VALUES ('other')");
+    assert!(!update(&[]).0);
+}
+
+/// The script that looks into the history can run again, and on a database that has some of the migrations.
+#[tokio::test]
+async fn an_idempotent_script_runs_what_is_not_there() {
+    let Some(conn) = connect("idempotent").await else {
+        return;
+    };
+    let folder = Folder::new();
+    let context = first::Db::new(conn.clone());
+    context.ensure_deleted_async().await.unwrap();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    folder.write("30000101000001_đầu", "-- https://example.org $sql$ $linqrs$ //\nINSERT INTO authors (name) VALUES ('it''s; ok');\nINSERT INTO authors (name) SELECT 'two' FROM authors");
+    folder.write("30000101000001_đầu.down", "DELETE FROM authors");
+    // It reads a table that it has created itself.
+    folder.write("30000101000002_table", "CREATE TABLE extra (id INT NOT NULL);\nINSERT INTO extra (id) VALUES (7) -- without a semicolon");
+    folder.write("30000101000002_table.down", "DROP TABLE extra;");
+    folder.write("30000101000003_empty", "-- Nothing yet.\n");
+    let all = folder.migrations();
+    // The client of MySQL knows `DELIMITER`, and not the server.
+    let run = async |script: String| {
+        let plain: Vec<String> = script.lines().filter(|line| !line.starts_with("DELIMITER")).map(|line| if line.starts_with("END//") { "END;".to_owned() } else { line.to_owned() }).collect();
+        conn.execute_sql_async(RawSql::trusted(plain.join("\n"))).await
+    };
+    let script = |all: &[Migration], from, to| first::Db::idempotent_migrations_script(all, from, to).unwrap();
+    let names = async || texts(&conn, "SELECT name FROM authors ORDER BY id".into()).await;
+
+    context.migrate_async(&all[..1]).await.unwrap();
+    for _ in 0..3 {
+        run(script(&all, None, None)).await.unwrap_or_else(|error| panic!("{error}\n{}", script(&all, None, None)));
+        assert_eq!(names().await, ["it's; ok", "two"]);
+        assert_eq!(context.applied_migrations_async().await.unwrap(), all.iter().map(|migration| migration.id()).collect::<Vec<_>>());
+    }
+    assert!(context.migrate_async(&all).await.unwrap().is_empty(), "the checksums are those of the files");
+
+    // One that fails is taken back and not recorded.
+    folder.write("30000101000004_wrong", "INSERT INTO authors (name) VALUES ('lost');\nINSERT INTO nowhere (id) VALUES (1)");
+    assert!(run(script(&folder.migrations(), None, None)).await.is_err());
+    assert_eq!((names().await.len(), context.applied_migrations_async().await.unwrap().len()), (2, 4));
+
+    // The way back, twice, and there again on an empty database.
+    for name in ["empty", "wrong"] {
+        let id = if name == "empty" { all[3].id() } else { "30000101000004_wrong" };
+        folder.write(&format!("{id}.down"), "");
+    }
+    let every = folder.migrations();
+    for _ in 0..2 {
+        run(script(&every, Some("wrong"), Some("create"))).await.unwrap();
+        assert_eq!((names().await.len(), context.applied_migrations_async().await.unwrap().len()), (0, 1));
+    }
+    context.ensure_deleted_async().await.unwrap();
+    run(script(&all, None, None)).await.unwrap();
+    assert_eq!(names().await.len(), 2);
+    assert!(!first::Db::has_pending_model_changes(&all).unwrap() && context.migrate_async(&all).await.unwrap().is_empty());
 }
 
 /// The script of the migrations does what they do.

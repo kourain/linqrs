@@ -16,7 +16,7 @@ use super::interceptor::{Interceptors, Running};
 use super::row::read_rows;
 use super::layout::Found;
 use super::reverse;
-use super::schema::{SchemaChange, Step, plain, steps};
+use super::schema::{History, SchemaChange, check_schemas, plain};
 use super::shared::{SavepointStatement, Scope, row_of};
 use super::tracker::{Save, TransactionEnd};
 use super::{
@@ -32,9 +32,27 @@ pub enum Group {
     Batch,
 }
 
-/// A connection of `sqlx` to a database that a context can use.
+/// A connection that a pool may lend.
 #[doc(hidden)]
-pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>> + 'static {
+pub trait Lent: Sized + Send + 'static {
+    /// One of a pool, which goes back there when it is dropped.
+    type Lease: DerefMut<Target = Self> + Send;
+
+    /// Closes the connection instead, when it is dropped.
+    fn close_on_drop(lease: &mut Self::Lease);
+}
+
+impl<C: Connection + 'static> Lent for C {
+    type Lease = PoolConnection<C::Database>;
+
+    fn close_on_drop(lease: &mut Self::Lease) {
+        lease.close_on_drop();
+    }
+}
+
+/// A connection to a database that a context can use.
+#[doc(hidden)]
+pub trait AsyncDriver: Lent + SharedDriver<Cell = Mutex<DriverCell<Self>>> {
     type Dialect: Dialect + Send + Sync + 'static;
 
     /// Whether a statement that was sent ends although its future is dropped, so that it must not run again. That
@@ -90,6 +108,11 @@ pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>>
     /// How long a statement may take or wait.
     fn timeout_sql(timeout: Duration) -> String;
 
+    /// Sets that.
+    fn set_timeout(&mut self, timeout: Duration) -> impl Future<Output = Result<(), QueryError>> + Send {
+        self.run(Self::timeout_sql(timeout).into())
+    }
+
     /// Whether `error` says that there is no savepoint to release.
     fn is_released(error: &QueryError) -> bool {
         let _ = error;
@@ -102,8 +125,6 @@ pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>>
     /// Finds the history of the migrations: a row, or none before the first one.
     fn find_history() -> SqlQuery;
 
-    /// Reads the ids in the history, in the order in which they were applied.
-    fn read_history() -> SqlQuery;
 
     /// Finds the table or view `name`: a row, or none.
     fn find_table(name: &str) -> SqlQuery;
@@ -123,12 +144,12 @@ pub trait AsyncDriver: Connection + SharedDriver<Cell = Mutex<DriverCell<Self>>>
 /// A connection of its own, or one borrowed from a pool and given back when the last
 /// clone of the [`SharedConnection`] is dropped.
 #[doc(hidden)]
-pub enum DriverCell<C: Connection> {
+pub enum DriverCell<C: Lent> {
     Owned(C),
-    Pooled(PoolConnection<C::Database>),
+    Pooled(C::Lease),
 }
 
-impl<C: Connection> Deref for DriverCell<C> {
+impl<C: Lent> Deref for DriverCell<C> {
     type Target = C;
 
     fn deref(&self) -> &C {
@@ -139,7 +160,7 @@ impl<C: Connection> Deref for DriverCell<C> {
     }
 }
 
-impl<C: Connection> DerefMut for DriverCell<C> {
+impl<C: Lent> DerefMut for DriverCell<C> {
     fn deref_mut(&mut self) -> &mut C {
         match self {
             DriverCell::Owned(connection) => connection,
@@ -148,12 +169,12 @@ impl<C: Connection> DerefMut for DriverCell<C> {
     }
 }
 
-impl<C: Connection> DriverCell<C> {
+impl<C: Lent> DriverCell<C> {
     /// Gives the connection up. A pooled one that may still be in a transaction must not go back to the pool, where
     /// the next user would write into that transaction.
     pub(crate) fn release(&mut self, dirty: bool) {
         if dirty && let DriverCell::Pooled(connection) = self {
-            connection.close_on_drop();
+            C::close_on_drop(connection);
         }
     }
 }
@@ -266,7 +287,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// db.source().set_command_timeout_async(Duration::from_secs(5)).await?;
     /// ```
     pub async fn set_command_timeout_async(&self, timeout: Duration) -> Result<(), QueryError> {
-        self.lock().await?.run(C::timeout_sql(timeout).into()).await
+        self.lock().await?.set_timeout(timeout).await
     }
 
     /// Takes a connection from `pool` and shares it, like a `DbContext` scoped to one
@@ -279,7 +300,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// ```
     pub async fn acquire<DB: sqlx::Database<Connection = C>>(pool: &Pool<DB>) -> Result<Self, QueryError>
     where
-        C: Connection<Database = DB>,
+        C: Connection<Database = DB> + Lent<Lease = PoolConnection<DB>>,
     {
         let connection = pool.acquire().await.map_err(QueryError::database)?;
         Ok(Self::from_cell(Mutex::new(DriverCell::Pooled(connection))))
@@ -554,7 +575,12 @@ impl<C: AsyncDriver> SharedConnection<C> {
         let running = self.interceptors().start(&query)?;
         let query = Running::command(&running, &query).clone();
         if returns && has_returning {
-            let rows = Running::end(running, connection.fetch_rows(query).await)?;
+            let mut rows = Running::end(running, connection.fetch_rows(query).await)?;
+            if C::dialect().returns_before_rows() {
+                // They come in any order, with their positions at the end.
+                rows.sort_by_key(|row| if let Some(Value::Int(position)) = row.last() { *position } else { i64::MAX });
+                rows.iter_mut().for_each(|row| drop(row.pop()));
+            }
             if rows.len() != count {
                 return Err(QueryError::database(format!("{count} rows were added and {} were returned", rows.len())));
             }
@@ -584,8 +610,18 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// std::fs::write("src/model.rs", conn.scaffold_async("ShopDb", &[]).await?)?;
     /// ```
     pub async fn scaffold_async(&self, context: &str, tables: &[&str]) -> Result<String, QueryError> {
+        self.scaffold_schemas_async(context, &[], tables).await
+    }
+
+    /// The same for all tables of some `schemas`, and for some `tables` of others, like `--schema` and `--table`. A table is
+    /// given by its name, or as `sales.orders`. SQLite and MySQL have no schemas in a database.
+    ///
+    /// ```ignore
+    /// std::fs::write("src/model.rs", conn.scaffold_schemas_async("ShopDb", &["sales"], &["hr.people"]).await?)?;
+    /// ```
+    pub async fn scaffold_schemas_async(&self, context: &str, schemas: &[&str], tables: &[&str]) -> Result<String, QueryError> {
         let found = self.lock().await?.read_tables().await?;
-        reverse::program(&found, C::DATABASE, context, tables)
+        reverse::program(&found, C::DATABASE, context, schemas, tables)
     }
 
     /// Runs SQL written by hand and returns the number of rows it changed, like
@@ -637,29 +673,42 @@ async fn fetch_each<C: AsyncDriver>(interceptors: &Interceptors, connection: &mu
     Ok(results)
 }
 
-/// The ids of the applied migrations, in the order they were applied: none before the first
-/// one, which creates the history.
-async fn applied<C: AsyncDriver>(connection: &mut C) -> Result<Vec<String>, QueryError> {
+/// The applied migrations: none before the first one, which creates the history.
+async fn history<C: AsyncDriver>(connection: &mut C) -> Result<History, QueryError> {
     if connection.fetch_rows(C::find_history()).await?.is_empty() {
-        return Ok(Vec::new());
+        return Ok(History::default());
     }
-    read_rows(connection.fetch_rows(C::read_history()).await?)
+    let lacks_checksums = connection.fetch_rows(C::DATABASE.find_checksums()).await?.is_empty();
+    let rows = read_rows(connection.fetch_rows(C::DATABASE.read_history(!lacks_checksums)).await?)?;
+    Ok(History { rows, lacks_checksums })
+}
+
+/// Records the checksums of applied `migrations` in the transaction that is open.
+pub(super) async fn record_checksums<C: AsyncDriver>(connection: &mut C, migrations: &[&Migration]) -> Result<bool, QueryError> {
+    // Another program may have added the column meanwhile.
+    if connection.fetch_rows(C::DATABASE.find_checksums()).await?.is_empty() {
+        connection.run(C::DATABASE.add_checksums().into()).await?;
+    }
+    for migration in migrations {
+        connection.execute_query(C::DATABASE.record_checksum(migration)).await?;
+    }
+    Ok(true)
 }
 
 impl<C: AsyncDriver> AsyncDatabase for SharedConnection<C> {
-    async fn delete_async(&self) -> Result<bool, QueryError> {
+    async fn delete_async(&self, schemas: &[String]) -> Result<bool, QueryError> {
         let mut connection = self.lock().await?;
-        C::change_schema(self, &mut connection, &SchemaChange::DropAll).await
+        C::change_schema(self, &mut connection, &SchemaChange::DropAll(schemas)).await
     }
 }
 
 impl<DB: sqlx::Database> AsyncDatabase for Pool<DB>
 where
-    DB::Connection: AsyncDriver + Connection<Database = DB>,
+    DB::Connection: AsyncDriver + Connection<Database = DB> + Lent<Lease = PoolConnection<DB>>,
 {
-    async fn delete_async(&self) -> Result<bool, QueryError> {
+    async fn delete_async(&self, schemas: &[String]) -> Result<bool, QueryError> {
         // The transaction needs one connection, which is closed when this is cancelled.
-        SharedConnection::acquire(self).await?.delete_async().await
+        SharedConnection::acquire(self).await?.delete_async(schemas).await
     }
 }
 
@@ -672,7 +721,40 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// ```
     pub async fn applied_migrations_async(&self) -> Result<Vec<String>, QueryError> {
         let mut connection = self.lock().await?;
-        applied(&mut *connection).await
+        Ok(history(&mut *connection).await?.ids())
+    }
+
+    /// Records that the database is right although the SQL of applied migrations was changed since, and returns their ids.
+    /// Without it, [`migrate_async`](Self::migrate_async) refuses them with [`QueryError::MigrationsChanged`]. It runs none
+    /// of them.
+    ///
+    /// ```ignore
+    /// let accepted = conn.accept_changed_migrations_async(MIGRATIONS).await?;
+    /// ```
+    pub async fn accept_changed_migrations_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+        let mut connection = self.lock().await?;
+        let (changed, _) = history(&mut *connection).await?.changed(migrations);
+        if !changed.is_empty() {
+            C::change_schema(self, &mut connection, &SchemaChange::Checksums(&changed)).await?;
+        }
+        Ok(changed.iter().map(|migration| migration.id()).collect())
+    }
+
+    /// Runs what leads to `target`, or to the last one of `migrations`.
+    async fn migrate_along(&self, migrations: &[Migration], target: Option<&str>) -> Result<Vec<&'static str>, QueryError> {
+        let mut connection = self.lock().await?;
+        let history = history(&mut *connection).await?;
+        let (steps, unknown) = history.steps(migrations, target)?;
+        if history.lacks_checksums || !unknown.is_empty() {
+            C::change_schema(self, &mut connection, &SchemaChange::Checksums(&unknown)).await?;
+        }
+        let mut ran = Vec::new();
+        for step in steps {
+            if C::change_schema(self, &mut connection, &SchemaChange::Migrate(step)).await.map_err(|source| step.migration.failed(source))? {
+                ran.push(step.migration.id());
+            }
+        }
+        Ok(ran)
     }
 
     /// Applies the migrations that were not applied yet, in their order, and returns their
@@ -688,15 +770,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// let ran = conn.migrate_async(MIGRATIONS).await?;
     /// ```
     pub async fn migrate_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
-        let mut connection = self.lock().await?;
-        let applied = applied(&mut *connection).await?;
-        let mut ran = Vec::new();
-        for migration in migrations.iter().filter(|migration| !applied.iter().any(|id| id == migration.id())) {
-            if C::change_schema(self, &mut connection, &SchemaChange::Migrate(Step::apply(migration))).await.map_err(|source| migration.failed(source))? {
-                ran.push(migration.id());
-            }
-        }
-        Ok(ran)
+        self.migrate_along(migrations, None).await
     }
 
     /// Takes the database to the migration named `target`, like `Migrator.MigrateAsync("AddStars")`, and returns the ids of
@@ -708,15 +782,7 @@ impl<C: AsyncDriver> SharedConnection<C> {
     /// conn.migrate_to_async(MIGRATIONS, "20240301_create_users").await?;
     /// ```
     pub async fn migrate_to_async(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
-        let mut connection = self.lock().await?;
-        let applied = applied(&mut *connection).await?;
-        let mut ran = Vec::new();
-        for step in steps(migrations, &applied, target)? {
-            if C::change_schema(self, &mut connection, &SchemaChange::Migrate(step)).await.map_err(|source| step.migration.failed(source))? {
-                ran.push(step.migration.id());
-            }
-        }
-        Ok(ran)
+        self.migrate_along(migrations, Some(target)).await
     }
 }
 
@@ -745,6 +811,10 @@ impl<C: AsyncDriver> AsyncContext for SharedConnection<C> {
 
     async fn migrate_to_async(&self, migrations: &[Migration], target: &str) -> Result<Vec<&'static str>, QueryError> {
         SharedConnection::migrate_to_async(self, migrations, target).await
+    }
+
+    async fn accept_async(&self, migrations: &[Migration]) -> Result<Vec<&'static str>, QueryError> {
+        self.accept_changed_migrations_async(migrations).await
     }
 
     async fn applied_async(&self) -> Result<Vec<String>, QueryError> {
@@ -793,6 +863,7 @@ impl<C: AsyncDriver> AsyncExecutor for &SharedConnection<C> {
     }
 
     async fn create_tables(self, tables: Vec<TableSchema>) -> Result<bool, QueryError> {
+        check_schemas(&tables, C::DATABASE)?;
         let mut connection = self.lock().await?;
         for table in &tables {
             // With every table there, it writes nothing, so that it does not wait for a writer.
