@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt as _};
 
 use super::execute::next_item;
+use super::schema::batches;
 use super::sqlserver_values::{Parameter, decode};
 use super::{AsyncExecutor, AsyncStreamExecutor, QueryError, SqlQuery, SqlServer, Value};
 
@@ -421,18 +422,6 @@ async fn within<T>(timeout: Option<Duration>, answer: impl Future<Output = T>) -
     }
 }
 
-/// The parts of a script between the lines that only say `GO`, as the tools of SQL Server read it.
-fn batches(script: &str) -> Vec<String> {
-    let mut parts = vec![String::new()];
-    for line in script.split_inclusive('\n') {
-        if line.trim().eq_ignore_ascii_case("GO") {
-            parts.push(String::new());
-        } else if let Some(part) = parts.last_mut() {
-            part.push_str(line);
-        }
-    }
-    parts
-}
 
 fn row(row: &tiberius::Row) -> Result<Vec<Value>, QueryError> {
     row.cells().map(|(_, value)| decode(value)).collect()

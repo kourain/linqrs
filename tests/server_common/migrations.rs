@@ -519,6 +519,60 @@ async fn database_update_can_run_again_and_again() {
     assert!(!update(&[]).0);
 }
 
+/// The script that looks into the history can run again, and on a database that has some of the migrations.
+#[tokio::test]
+async fn an_idempotent_script_runs_what_is_not_there() {
+    let Some(conn) = connect("idempotent").await else {
+        return;
+    };
+    let folder = Folder::new();
+    let context = first::Db::new(conn.clone());
+    context.ensure_deleted_async().await.unwrap();
+    first::Db::add_migration(&folder.0, "create").unwrap();
+    folder.write("30000101000001_đầu", "-- https://example.org $sql$ $linqrs$ //\nINSERT INTO authors (name) VALUES ('it''s; ok');\nINSERT INTO authors (name) SELECT 'two' FROM authors");
+    folder.write("30000101000001_đầu.down", "DELETE FROM authors");
+    // It reads a table that it has created itself.
+    folder.write("30000101000002_table", "CREATE TABLE extra (id INT NOT NULL);\nINSERT INTO extra (id) VALUES (7) -- without a semicolon");
+    folder.write("30000101000002_table.down", "DROP TABLE extra;");
+    folder.write("30000101000003_empty", "-- Nothing yet.\n");
+    let all = folder.migrations();
+    // The client of MySQL knows `DELIMITER`, and not the server.
+    let run = async |script: String| {
+        let plain: Vec<String> = script.lines().filter(|line| !line.starts_with("DELIMITER")).map(|line| if line.starts_with("END//") { "END;".to_owned() } else { line.to_owned() }).collect();
+        conn.execute_sql_async(RawSql::trusted(plain.join("\n"))).await
+    };
+    let script = |all: &[Migration], from, to| first::Db::idempotent_migrations_script(all, from, to).unwrap();
+    let names = async || texts(&conn, "SELECT name FROM authors ORDER BY id".into()).await;
+
+    context.migrate_async(&all[..1]).await.unwrap();
+    for _ in 0..3 {
+        run(script(&all, None, None)).await.unwrap_or_else(|error| panic!("{error}\n{}", script(&all, None, None)));
+        assert_eq!(names().await, ["it's; ok", "two"]);
+        assert_eq!(context.applied_migrations_async().await.unwrap(), all.iter().map(|migration| migration.id()).collect::<Vec<_>>());
+    }
+    assert!(context.migrate_async(&all).await.unwrap().is_empty(), "the checksums are those of the files");
+
+    // One that fails is taken back and not recorded.
+    folder.write("30000101000004_wrong", "INSERT INTO authors (name) VALUES ('lost');\nINSERT INTO nowhere (id) VALUES (1)");
+    assert!(run(script(&folder.migrations(), None, None)).await.is_err());
+    assert_eq!((names().await.len(), context.applied_migrations_async().await.unwrap().len()), (2, 4));
+
+    // The way back, twice, and there again on an empty database.
+    for name in ["empty", "wrong"] {
+        let id = if name == "empty" { all[3].id() } else { "30000101000004_wrong" };
+        folder.write(&format!("{id}.down"), "");
+    }
+    let every = folder.migrations();
+    for _ in 0..2 {
+        run(script(&every, Some("wrong"), Some("create"))).await.unwrap();
+        assert_eq!((names().await.len(), context.applied_migrations_async().await.unwrap().len()), (0, 1));
+    }
+    context.ensure_deleted_async().await.unwrap();
+    run(script(&all, None, None)).await.unwrap();
+    assert_eq!(names().await.len(), 2);
+    assert!(!first::Db::has_pending_model_changes(&all).unwrap() && context.migrate_async(&all).await.unwrap().is_empty());
+}
+
 /// The script of the migrations does what they do.
 #[tokio::test]
 async fn a_script_applies_and_records_the_migrations() {

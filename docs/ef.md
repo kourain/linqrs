@@ -404,6 +404,7 @@ The filters also apply to subqueries, joins, includes and bulk changes. A filter
 | `ToTable("orders", "sales")`, `EnsureSchema("sales")` | `#[entity(table = "orders", schema = "sales")]` | For PostgreSQL and SQL Server. SQLite leaves it out in both. MySQL leaves it out here, while Pomelo refuses it unless told otherwise. `--rename orders=sales.orders` moves a table, like `RenameTable(..., newSchema: "sales")`. |
 | `HasNoKey().ToView("writer_pages")` | `#[entity(view = "writer_pages")]` | The view itself is SQL in a migration, as in Entity Framework. |
 | `ExcludeFromMigrations()` | `#[db_context(exclude_from_migrations("audit"))]` | On the context. |
+| `dotnet ef migrations script --idempotent` | `cargo linqrs migrations script --idempotent` | Each migration is one block with its record, which is taken back as a whole when it fails, except for changes of tables on MySQL. |
 | `__EFMigrationsHistory` | `__linqrs_migrations` | The name is fixed. It also has a checksum: a migration that was changed after it was applied is an error here, and Entity Framework does not notice. `database update --accept-changes` accepts it. |
 | `[Index(nameof(Name))]`, `HasIndex(...).IsUnique()` | `#[entity(index)]`, `#[entity(unique)]` | On a field, or on the struct for several fields: `#[entity(index(blog_id, descending(stars)))]`. |
 | `HasOne<Blog>().WithMany().HasForeignKey(p => p.BlogId)` | `#[entity(foreign_key = Blog)]` | On the field. The type is checked when the program is compiled. |
@@ -477,7 +478,7 @@ The README has [the whole list](../README.md#what-is-not-there-yet), with what i
 | --- | --- |
 | Oracle, Cosmos DB and other databases | `translate(&SeaQuery)`, and run the SQL with a driver. To add a database, implement `Dialect` and `Executor` or `AsyncExecutor`. |
 | Lazy loading | `include`, or [`load`](#loading-them-later) where the code needs the related entities. A field cannot run a query in Rust. |
-| `migrations bundle`, `migrations script --idempotent` | The program itself, which calls `migrate`, or `cargo linqrs database update`. |
+| `migrations bundle` | The program itself, which calls `migrate`, or `cargo linqrs database update`. |
 | `HasData(...)` | [`use_seeding`](../README.md#seeding), or `INSERT` in a migration. |
 | `OwnsMany(...)` | `Json<Vec<Item>>`, or an entity with a foreign key. |
 | Table per type, table per concrete type, shadow properties | An entity for each table with a navigation, and fields of the entity itself. |

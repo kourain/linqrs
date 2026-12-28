@@ -952,6 +952,7 @@ A blocking context calls `AppDb::cargo_linqrs("migrations", open)`. Install the 
 | `migrations list` | the same, with `(Pending)` for those that the database does not have |
 | `migrations has-pending-model-changes` | the same, or `AppDb::has_pending_model_changes(MIGRATIONS)` in a test |
 | `migrations script`, `migrations script From To` | the same: it prints the SQL of all migrations, or of those after `From` up to `To`, with the history. `AppDb::migrations_script(MIGRATIONS, from, to)` returns it |
+| `migrations script --idempotent` | the same, or `AppDb::idempotent_migrations_script(MIGRATIONS, from, to)`: each migration first looks into the history, so that the script can run again and on databases that have some of them. Not for SQLite, as in Entity Framework. On MySQL, it is for the client `mysql`, which knows `DELIMITER` |
 | `database update`, `database update AddStars`, `database update 0` | the same, also again and again, forward to the last migration or to one, or [back](#taking-migrations-back) to one. `db.migrate_to(MIGRATIONS, "add_stars")` does it in the program |
 | `--context`, `--project` | `--context`, and the options of `cargo run`: `--package`, `--bin`, `--features` and so on |
 
@@ -1695,7 +1696,7 @@ Against Entity Framework Core 10. The [comparison](docs/ef.md) has what is there
 | Sequences (`HasSequence`, `UseHiLo`), comments (`HasComment`) | SQL in a migration |
 | Inserts, updates and deletes by stored procedures | `execute_sql` |
 | `HasData` | [`use_seeding`](#seeding), or `INSERT` in a migration |
-| `migrations bundle`, `migrations script --idempotent` | `migrate` in the program, or `cargo linqrs database update` |
+| `migrations bundle` | `migrate` in the program, or `cargo linqrs database update` |
 | Window functions, full-text search and recursive queries in a closure | [`sql!`](#sql-by-hand) |
 
 There in part:

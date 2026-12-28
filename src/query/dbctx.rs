@@ -988,7 +988,8 @@ pub trait DbContext {
     /// The SQL that applies `migrations` and records them in the history, for a database that the program does not reach,
     /// like `IMigrator.GenerateScript()` and `dotnet ef migrations script`. It begins after the migration `from`, or at the
     /// first one without it, and ends with the migration `to`, or with the last one. When `to` comes before `from`, it takes
-    /// the migrations between them back. The database has to be at `from`.
+    /// the migrations between them back. The database has to be at `from`; see
+    /// [`idempotent_migrations_script`](Self::idempotent_migrations_script) for others.
     ///
     /// ```ignore
     /// std::fs::write("release.sql", AppDb::migrations_script(MIGRATIONS, Some("20260301120000_add_stars"), None)?)?;
@@ -999,6 +1000,21 @@ pub trait DbContext {
         Self: Sized,
     {
         Ok(super::scaffold::script(&super::scaffold::between(migrations, from, to)?, <Self::Source as DataSource>::DATABASE))
+    }
+
+    /// The same for databases of which it is not known which migrations they have, like `dotnet ef migrations script
+    /// --idempotent`: each migration looks into the history first, so that the script can run again. SQLite has no SQL for
+    /// that, as in Entity Framework, and it is an error there.
+    ///
+    /// ```ignore
+    /// std::fs::write("release.sql", AppDb::idempotent_migrations_script(MIGRATIONS, None, None)?)?;
+    /// ```
+    #[cfg(any(feature = "db-sqlite", feature = "_async"))]
+    fn idempotent_migrations_script(migrations: &[Migration], from: Option<&str>, to: Option<&str>) -> Result<String, QueryError>
+    where
+        Self: Sized,
+    {
+        super::scaffold::idempotent_script(&super::scaffold::between(migrations, from, to)?, <Self::Source as DataSource>::DATABASE)
     }
 
     /// Answers `cargo linqrs` like [`cargo_linqrs`](Self::cargo_linqrs), for an async context.

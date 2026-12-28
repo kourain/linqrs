@@ -597,6 +597,12 @@ fn what_reads_a_column_follows_its_new_name() {
     assert_eq!(names(&source.lock(), "SELECT total || ' ' || doubled FROM bills"), ["4 8"]);
 }
 
+#[test]
+fn sqlite_has_no_idempotent_script() {
+    let error = first::Db::idempotent_migrations_script(&[Migration::new("1_a", "SELECT 1")], None, None).unwrap_err();
+    assert!(error.to_string().contains("SQLite has no SQL that looks into the history"), "{error}");
+}
+
 /// What `cargo linqrs` starts: a program that answers the command in its environment. Without one, it is no test.
 #[test]
 fn answers_cargo_linqrs() {

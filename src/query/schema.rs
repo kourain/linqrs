@@ -875,6 +875,20 @@ pub(crate) fn names(sql: &str) -> Vec<String> {
     tokens(sql).into_iter().filter_map(name).collect()
 }
 
+/// The parts of a script between the lines that only say `GO`, as the tools of SQL Server read it.
+#[cfg(any(feature = "db-sqlite", feature = "_async"))]
+pub(crate) fn batches(script: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    for line in script.split_inclusive('\n') {
+        if line.trim().eq_ignore_ascii_case("GO") {
+            parts.push(String::new());
+        } else if let Some(part) = parts.last_mut() {
+            part.push_str(line);
+        }
+    }
+    parts
+}
+
 /// The [`tokens`] of `sql` with their places.
 pub(crate) fn pieces(sql: &str) -> Vec<Piece> {
     let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
