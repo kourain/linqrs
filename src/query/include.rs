@@ -48,6 +48,8 @@ pub(super) struct Loader<'i> {
     step: usize,
     /// The keys of the step that are still to be looked up.
     pending: std::vec::IntoIter<Vec<Value>>,
+    /// The comments of the query of the entities, which those of the related rows have too.
+    tags: Vec<&'i str>,
 }
 
 impl<'i> Loader<'i> {
@@ -74,6 +76,7 @@ impl<'i> Loader<'i> {
         }
         Loader {
             entities,
+            tags: entities.map(QueryModel::all_tags).unwrap_or_default(),
             steps,
             places,
             loaded: Loaded {
@@ -96,7 +99,8 @@ impl<'i> Loader<'i> {
                 let count = (KEYS_PER_QUERY / link.related.len()).max(1);
                 let keys: Vec<Vec<Value>> = self.pending.by_ref().take(count).collect();
                 if !keys.is_empty() {
-                    return Some(sql::rows_of_keys(dialect, model, step.columns, link, &keys));
+                    let query = sql::rows_of_keys(dialect, model, step.columns, link, &keys);
+                    return Some(query.tagged(&self.tags));
                 }
             }
             // The step is complete, and so are the rows that the next one relates to.
@@ -470,6 +474,27 @@ impl<E: Entity + FromRow, N, O, S: Clone> Include<E, N, O, S> {
     pub fn as_no_tracking(&self) -> Self {
         Include {
             query: self.query.as_no_tracking(),
+            ..self.clone()
+        }
+    }
+
+    /// The same include with a comment before the SQL of its queries, like `TagWith`. See [`Queryable::tag_with`].
+    ///
+    /// ```ignore
+    /// let blogs = query!(db.blog.include(|b| b.posts)).tag_with("Blogs of the start page").to_list()?;
+    /// ```
+    pub fn tag_with(&self, tag: impl Into<String>) -> Self {
+        Include {
+            query: self.query.tag_with(tag),
+            ..self.clone()
+        }
+    }
+
+    /// The same with the file and line of the call, like `TagWithCallSite`.
+    #[track_caller]
+    pub fn tag_with_call_site(&self) -> Self {
+        Include {
+            query: self.query.tag_with_call_site(),
             ..self.clone()
         }
     }

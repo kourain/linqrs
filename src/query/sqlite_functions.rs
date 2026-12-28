@@ -270,6 +270,8 @@ mod decimals {
 /// `execute_delete` and `save_changes` run. After it, SQLite has the number of its rows; after others,
 /// such as `CREATE TABLE`, it still has the one of an earlier statement.
 pub(crate) fn is_one_write(sql: &str) -> bool {
+    // The comments of `tag_with` come first, and may have any text.
+    let sql = sql.strip_prefix("-- ").and_then(|tags| tags.split_once("\n\n")).map_or(sql, |(_, sql)| sql);
     let first = sql.split(|ch: char| !ch.is_ascii_alphabetic()).next().unwrap_or_default();
     ["INSERT", "UPDATE", "DELETE", "REPLACE"].iter().any(|verb| first.eq_ignore_ascii_case(verb)) && !sql.contains(';')
 }

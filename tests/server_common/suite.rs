@@ -954,6 +954,29 @@ async fn decimals_are_exact() {
     assert_eq!(query!(db.every.group_by(|e| e.price > some).order_by(|g| g.key()).select(|g| (g.key(), g.count()))).to_list_async().await.unwrap(), [(false, 2), (true, 4)]);
 }
 
+/// The comments of `tag_with` come before every kind of statement, and change nothing else.
+#[tokio::test]
+async fn tags_come_before_the_statement() {
+    let db = open!("tags");
+    seed(&db).await;
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lines = log.clone();
+    db.source().log_to(move |line| lines.lock().unwrap().push(line.to_owned()));
+    let tag = "a report; DROP TABLE posts\r\n-- '\" ? $1 @P1 */\n\nGO";
+    let posts = db.post.tag_with(tag);
+    assert_eq!(query!(posts.where_(|p| p.likes > 1)).count_async().await.unwrap(), 3);
+    assert!(posts.any_async().await.unwrap());
+    let blogs = query!(db.blog.tag_with(tag).include(|b| b.posts).order_by(|b| b.id)).to_list_async().await.unwrap();
+    assert!(blogs.iter().any(|blog| !blog.posts.is_empty()));
+    let changed = query!(posts.where_(|p| p.likes > 1).execute_update_async(|p| p.likes.set(p.likes + 1))).await.unwrap();
+    assert_eq!(changed, 3);
+    assert_eq!(query!(posts.where_(|p| p.likes < 0)).execute_delete_async().await.unwrap(), 0);
+    let read: Vec<Post> = futures_util::TryStreamExt::try_collect(posts.as_stream()).await.unwrap();
+    assert_eq!(read.len(), db.post.count_async().await.unwrap());
+    let log = log.lock().unwrap();
+    assert_eq!(log.iter().filter(|line| line.contains("-- a report; DROP TABLE posts\n")).count(), 7, "{log:#?}");
+}
+
 /// Many rows are added with few statements, and each gets its own key.
 #[tokio::test]
 async fn rows_are_added_together() {

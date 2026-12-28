@@ -800,6 +800,7 @@ db.source().add_interceptor(Audit);
 | --- | --- |
 | `LogTo(Console.WriteLine)` | `db.source().log_to(\|line\| println!("{line}"))` |
 | `EnableSensitiveDataLogging()` | `log_to_with_values` instead, which writes the parameters too |
+| `TagWith("Report")`, `TagWithCallSite()` | `db.user.tag_with("Report")`, `tag_with_call_site()`: `-- Report` comes before the SQL |
 | `AddInterceptors(new Audit())` | `db.source().add_interceptor(Audit)`, on each connection |
 | `DbCommandInterceptor.ReaderExecuting`, `CommandText = ...` | `executing(&self, command: &mut SqlQuery)`. An error keeps the statement from running |
 | `ReaderExecuted`, `CommandFailed` | `executed(&self, command, elapsed, error)` |
@@ -810,6 +811,7 @@ db.source().add_interceptor(Audit);
 - An interceptor changes what is written and not your entities, which the context cannot reach: read the entity again to have `changed_at`. What the entity still has there is no change when you pass it to `update`.
 - The names are those of columns, and `set` returns `false` for one that the change cannot write.
 - `update_instead` makes a delete an update. A [query filter](#query-filters) then leaves the row out.
+- A tag is a comment, whatever is in its text. A query has those of its subqueries and of both sides of a join or a union too, each once, the queries of an `include` have those of the entities, and so have `execute_update` and `execute_delete`. `SeaQuery` leaves tags out.
 - It does not see what begins and ends transactions and savepoints, creates tables or runs migrations, and it must not use the connection itself. A pool has none: use a `SharedConnection`.
 
 ### Locks, retries and compiled queries
@@ -1687,7 +1689,6 @@ Against Entity Framework Core 10. The [comparison](docs/ef.md) has what is there
 | Inserts, updates and deletes by stored procedures | `execute_sql` |
 | `HasData` | [`use_seeding`](#seeding), or `INSERT` in a migration |
 | `migrations bundle`, `migrations script --idempotent` | `migrate` in the program, or `cargo linqrs database update` |
-| `TagWith` | The statement itself in the [log](#logging-and-interceptors) |
 | Window functions, full-text search and recursive queries in a closure | [`sql!`](#sql-by-hand) |
 
 There in part:

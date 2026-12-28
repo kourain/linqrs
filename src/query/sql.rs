@@ -16,6 +16,19 @@ pub struct SqlQuery {
     pub params: Vec<Value>,
 }
 
+impl SqlQuery {
+    /// The same with a comment for each of `tags` before it, as Entity Framework writes them.
+    pub(crate) fn tagged(self, tags: &[&str]) -> Self {
+        if tags.is_empty() {
+            return self;
+        }
+        // Whatever ends a line in one of the databases begins another comment, and MySQL needs the space.
+        let is_end = |letter: char| matches!(letter, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+        let lines = tags.iter().flat_map(|tag| tag.split(is_end)).map(|line| format!("-- {}\n", line.replace('\0', "")));
+        SqlQuery { sql: lines.chain(["\n".to_owned(), self.sql]).collect(), ..self }
+    }
+}
+
 /// SQL written by hand, with the placeholders of `dialect`.
 pub(crate) fn raw<D: Dialect + ?Sized>(dialect: &D, sql: &RawSql) -> SqlQuery {
     let mut writer = Writer::new(dialect);
@@ -161,7 +174,7 @@ impl<D: Dialect + ?Sized> Translator for D {
     fn translate(&self, statement: Statement<'_>) -> SqlQuery {
         let mut writer = Writer::new(self);
         statement.joined(|statement| writer.statement(statement));
-        writer.finish()
+        writer.finish().tagged(&statement.model().all_tags())
     }
 }
 

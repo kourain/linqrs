@@ -161,6 +161,43 @@ impl<E, R, O, S> Queryable<E, R, O, S> {
         Queryable::from_parts(state, self.source.clone())
     }
 
+    /// Puts `tag` as a comment before the SQL of the query, like `TagWith`, so that a log or the database shows from
+    /// where a statement comes. A text of several lines becomes as many comments, and nothing in it is SQL. The tags of a
+    /// subquery and of both sides of a join or a union stand there too, and the queries of an include have those of the
+    /// entities. `execute_update` and `execute_delete` keep them.
+    ///
+    /// ```no_run
+    /// # use linqrs::query;
+    /// # use linqrs::query::{Entity, Postgres, Queryable, Value};
+    /// # #[derive(Entity)]
+    /// # #[entity(table = "users")]
+    /// # struct User { id: i64, name: String, age: i32, email: Option<String> }
+    /// let sql = query!(User::query().tag_with("Adults of the report").where_(|u| u.age > 17).select(|u| u.id)).to_sql(&Postgres);
+    /// assert_eq!(sql.sql, "-- Adults of the report\n\nSELECT \"id\" FROM \"users\" WHERE \"age\" > $1");
+    /// ```
+    pub fn tag_with(&self, tag: impl Into<String>) -> Self
+    where
+        S: Clone,
+    {
+        let mut state = self.state.clone();
+        state.tags.push(tag.into());
+        Queryable::from_parts(state, self.source.clone())
+    }
+
+    /// Puts the file and line of the call as a comment before the SQL of the query, like `TagWithCallSite`.
+    ///
+    /// ```ignore
+    /// let users = db.user.tag_with_call_site().to_list()?;      // -- File: src/users.rs:42
+    /// ```
+    #[track_caller]
+    pub fn tag_with_call_site(&self) -> Self
+    where
+        S: Clone,
+    {
+        let place = std::panic::Location::caller();
+        self.tag_with(format!("File: {}:{}", place.file(), place.line()))
+    }
+
     /// The query with a new state, on the same source.
     fn with_state<R2, O2>(&self, state: QueryModel) -> Queryable<E, R2, O2, S>
     where
@@ -629,6 +666,8 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
             (state.source, state.filter, state.ordering)
         };
         let no_tracking = self.state.no_tracking || inner.no_tracking;
+        // A side that is a table alone is no query any more.
+        let tags = [self.state.tags.as_slice(), &inner.tags].concat();
         let mut relations = self.state.relations_of_rows();
         relations.resize(usize::from(E::TABLES), Relations::default());
         relations.push(inner.relations_of_rows().pop().unwrap_or_default());
@@ -650,6 +689,7 @@ impl<E: QuerySource, R, O, S: Clone> Queryable<E, R, O, S> {
         }
         let Source::Join { kind, left, right, .. } = source else { unreachable!() };
         let mut state = QueryModel::new(Source::Join { kind, left, right, on });
+        state.tags = tags;
         state.filter = filter;
         state.ordering = ordering;
         state.no_tracking = no_tracking;

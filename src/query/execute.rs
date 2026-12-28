@@ -268,7 +268,7 @@ impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
     /// assert_eq!(sql.sql, r#"DELETE FROM "users" WHERE "id" IN (SELECT "id" FROM "users" ORDER BY "age" LIMIT 2)"#);
     /// ```
     pub fn to_delete_sql<D: Dialect + ?Sized>(&self, dialect: &D) -> SqlQuery {
-        sql::delete(dialect, E::TABLE, &Self::key(), self.model())
+        sql::delete(dialect, E::TABLE, &Self::key(), self.model()).tagged(&self.model().all_tags())
     }
 
     /// The `UPDATE` that [`execute_update_on`](Self::execute_update_on) runs, like
@@ -303,7 +303,7 @@ impl<E: EntityValues, O, S: Clone> Queryable<E, E, O, S> {
         if assignments.is_empty() {
             return Err(QueryError::NothingToUpdate);
         }
-        Ok(sql::update(dialect, E::TABLE, &Self::key(), self.model(), assignments))
+        Ok(sql::update(dialect, E::TABLE, &Self::key(), self.model(), assignments).tagged(&self.model().all_tags()))
     }
 
     /// Deletes the rows the query selects on `executor` at once, without loading them, and

@@ -66,6 +66,8 @@ const QUERY_OPERATORS: &[&str] = &[
     "count_by",
     "from_sql",
     "as_no_tracking",
+    "tag_with",
+    "tag_with_call_site",
     "ignore_query_filters",
     "ignore_query_filters_named",
 ];

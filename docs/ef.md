@@ -338,6 +338,7 @@ The database generates a key that is a single integer, when it is `0`. `[Key]` i
 | Entity Framework | linqrs | Difference and reason |
 | --- | --- | --- |
 | `LogTo(Console.WriteLine)`, `EnableSensitiveDataLogging()` | `db.source().log_to(\|line\| println!("{line}"))`, `log_to_with_values` | They belong to the connection. |
+| `TagWith("Report")`, `TagWithCallSite()` | `tag_with("Report")`, `tag_with_call_site()` | A tag counts once, wherever it is in the query. `translate(&SeaQuery)` leaves tags out. |
 | `AddInterceptors(...)`, `DbCommandInterceptor`, `SaveChangesInterceptor` | `db.source().add_interceptor(...)`, one trait `Interceptor` | It may change a statement, refuse it, and change what a save writes. |
 | `entry.Property("ChangedAt").CurrentValue = now` in `SavingChanges` | `change.set("changed_at", now)` | The row gets it, and the entity in your code does not, since the context cannot reach that. |
 | `entry.State = EntityState.Modified` for a soft delete | `change.update_instead("is_deleted", true)` | The same row is written. |
