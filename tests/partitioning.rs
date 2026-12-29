@@ -3,7 +3,7 @@ use linqrs::Linq;
 #[test]
 fn chunk_splits_with_short_tail() {
     assert_eq!((1..=5).chunk(2).to_vec(), [vec![1, 2], vec![3, 4], vec![5]]);
-    assert!(linqrs::empty::<i32>().chunk(3).first().is_none());
+    assert!(linqrs::empty::<i32>().chunk(3).first().is_err());
 }
 
 #[test]

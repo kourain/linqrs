@@ -30,6 +30,10 @@
 //! | `Last`, `Zip`, `Aggregate(func)` | `last`, `zip`, `reduce` |
 //!
 //! Predicate overloads such as `First(predicate)` are written as `.where_(predicate).first()`.
+//!
+//! Operators that throw in .NET return a [`LinqResult`], whose [`LinqError`] says what was
+//! wrong. `min` and `max` of [`Iterator`] return an `Option`, so those that return a
+//! [`LinqResult`] are [`Linq::min_`] and [`Linq::max_`].
 
 mod error;
 mod generation;
@@ -40,7 +44,7 @@ mod ordered;
 #[cfg(feature = "query")]
 pub mod query;
 
-pub use error::LinqError;
+pub use error::{LinqError, LinqResult};
 pub use generation::{empty, infinite_sequence, range, repeat, sequence};
 pub use grouping::Grouping;
 pub use linq::Linq;

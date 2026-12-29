@@ -1,13 +1,13 @@
-use linqrs::{Linq, LinqError};
+use linqrs::{Linq, LinqError, LinqResult};
 
 #[test]
 fn first_and_last() {
-    assert_eq!((1..4).first(), Some(1));
-    assert_eq!(linqrs::empty::<i32>().first(), None);
+    assert_eq!((1..4).first(), Ok(1));
+    assert_eq!(linqrs::empty::<i32>().first(), Err(LinqError::NoElements));
     assert_eq!(linqrs::empty::<i32>().first_or_default(), 0);
     assert_eq!((1..4).last_or_default(), 3);
     assert_eq!(linqrs::empty::<String>().last_or_default(), "");
-    assert_eq!((1..10).where_(|value| value % 4 == 0).first(), Some(4));
+    assert_eq!((1..10).where_(|value| value % 4 == 0).first(), Ok(4));
 }
 
 #[test]
@@ -22,9 +22,10 @@ fn single_reports_empty_and_multiple() {
 
 #[test]
 fn element_at() {
-    assert_eq!((10..13).element_at(1), Some(11));
-    assert_eq!((10..13).element_at(3), None);
+    assert_eq!((10..13).element_at(1), Ok(11));
+    assert_eq!((10..13).element_at(3), Err(LinqError::IndexOutOfRange));
     assert_eq!((10..13).element_at_or_default(3), 0);
+    assert_eq!(LinqError::IndexOutOfRange.to_string(), "index was out of range of the sequence");
 }
 
 #[test]
@@ -39,9 +40,9 @@ fn contains_accepts_borrowed_values() {
 #[test]
 fn aggregation() {
     assert_eq!((1..=4).aggregate(String::new(), |text, value| text + &value.to_string()), "1234");
-    assert_eq!([1, 2, 4].iter().average(), Some(7.0 / 3.0));
-    assert_eq!([1.5f32, 2.5].into_iter().average(), Some(2.0));
-    assert_eq!(linqrs::empty::<u64>().average(), None);
+    assert_eq!([1, 2, 4].iter().average(), Ok(7.0 / 3.0));
+    assert_eq!([1.5f32, 2.5].into_iter().average(), Ok(2.0));
+    assert_eq!(linqrs::empty::<u64>().average(), Err(LinqError::NoElements));
     assert!([1, 2].iter().sequence_equal(&[1, 2]));
     assert!(![1, 2].iter().sequence_equal(&[1]));
 }
@@ -69,10 +70,32 @@ fn defaults_given_explicitly() {
 #[test]
 fn element_at_from_end_counts_like_a_hat_index() {
     let values = [10, 20, 30];
-    assert_eq!(values.into_iter().element_at_from_end(1), Some(30));
-    assert_eq!(values.into_iter().element_at_from_end(3), Some(10));
-    assert_eq!(values.into_iter().element_at_from_end(4), None);
-    assert_eq!(values.into_iter().element_at_from_end(0), None);
+    assert_eq!(values.into_iter().element_at_from_end(1), Ok(30));
+    assert_eq!(values.into_iter().element_at_from_end(3), Ok(10));
+    assert_eq!(values.into_iter().element_at_from_end(4), Err(LinqError::IndexOutOfRange));
+    assert_eq!(values.into_iter().element_at_from_end(0), Err(LinqError::IndexOutOfRange));
+    assert_eq!(linqrs::empty::<i32>().element_at_from_end(1), Err(LinqError::IndexOutOfRange));
+    assert_eq!(values.into_iter().element_at_from_end(usize::MAX), Err(LinqError::IndexOutOfRange));
+}
+
+#[test]
+fn smallest_and_largest() {
+    assert_eq!([2, 1, 3].into_iter().min_(), Ok(1));
+    assert_eq!([2, 3, 1].iter().max_(), Ok(&3));
+    assert_eq!(linqrs::empty::<i32>().min_(), Err(LinqError::NoElements));
+    assert_eq!(linqrs::empty::<i32>().max_(), Err(LinqError::NoElements));
+    // Those of `Iterator` are still there beside them.
+    assert_eq!(([2, 1, 3].into_iter().min(), [2, 1, 3].into_iter().max()), (Some(1), Some(3)));
+}
+
+#[test]
+fn errors_go_through_the_question_mark() {
+    fn spread(values: &[i32]) -> LinqResult<i32> {
+        Ok(values.iter().max_()? - values.iter().min_()? + values.iter().first()? - values.iter().element_at(1)?)
+    }
+    assert_eq!(spread(&[5, 2, 9]), Ok(10));
+    assert_eq!(spread(&[5]), Err(LinqError::IndexOutOfRange));
+    assert_eq!(spread(&[]), Err(LinqError::NoElements));
 }
 
 #[test]

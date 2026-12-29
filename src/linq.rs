@@ -6,13 +6,16 @@ use std::iter;
 use std::ops::{Bound, RangeBounds};
 
 use crate::grouping::{self, Grouping};
-use crate::{Average, LinqError, OrderedEnumerable};
+use crate::{Average, LinqError, LinqResult, OrderedEnumerable};
 
 /// LINQ query operators for every [`Iterator`].
 ///
 /// Method names follow .NET LINQ in snake case. `where_` carries a trailing underscore
 /// because `where` is a Rust keyword. Operators that `Iterator` already provides under the
-/// same name, such as `skip`, `take`, `count` or `last`, are not redefined.
+/// same name, such as `skip`, `take`, `count` or `last`, are not redefined. `min_` and `max_`
+/// carry the underscore because `min` and `max` of `Iterator` return an `Option`.
+///
+/// Operators that throw in .NET return a [`LinqResult`].
 pub trait Linq: Iterator + Sized {
     // Filtering and projection
 
@@ -874,17 +877,17 @@ pub trait Linq: Iterator + Sized {
 
     // Element operators
 
-    /// Returns the first element, or `None` if there are none.
+    /// Returns the first element. Fails if there are none.
     ///
     /// ```no_run
-    /// use linqrs::Linq;
+    /// use linqrs::{Linq, LinqError};
     ///
-    /// assert_eq!([4, 5].into_iter().first(), Some(4));
-    /// assert_eq!([4, 5].into_iter().where_(|x| *x > 4).first(), Some(5));
-    /// assert_eq!(linqrs::empty::<i32>().first(), None);
+    /// assert_eq!([4, 5].into_iter().first(), Ok(4));
+    /// assert_eq!([4, 5].into_iter().where_(|x| *x > 4).first(), Ok(5));
+    /// assert_eq!(linqrs::empty::<i32>().first(), Err(LinqError::NoElements));
     /// ```
-    fn first(mut self) -> Option<Self::Item> {
-        self.next()
+    fn first(mut self) -> LinqResult<Self::Item> {
+        self.next().ok_or(LinqError::NoElements)
     }
 
     /// Returns the first element, or the default value if there are none.
@@ -950,7 +953,7 @@ pub trait Linq: Iterator + Sized {
     /// assert_eq!([7, 8].into_iter().single(), Err(LinqError::MoreThanOneElement));
     /// assert_eq!(linqrs::empty::<i32>().single(), Err(LinqError::NoElements));
     /// ```
-    fn single(mut self) -> Result<Self::Item, LinqError> {
+    fn single(mut self) -> LinqResult<Self::Item> {
         let item = self.next().ok_or(LinqError::NoElements)?;
         match self.next() {
             Some(_) => Err(LinqError::MoreThanOneElement),
@@ -966,7 +969,7 @@ pub trait Linq: Iterator + Sized {
     ///
     /// assert_eq!(linqrs::empty::<i32>().single_or_default(), Ok(0));
     /// ```
-    fn single_or_default(self) -> Result<Self::Item, LinqError>
+    fn single_or_default(self) -> LinqResult<Self::Item>
     where
         Self::Item: Default,
     {
@@ -984,46 +987,50 @@ pub trait Linq: Iterator + Sized {
     ///
     /// assert_eq!(linqrs::empty::<i32>().single_or_default_with(-1), Ok(-1));
     /// ```
-    fn single_or_default_with(self, value: Self::Item) -> Result<Self::Item, LinqError> {
+    fn single_or_default_with(self, value: Self::Item) -> LinqResult<Self::Item> {
         match self.single() {
             Err(LinqError::NoElements) => Ok(value),
             other => other,
         }
     }
 
-    /// Returns the element at `index`, or `None` if the sequence is shorter.
+    /// Returns the element at `index`. Fails if the sequence is shorter.
     ///
     /// ```no_run
-    /// use linqrs::Linq;
+    /// use linqrs::{Linq, LinqError};
     ///
-    /// assert_eq!([10, 20, 30].into_iter().element_at(1), Some(20));
-    /// assert_eq!([10, 20, 30].into_iter().element_at(5), None);
+    /// assert_eq!([10, 20, 30].into_iter().element_at(1), Ok(20));
+    /// assert_eq!([10, 20, 30].into_iter().element_at(5), Err(LinqError::IndexOutOfRange));
     /// ```
-    fn element_at(mut self, index: usize) -> Option<Self::Item> {
-        self.nth(index)
+    fn element_at(mut self, index: usize) -> LinqResult<Self::Item> {
+        self.nth(index).ok_or(LinqError::IndexOutOfRange)
     }
 
     /// Returns the element `index` places from the end, like `ElementAt(^index)`: `1` is
-    /// the last element. Returns `None` for `0` or if the sequence is shorter.
+    /// the last element. Fails for `0` or if the sequence is shorter.
     ///
     /// ```no_run
-    /// use linqrs::Linq;
+    /// use linqrs::{Linq, LinqError};
     ///
-    /// assert_eq!([10, 20, 30].into_iter().element_at_from_end(1), Some(30));
-    /// assert_eq!([10, 20, 30].into_iter().element_at_from_end(3), Some(10));
+    /// assert_eq!([10, 20, 30].into_iter().element_at_from_end(1), Ok(30));
+    /// assert_eq!([10, 20, 30].into_iter().element_at_from_end(3), Ok(10));
+    /// assert_eq!([10, 20, 30].into_iter().element_at_from_end(4), Err(LinqError::IndexOutOfRange));
     /// ```
-    fn element_at_from_end(self, index: usize) -> Option<Self::Item> {
+    fn element_at_from_end(self, index: usize) -> LinqResult<Self::Item> {
         if index == 0 {
-            return None;
+            return Err(LinqError::IndexOutOfRange);
         }
-        let mut window = VecDeque::with_capacity(index);
+        let mut window = VecDeque::new();
         for item in self {
             if window.len() == index {
                 window.pop_front();
             }
             window.push_back(item);
         }
-        (window.len() == index).then(|| window.pop_front()).flatten()
+        if window.len() < index {
+            return Err(LinqError::IndexOutOfRange);
+        }
+        window.pop_front().ok_or(LinqError::IndexOutOfRange)
     }
 
     /// Returns the element at `index`, or the default value if the sequence is shorter.
@@ -1119,20 +1126,55 @@ pub trait Linq: Iterator + Sized {
         result_selector(self.fold(seed, func))
     }
 
-    /// Returns the arithmetic mean, or `None` if there are no elements.
+    /// Returns the smallest element, of several the first. Fails if there are no elements.
+    /// [`Iterator::min`] returns an `Option`.
     ///
     /// ```no_run
-    /// use linqrs::Linq;
+    /// use linqrs::{Linq, LinqError};
     ///
-    /// assert_eq!([1, 2, 3, 4].into_iter().average(), Some(2.5));
-    /// assert_eq!(linqrs::empty::<i32>().average(), None);
+    /// assert_eq!([2, 1, 3].into_iter().min_(), Ok(1));
+    /// assert_eq!(linqrs::empty::<i32>().min_(), Err(LinqError::NoElements));
     /// ```
-    fn average(self) -> Option<f64>
+    fn min_(self) -> LinqResult<Self::Item>
+    where
+        Self::Item: Ord,
+    {
+        self.min().ok_or(LinqError::NoElements)
+    }
+
+    /// Returns the largest element, of several the last. Fails if there are no elements.
+    /// [`Iterator::max`] returns an `Option`.
+    ///
+    /// ```no_run
+    /// use linqrs::{Linq, LinqError};
+    ///
+    /// assert_eq!([2, 3, 1].into_iter().max_(), Ok(3));
+    /// assert_eq!(linqrs::empty::<i32>().max_(), Err(LinqError::NoElements));
+    /// ```
+    fn max_(self) -> LinqResult<Self::Item>
+    where
+        Self::Item: Ord,
+    {
+        self.max().ok_or(LinqError::NoElements)
+    }
+
+    /// Returns the arithmetic mean. Fails if there are no elements.
+    ///
+    /// ```no_run
+    /// use linqrs::{Linq, LinqError};
+    ///
+    /// assert_eq!([1, 2, 3, 4].into_iter().average(), Ok(2.5));
+    /// assert_eq!(linqrs::empty::<i32>().average(), Err(LinqError::NoElements));
+    /// ```
+    fn average(self) -> LinqResult<f64>
     where
         Self::Item: Average,
     {
         let (sum, count) = self.fold((0.0, 0usize), |(sum, count), item| (sum + item.to_f64(), count + 1));
-        (count > 0).then_some(sum / count as f64)
+        if count == 0 {
+            return Err(LinqError::NoElements);
+        }
+        Ok(sum / count as f64)
     }
 
     // Conversion
@@ -1199,7 +1241,7 @@ pub trait Linq: Iterator + Sized {
     /// let duplicate = [("Lan", 30), ("Lan", 31)].into_iter().to_dictionary(|person| person.0, |person| person.1);
     /// assert_eq!(duplicate, Err(LinqError::DuplicateKey));
     /// ```
-    fn to_dictionary<K, V, KF, VF>(self, mut key_selector: KF, mut value_selector: VF) -> Result<HashMap<K, V>, LinqError>
+    fn to_dictionary<K, V, KF, VF>(self, mut key_selector: KF, mut value_selector: VF) -> LinqResult<HashMap<K, V>>
     where
         K: Eq + Hash,
         KF: FnMut(&Self::Item) -> K,
