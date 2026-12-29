@@ -89,6 +89,37 @@ fn smallest_and_largest() {
 }
 
 #[test]
+fn last_fails_without_elements() {
+    assert_eq!((1..4).last_(), Ok(3));
+    assert_eq!(linqrs::empty::<i32>().last_(), Err(LinqError::NoElements));
+}
+
+#[test]
+fn smallest_and_largest_by_a_key() {
+    let words = ["bb", "a", "cc", "d"];
+    assert_eq!(words.into_iter().min_by_(|word| word.len()), Ok("a"));
+    // The first of several, as in .NET, where `max_by_key` returns the last.
+    assert_eq!(words.into_iter().max_by_(|word| word.len()), Ok("bb"));
+    assert_eq!(words.into_iter().max_by_key(|word| word.len()), Some("cc"));
+    assert_eq!(linqrs::empty::<&str>().min_by_(|word| word.len()), Err(LinqError::NoElements));
+    assert_eq!(linqrs::empty::<&str>().max_by_(|word| word.len()), Err(LinqError::NoElements));
+}
+
+#[test]
+fn largest_is_the_first_of_equal_ones() {
+    let (one, other) = (String::from("a"), String::from("a"));
+    assert!(std::ptr::eq([&one, &other].into_iter().max_().unwrap(), &one));
+    assert!(std::ptr::eq([&one, &other].into_iter().min_().unwrap(), &one));
+}
+
+#[test]
+fn reduce_fails_without_elements() {
+    assert_eq!([10, 3, 2].into_iter().reduce_(|difference, value| difference - value), Ok(5));
+    assert_eq!([7].into_iter().reduce_(|_, _| unreachable!()), Ok(7));
+    assert_eq!(linqrs::empty::<i32>().reduce_(|sum, value| sum + value), Err(LinqError::NoElements));
+}
+
+#[test]
 fn errors_go_through_the_question_mark() {
     fn spread(values: &[i32]) -> LinqResult<i32> {
         Ok(values.iter().max_()? - values.iter().min_()? + values.iter().first()? - values.iter().element_at(1)?)

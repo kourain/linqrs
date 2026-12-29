@@ -12,8 +12,9 @@ use crate::{Average, LinqError, LinqResult, OrderedEnumerable};
 ///
 /// Method names follow .NET LINQ in snake case. `where_` carries a trailing underscore
 /// because `where` is a Rust keyword. Operators that `Iterator` already provides under the
-/// same name, such as `skip`, `take`, `count` or `last`, are not redefined. `min_` and `max_`
-/// carry the underscore because `min` and `max` of `Iterator` return an `Option`.
+/// same name, such as `skip`, `take`, `count` or `last`, are not redefined. `last_`,
+/// `min_`, `max_`, `min_by_`, `max_by_` and `reduce_` carry the underscore because those of
+/// `Iterator` without it return an `Option`.
 ///
 /// Operators that throw in .NET return a [`LinqResult`].
 pub trait Linq: Iterator + Sized {
@@ -916,6 +917,19 @@ pub trait Linq: Iterator + Sized {
         self.next().unwrap_or(value)
     }
 
+    /// Returns the last element. Fails if there are none. [`Iterator::last`] returns an
+    /// `Option`.
+    ///
+    /// ```no_run
+    /// use linqrs::{Linq, LinqError};
+    ///
+    /// assert_eq!([4, 5].into_iter().last_(), Ok(5));
+    /// assert_eq!(linqrs::empty::<i32>().last_(), Err(LinqError::NoElements));
+    /// ```
+    fn last_(self) -> LinqResult<Self::Item> {
+        self.last().ok_or(LinqError::NoElements)
+    }
+
     /// Returns the last element, or the default value if there are none.
     ///
     /// ```no_run
@@ -1142,8 +1156,8 @@ pub trait Linq: Iterator + Sized {
         self.min().ok_or(LinqError::NoElements)
     }
 
-    /// Returns the largest element, of several the last. Fails if there are no elements.
-    /// [`Iterator::max`] returns an `Option`.
+    /// Returns the largest element, of several the first as in .NET. Fails if there are no
+    /// elements. [`Iterator::max`] returns an `Option`, and of several the last.
     ///
     /// ```no_run
     /// use linqrs::{Linq, LinqError};
@@ -1155,7 +1169,61 @@ pub trait Linq: Iterator + Sized {
     where
         Self::Item: Ord,
     {
-        self.max().ok_or(LinqError::NoElements)
+        self.reduce_(|largest, item| if item > largest { item } else { largest })
+    }
+
+    /// Returns the element with the smallest key, of several the first. Fails if there are no
+    /// elements. [`Iterator::min_by_key`] returns an `Option`, and [`Iterator::min_by`] takes
+    /// a comparison instead of a key.
+    ///
+    /// ```no_run
+    /// use linqrs::{Linq, LinqError};
+    ///
+    /// assert_eq!(["bb", "a", "c"].into_iter().min_by_(|word| word.len()), Ok("a"));
+    /// assert_eq!(linqrs::empty::<i32>().min_by_(|x| *x), Err(LinqError::NoElements));
+    /// ```
+    fn min_by_<K, F>(self, mut key_selector: F) -> LinqResult<Self::Item>
+    where
+        K: Ord,
+        F: FnMut(&Self::Item) -> K,
+    {
+        let keyed = self.map(|item| (key_selector(&item), item));
+        keyed.reduce_(|smallest, next| if next.0 < smallest.0 { next } else { smallest }).map(|(_, item)| item)
+    }
+
+    /// Returns the element with the largest key, of several the first as in .NET. Fails if
+    /// there are no elements. [`Iterator::max_by_key`] returns an `Option`, and of several
+    /// the last. [`Iterator::max_by`] takes a comparison instead of a key.
+    ///
+    /// ```no_run
+    /// use linqrs::{Linq, LinqError};
+    ///
+    /// assert_eq!(["a", "bb", "cc"].into_iter().max_by_(|word| word.len()), Ok("bb"));
+    /// assert_eq!(linqrs::empty::<i32>().max_by_(|x| *x), Err(LinqError::NoElements));
+    /// ```
+    fn max_by_<K, F>(self, mut key_selector: F) -> LinqResult<Self::Item>
+    where
+        K: Ord,
+        F: FnMut(&Self::Item) -> K,
+    {
+        let keyed = self.map(|item| (key_selector(&item), item));
+        keyed.reduce_(|largest, next| if next.0 > largest.0 { next } else { largest }).map(|(_, item)| item)
+    }
+
+    /// Folds the elements into the first one with `func`, like `Aggregate(func)` without a
+    /// seed. Fails if there are no elements. [`Iterator::reduce`] returns an `Option`.
+    ///
+    /// ```no_run
+    /// use linqrs::{Linq, LinqError};
+    ///
+    /// assert_eq!([2, 3, 4].into_iter().reduce_(|product, x| product * x), Ok(24));
+    /// assert_eq!(linqrs::empty::<i32>().reduce_(|sum, x| sum + x), Err(LinqError::NoElements));
+    /// ```
+    fn reduce_<F>(self, func: F) -> LinqResult<Self::Item>
+    where
+        F: FnMut(Self::Item, Self::Item) -> Self::Item,
+    {
+        self.reduce(func).ok_or(LinqError::NoElements)
     }
 
     /// Returns the arithmetic mean. Fails if there are no elements.

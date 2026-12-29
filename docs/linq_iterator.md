@@ -45,8 +45,8 @@ The iterator operators are always there and need no Cargo feature. As in .NET, a
 | --- | --- | --- |
 | An `IEnumerable<T>` can be read many times. | An iterator is read once, and each operator takes it over. Start again from the collection, with `people.iter()`. | An iterator holds its position. The collection hands out a new one each time. |
 | A lambda gets the element. | `where_` and the closures that choose a key get a reference to it, and `select` gets the element itself. Numbers from `iter()` need `**`, as in `numbers.iter().where_(\|n\| **n > 3)`. | The operator still needs the element after it has asked for the key. |
-| `First`, `Single`, `ElementAt`, `Min`, `Max`, `Average` and `ToDictionary` throw. | They return a `LinqResult<T>`, which is a `Result<T, LinqError>`. The error is `NoElements`, `MoreThanOneElement`, `IndexOutOfRange` or `DuplicateKey`. | Rust has no exceptions. The caller sees what was wrong, passes it on with `?`, or turns it into an `Option` with `.ok()`. |
-| `Last` and `Aggregate` without a start value throw, and so do `MinBy` and `MaxBy` for a struct. | They are `last`, `reduce`, `min_by_key` and `max_by_key` of `Iterator`, which return an `Option`. | `Linq` does not define again what `Iterator` has. For the error, add `.ok_or(LinqError::NoElements)`. |
+| `First`, `Last`, `Single`, `ElementAt`, `Min`, `Max`, `MinBy`, `MaxBy`, `Average`, `Aggregate` without a start value, and `ToDictionary` throw. | They return a `LinqResult<T>`, which is a `Result<T, LinqError>`. The error is `NoElements`, `MoreThanOneElement`, `IndexOutOfRange` or `DuplicateKey`. | Rust has no exceptions. The caller sees what was wrong, passes it on with `?`, or turns it into an `Option` with `.ok()`. |
+| `Last`, `Min`, `Max`, `MinBy`, `MaxBy`, `Aggregate(func)` | `last_`, `min_`, `max_`, `min_by_`, `max_by_`, `reduce_`, with an underscore. | `Iterator` has `last`, `min`, `max`, `min_by`, `max_by` and `reduce` already, which return an `Option`, and Rust does not let another trait replace them. |
 | `default(T)` is `null` for a class or a `string`. | The `_or_default` operators return `T::default()`, which is `""` for a `String`. | Rust has no `null`. Use `first()` to tell a missing element from an empty one. |
 | Overloads share one name. | They get a suffix: `_indexed` for a closure that also gets the index, `_with` for a given value or one more closure. | Rust has no overloads. |
 | `First(p => ...)`, `Count(p => ...)` and others take a condition. | Put `where_` in front: `people.where_(\|p\| p.age > 30).first()`. | The same. |
@@ -156,7 +156,7 @@ A key of the type `Option` that is `None` matches another `None`. In .NET, `null
 | `people.FirstOrDefault()` | `people.first().ok()` | `None` instead of `null`. |
 | `numbers.FirstOrDefault()` | `numbers.first_or_default()` | `0` for a number, as in .NET. |
 | `numbers.FirstOrDefault(-1)` | `numbers.first_or_default_with(-1)` | A name of its own. |
-| `numbers.Last()` | `numbers.last()` | Part of `Iterator`. `None` instead of an exception. |
+| `numbers.Last()` | `numbers.last_()` | `Err(NoElements)` instead of an exception. `last` of `Iterator` returns an `Option`. |
 | `numbers.LastOrDefault()`, `numbers.LastOrDefault(-1)` | `numbers.last_or_default()`, `numbers.last_or_default_with(-1)` | A name of its own for the second one. |
 | `numbers.Single()` | `numbers.single()` | `Err(NoElements)` or `Err(MoreThanOneElement)` instead of an exception. |
 | `numbers.SingleOrDefault()`, `numbers.SingleOrDefault(-1)` | `numbers.single_or_default()`, `numbers.single_or_default_with(-1)` | A `LinqResult`, since a second element is still `Err(MoreThanOneElement)`. |
@@ -176,12 +176,12 @@ A key of the type `Option` that is `None` matches another `None`. In .NET, `null
 | `numbers.SequenceEqual([1, 2])` | `numbers.sequence_equal([1, 2])` | The same. |
 | `numbers.Sum()` | `numbers.sum::<i32>()` | Part of `Iterator`, which needs the type of the result. When it does not fit, .NET throws. Rust panics in a debug build and wraps around in a release build. |
 | `people.Sum(p => p.Age)` | `people.select(\|p\| p.age).sum::<u32>()` | `select` chooses the value. |
-| `numbers.Min()`, `numbers.Max()` | `numbers.min_()`, `numbers.max_()` | `Err(NoElements)` instead of an exception. The underscore is there because `min` and `max` of `Iterator`, which return an `Option`, have the names already. For floats, which have no `Ord`, use `reduce(f64::min)`. |
-| `people.MinBy(p => p.Age)` | `people.min_by_key(\|p\| p.age)` | Part of `Iterator`, under the Rust name. |
-| `people.MaxBy(p => p.Age)` | `people.max_by_key(\|p\| p.age)` | Of several largest elements, Rust returns the last and .NET the first. For the first, use `order_by_descending(...).first()`. |
+| `numbers.Min()`, `numbers.Max()` | `numbers.min_()`, `numbers.max_()` | `Err(NoElements)` instead of an exception. `min` and `max` of `Iterator` return an `Option`. For floats, which have no `Ord`, use `reduce(f64::min)`. |
+| `people.MinBy(p => p.Age)` | `people.min_by_(\|p\| p.age)` | `Err(NoElements)` instead of an exception, or of `null` for a class. `min_by_key` of `Iterator` returns an `Option`. |
+| `people.MaxBy(p => p.Age)` | `people.max_by_(\|p\| p.age)` | The same as for `min_by_`. Of several largest elements, it returns the first, as in .NET, and `max_by_key` of `Iterator` the last. |
 | `numbers.Average()` | `numbers.average()` | A `LinqResult<f64>` for every integer and float type, with `Err(NoElements)` instead of an exception. For another number type, such as a decimal, implement `linqrs::Average`. |
 | `people.Average(p => p.Age)` | `people.select(\|p\| p.age).average()` | `select` chooses the value. |
-| `numbers.Aggregate((a, b) => a * b)` | `numbers.reduce(\|a, b\| a * b)` | Part of `Iterator`. An `Option` instead of an exception. |
+| `numbers.Aggregate((a, b) => a * b)` | `numbers.reduce_(\|a, b\| a * b)` | `Err(NoElements)` instead of an exception. `reduce` of `Iterator` returns an `Option`. |
 | `numbers.Aggregate(1, (a, b) => a * b)` | `numbers.aggregate(1, \|a, b\| a * b)` | The same as `fold`. |
 | `numbers.Aggregate(0, (a, b) => a + b, sum => $"{sum}")` | `numbers.aggregate_with(0, \|a, b\| a + b, \|sum\| format!("{sum}"))` | A name of its own. |
 

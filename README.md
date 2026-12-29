@@ -33,14 +33,14 @@ Importing `Linq` adds the operators to every `Iterator`. Sequence operators are 
 | Grouping, joining | `group_by`, `group_by_with`, `count_by`, `aggregate_by`, `join`, `group_join`, `left_join`, `right_join` |
 | Sets | `distinct`, `distinct_by`, `union`, `union_by`, `intersect`, `intersect_by`, `except`, `except_by` |
 | Concatenation | `concat`, `append`, `prepend`, `default_if_empty`, `default_if_empty_with` |
-| Elements | `first`, `first_or_default`, `first_or_default_with`, `last_or_default`, `last_or_default_with`, `single`, `single_or_default`, `single_or_default_with`, `element_at`, `element_at_or_default`, `element_at_from_end` |
-| Aggregation | `has_any`, `contains`, `sequence_equal`, `aggregate`, `aggregate_with`, `min_`, `max_`, `average` |
+| Elements | `first`, `first_or_default`, `first_or_default_with`, `last_`, `last_or_default`, `last_or_default_with`, `single`, `single_or_default`, `single_or_default_with`, `element_at`, `element_at_or_default`, `element_at_from_end` |
+| Aggregation | `has_any`, `contains`, `sequence_equal`, `aggregate`, `aggregate_with`, `reduce_`, `min_`, `max_`, `min_by_`, `max_by_`, `average` |
 | Conversion | `to_vec` (alias `to_list`), `to_array`, `to_hash_set`, `to_dictionary`, `to_lookup` |
 | Generation | `linqrs::range`, `linqrs::repeat`, `linqrs::empty`, `linqrs::sequence`, `linqrs::infinite_sequence` |
 
 `where` is a Rust keyword, so the filter operator is `where_`. Operators that `Iterator` already has are not redefined, so the two traits never conflict: use `skip`, `take`, `skip_while`, `take_while`, `count`, `sum`, `min`, `max`, `any`, `all`, `last`, `zip` and `reduce` directly. Predicate overloads such as `First(predicate)` are written as `.where_(predicate).first()`. `Any()` without a predicate is `has_any()`, because `Iterator::any` takes one. Overloads that .NET tells apart by their arguments get a suffix: `_with` for an explicit value or an extra selector, `_indexed` for a selector that receives the index. `Take(Range)` takes ranges from the start only and `ElementAt(^n)` is `element_at_from_end(n)`; `take_last` and `skip_last` cover the other ranges. `IEqualityComparer` overloads are replaced by the `_by` operators, and `Cast`, `OfType` and `AsEnumerable` have no counterpart because Rust iterators are typed statically.
 
-Operators that throw in .NET return a value instead. `first`, `single`, `single_or_default`, `element_at`, `element_at_from_end`, `min_`, `max_`, `average` and `to_dictionary` return a `LinqResult<T>`, which is a `Result<T, LinqError>`: the error is `NoElements`, `MoreThanOneElement`, `IndexOutOfRange` or `DuplicateKey`. `min` and `max` without the underscore are those of `Iterator` and return an `Option`, like `last` and `reduce`.
+Operators that throw in .NET return a value instead. `first`, `single`, `single_or_default`, `element_at`, `element_at_from_end`, `last_`, `min_`, `max_`, `min_by_`, `max_by_`, `reduce_`, `average` and `to_dictionary` return a `LinqResult<T>`, which is a `Result<T, LinqError>`: the error is `NoElements`, `MoreThanOneElement`, `IndexOutOfRange` or `DuplicateKey`. `last`, `min`, `max` and `reduce` without the underscore are those of `Iterator` and return an `Option`. `min_by_` and `max_by_` take a key, like `min_by_key` and `max_by_key`.
 
 ## Queries over tables
 

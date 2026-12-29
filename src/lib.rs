@@ -32,8 +32,9 @@
 //! Predicate overloads such as `First(predicate)` are written as `.where_(predicate).first()`.
 //!
 //! Operators that throw in .NET return a [`LinqResult`], whose [`LinqError`] says what was
-//! wrong. `min` and `max` of [`Iterator`] return an `Option`, so those that return a
-//! [`LinqResult`] are [`Linq::min_`] and [`Linq::max_`].
+//! wrong. `last`, `min`, `max` and `reduce` of [`Iterator`] return an `Option`, so those that
+//! return a [`LinqResult`] are [`Linq::last_`], [`Linq::min_`], [`Linq::max_`] and
+//! [`Linq::reduce_`], and beside them [`Linq::min_by_`] and [`Linq::max_by_`].
 
 mod error;
 mod generation;
