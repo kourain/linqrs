@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - The crate is renamed `linqrs`, and the macro crate `linqrs_macros`. Import it as `linqrs` instead of `linq`.
 - The `Linq` trait covers `System.Linq.Enumerable` of .NET 10: `select_many_with`, `zip3`, `skip_while_indexed`, `take_while_indexed`, `take_range`, `group_by_with`, `count_by`, `aggregate_by`, `left_join`, `right_join`, `union_by`, `intersect_by`, `except_by`, `first_or_default_with`, `last_or_default_with`, `single_or_default_with`, `element_at_from_end`, `has_any`, `aggregate_with` and `shuffle`. `linqrs::sequence` and `linqrs::infinite_sequence` generate stepped sequences over any `Number`.
